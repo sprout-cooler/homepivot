@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -13,6 +13,10 @@ function syncRuntimePayload(version) {
   cpSync(join(root, "apps/api/src"), join(appDir, "server"), { recursive: true });
   cpSync(join(root, "packages"), join(appDir, "packages"), { recursive: true });
   cpSync(join(root, "apps/web/dist"), join(appDir, "web"), { recursive: true });
+  // 测试文件不进包：既减小体积，也避免与主仓测试重复。
+  for (const name of readdirSync(join(appDir, "packages"))) {
+    rmSync(join(appDir, "packages", name, "test"), { recursive: true, force: true });
+  }
 
   const runtimePackage = {
     name: "homepivot-runtime",
@@ -55,6 +59,31 @@ function syncRuntimePayload(version) {
   writeFileSync(join(appDir, "tsconfig.json"), `${JSON.stringify(runtimeTsconfig, null, 2)}\n`);
 }
 
+/**
+ * 同步 compose 里的镜像标签版本，避免 FPK 内置 compose 指向不存在的镜像版本。
+ * 只改 `${VAR:-旧版本}` 的默认值部分，环境变量名保持不变。
+ */
+function syncImageVersion(version) {
+  const targets = [
+    join(root, "infra/fnos/app/docker/docker-compose.yaml"),
+    join(root, "infra/docker/docker-compose.yaml")
+  ];
+  for (const file of targets) {
+    if (!existsSync(file)) {
+      continue;
+    }
+    const content = readFileSync(file, "utf8");
+    const updated = content.replace(
+      /(image:\s*kwink\/homepivot:\$\{[A-Z_]+:-)([^}]+)(\})/,
+      `$1${version}$3`
+    );
+    if (updated !== content) {
+      writeFileSync(file, updated);
+      console.log(`已同步镜像标签版本：${file.replace(root, "").replace(/\\/g, "/")} -> ${version}`);
+    }
+  }
+}
+
 const manifestPath = join(root, "infra/fnos/manifest");
 const releasesDir = join(root, "releases");
 let manifest = readFileSync(manifestPath, "utf8");
@@ -69,6 +98,7 @@ if (existsSync(join(releasesDir, `homepivot_${next}_all.fpk`))) {
 
 manifest = manifest.replace(/^version=.*$/m, `version=${next}`);
 writeFileSync(manifestPath, manifest);
+syncImageVersion(next);
 
 for (const path of [
   join(root, "package.json"),

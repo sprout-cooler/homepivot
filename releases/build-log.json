@@ -10,5 +10,11 @@
     "file": "/releases/homepivot_0.1.4_all_20261210.fpk",
     "builtAt": "2026-12-10T02:56:43.214Z",
     "commit": null
+  },
+  {
+    "version": "0.1.5",
+    "file": "/releases/homepivot_0.1.5_all_20261210.fpk",
+    "builtAt": "2026-12-10T04:11:43.488Z",
+    "commit": null
   }
 ]

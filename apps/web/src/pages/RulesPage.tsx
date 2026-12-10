@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
+import { useLive } from "../live-context";
 
 interface Entity { id: string; name: string; domain: string }
 interface Rule {
@@ -11,7 +12,7 @@ interface Rule {
   enabled: boolean;
   grantedBy: string | null;
 }
-interface RuleRun { id: string; ruleId: string; status: string; detail: string }
+interface RuleRun { id: string; ruleId: string; status: string; detail: string; createdAt?: string }
 
 export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const [entities, setEntities] = useState<Entity[]>([]);
@@ -25,6 +26,7 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const [service, setService] = useState("light.turn_on");
   const [params, setParams] = useState("{}");
   const [message, setMessage] = useState("");
+  const { client } = useLive();
 
   const load = useCallback(async () => {
     try {
@@ -44,6 +46,28 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    return client.onEvent((event) => {
+      if (event.type === "rule-run") {
+        const run: RuleRun = {
+          id: `${String(event.ruleId)}-${String(event.status)}-${Date.now()}`,
+          ruleId: String(event.ruleId ?? ""),
+          status: String(event.status ?? "suggested") as RuleRun["status"],
+          detail: String(event.detail ?? ""),
+          createdAt: new Date().toISOString()
+        };
+        setRuns((current) => [run, ...current].slice(0, 100));
+        return;
+      }
+      if (event.type === "resync") {
+        void load();
+      }
+    });
+  }, [client, load]);
 
   async function create() {
     try {

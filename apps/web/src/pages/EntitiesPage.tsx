@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
+import { useLive } from "../live-context";
 
 interface Entity {
   id: string;
@@ -17,9 +18,12 @@ const actions: Record<string, string[]> = {
   cover: ["open_cover", "close_cover"]
 };
 
+const POLL_INTERVAL = 15000;
+
 export function EntitiesPage({ isAdmin }: { isAdmin: boolean }) {
   const [entities, setEntities] = useState<Entity[]>([]);
   const [message, setMessage] = useState("");
+  const { client, status } = useLive();
 
   const load = useCallback(async () => {
     try {
@@ -30,6 +34,34 @@ export function EntitiesPage({ isAdmin }: { isAdmin: boolean }) {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    return client.onEvent((event) => {
+      if (event.type === "entity") {
+        const incoming = event.entity as Entity | undefined;
+        if (incoming) {
+          setEntities((current) => current.map((item) => (item.id === incoming.id ? { ...item, ...incoming } : item)));
+        }
+        return;
+      }
+      if (event.type === "resync") {
+        void load();
+      }
+    });
+  }, [client, load]);
+
+  useEffect(() => {
+    if (status === "open") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void load();
+    }, POLL_INTERVAL);
+    return () => window.clearInterval(timer);
+  }, [status, load]);
 
   async function sync() {
     try {
@@ -67,6 +99,7 @@ export function EntitiesPage({ isAdmin }: { isAdmin: boolean }) {
       <div className="row">
         <h1>设备</h1>
         {isAdmin && <button onClick={() => void sync()}>同步 HA 状态</button>}
+        <span className="muted">{status === "open" ? "状态实时更新" : `每 ${POLL_INTERVAL / 1000} 秒自动刷新`}</span>
       </div>
       {message && <p className={message.includes("confirmed") ? "ok" : "muted"}>{message}</p>}
       <div className="card">

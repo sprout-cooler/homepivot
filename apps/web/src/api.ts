@@ -1,3 +1,5 @@
+import { apiUrl } from "./runtime";
+
 export class ApiError extends Error {
   code: string;
   status: number;
@@ -10,7 +12,7 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`api/v1${path}`, {
+  const response = await fetch(apiUrl(path), {
     credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",

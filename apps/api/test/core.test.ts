@@ -148,4 +148,24 @@ describe("HomePivot P0 核心闭环", () => {
     const audit = await app.inject({ method: "GET", url: "/api/v1/audit", headers: memberHeaders });
     expect(audit.statusCode).toBe(403);
   });
+
+  it("未登录不能建立实时连接", async () => {
+    const { app } = await setup();
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const address = app.server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const result = await new Promise<{ code: number; frame: string | null }>((resolve) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/events`);
+      let frame: string | null = null;
+      socket.onmessage = (event) => {
+        frame = String(event.data);
+      };
+      socket.onerror = () => {
+        // 连接被服务端主动关闭，错误事件先于 close 到达属正常现象。
+      };
+      socket.onclose = (event) => resolve({ code: event.code, frame });
+    });
+    expect(result.frame).toContain("UNAUTHORIZED");
+    expect(result.code).toBe(4401);
+  });
 });

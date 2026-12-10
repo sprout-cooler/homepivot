@@ -24,6 +24,7 @@ export interface AppContext {
   evaluateRules(entity: Entity): Promise<void>;
   broadcast(payload: unknown): void;
   addSocket(socket: unknown): void;
+  removeSocket(socket: unknown): void;
   configPath(): string;
 }
 
@@ -224,6 +225,9 @@ export function createContext(options: AppOptions): AppContext {
     },
     addSocket(socket) {
       sockets.add(socket as { send(data: string): void });
+    },
+    removeSocket(socket) {
+      sockets.delete(socket as { send(data: string): void });
     },
     configPath() {
       return join(options.dataDir, "config.json");

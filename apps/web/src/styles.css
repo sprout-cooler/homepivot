@@ -36,6 +36,11 @@ nav { display: grid; gap: 6px; }
 .nav:hover, .nav.active { background: #1f2937; }
 .user-box { margin-top: 24px; border-top: 1px solid #374151; padding-top: 14px; }
 .user-box small { display: block; color: #9ca3af; }
+.live-state { margin-top: 6px; }
+.live-open { color: #6ee7b7; }
+.live-connecting, .live-reconnecting { color: #fcd34d; }
+.live-offline, .live-unauthorized { color: #fca5a5; }
+.logout { margin-top: 10px; width: 100%; }
 .main { flex: 1; padding: 28px; overflow: auto; }
 .center { min-height: 100vh; display: grid; place-items: center; }
 

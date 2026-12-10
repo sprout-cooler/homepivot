@@ -5,6 +5,7 @@ import cookie from "@fastify/cookie";
 import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
 import { registerRoutes } from "./routes.js";
+import { requireUser } from "./auth.js";
 import type { AppContext } from "./context.js";
 
 const webDist = fileURLToPath(new URL("../../web/dist", import.meta.url));
@@ -28,9 +29,20 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
 
   const registerRouteSet = async (instance: FastifyInstance): Promise<void> => {
     await registerRoutes(instance, context);
-    instance.get("/ws/events", { websocket: true }, (socket) => {
+    instance.get("/ws/events", { websocket: true }, (socket, request) => {
+      try {
+        requireUser(context, request);
+      } catch {
+        // 未登录或会话失效：不把连接放进广播集合，直接回错误帧并关闭。
+        socket.send(JSON.stringify({ type: "error", code: "UNAUTHORIZED", message: "未登录或会话已失效" }));
+        socket.close(4401, "unauthorized");
+        return;
+      }
       context.addSocket(socket);
       socket.send(JSON.stringify({ type: "ready" }));
+      const remove = (): void => context.removeSocket(socket);
+      socket.once("close", remove);
+      socket.once("error", remove);
     });
   };
 

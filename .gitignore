@@ -17,3 +17,5 @@ infra/fnos/app/packages/
 infra/fnos/app/web/
 infra/fnos/app/package.json
 infra/fnos/app/tsconfig.json
+
+.workbuddy/
