@@ -1,2 +1,73 @@
 #!/bin/bash
-exit 0
+set -u
+
+# fnOS 升级回调：拉取新版本镜像并用同一 compose 定义重建容器。
+# 数据目录位于 ${TRIM_PKGVAR}/homepivot，由 fnOS 跨版本保留；
+# 本脚本只会删除同名容器（docker rm -f），绝不删除或清空 TRIM_PKGVAR 下的数据。
+
+CONTAINER_NAME="homepivot-api"
+APP_DIR="${TRIM_APPDEST:-/var/apps/homepivot}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/homepivot/var}"
+DATA_DIR="${VAR_DIR}/homepivot"
+LOG_FILE="${TRIM_TEMP_LOGFILE:-/tmp/homepivot-upgrade.log}"
+IMAGE_NAME="kwink/homepivot"
+COMPOSE_FILE="${APP_DIR}/docker/docker-compose.yaml"
+
+log() {
+  echo "[homepivot][upgrade] $*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+fail() {
+  log "失败：$*"
+  echo "[homepivot][upgrade] 失败：$*" >&2
+  exit 1
+}
+
+mkdir -p "$DATA_DIR" || fail "无法创建数据目录 $DATA_DIR"
+
+VERSION="${APP_VERSION:-}"
+if [ -z "$VERSION" ] && [ -f "$APP_DIR/manifest" ]; then
+  VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*//p' "$APP_DIR/manifest" | head -n 1 | tr -d '\r')"
+fi
+[ -n "$VERSION" ] || fail "无法从 manifest 或 APP_VERSION 确定新版本号"
+
+[ -d "$DATA_DIR" ] || fail "数据目录不存在：$DATA_DIR"
+[ -f "$COMPOSE_FILE" ] || fail "缺少 compose 文件：$COMPOSE_FILE"
+
+log "开始升级到 ${VERSION}；数据目录 ${DATA_DIR} 保持不动"
+
+# compose 中的 ${TRIM_APPDEST} / ${TRIM_PKGVAR} / ${APP_VERSION} 依赖这些环境变量。
+export TRIM_APPDEST="$APP_DIR"
+export TRIM_PKGVAR="$VAR_DIR"
+export APP_VERSION="$VERSION"
+
+if ! docker pull "${IMAGE_NAME}:${VERSION}" >> "$LOG_FILE" 2>&1; then
+  fail "拉取镜像 ${IMAGE_NAME}:${VERSION} 失败；旧容器与数据保持不动"
+fi
+
+# 只移除容器，不删除任何数据卷。新容器会重新挂载 ${TRIM_PKGVAR}/homepivot。
+docker rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
+
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE=(docker-compose)
+else
+  fail "未找到 docker compose 或 docker-compose"
+fi
+
+if ! "${COMPOSE[@]}" -f "$COMPOSE_FILE" --project-name homepivot up -d --remove-orphans >> "$LOG_FILE" 2>&1; then
+  fail "重建容器失败；数据目录 ${DATA_DIR} 未受影响，可查看 $LOG_FILE"
+fi
+
+for _ in $(seq 1 30); do
+  if docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true; then
+    [ -d "$DATA_DIR" ] || fail "升级后数据目录消失：$DATA_DIR"
+    log "升级完成：${IMAGE_NAME}:${VERSION}，容器 ${CONTAINER_NAME} 已运行"
+    echo "HomePivot 已升级到 ${VERSION}，数据目录 ${DATA_DIR} 已保留" >&2
+    exit 0
+  fi
+  sleep 1
+done
+
+fail "容器 ${CONTAINER_NAME} 未在 30 秒内进入运行状态；数据目录 ${DATA_DIR} 未受影响"

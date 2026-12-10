@@ -1571,6 +1571,183 @@ code {
   font-weight: 600;
 }
 
+/* 视图切换与比例标定 */
+.segmented {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--inset-bg);
+}
+
+.segmented button {
+  min-width: 46px;
+  padding: 7px 12px;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  transition: color 0.16s ease, background 0.16s ease;
+}
+
+.segmented button.active {
+  color: var(--accent-bright);
+  background: var(--accent-dim);
+}
+
+.btn.active {
+  color: var(--accent-bright);
+  border-color: rgba(var(--accent-rgb), 0.5);
+  background: var(--accent-dim);
+}
+
+.calibration-input {
+  width: 78px;
+  padding: 8px 10px;
+}
+
+.plan-canvas.calibrating {
+  cursor: crosshair;
+}
+
+.room-area {
+  fill: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.legend-dot.calibration {
+  background: var(--sky);
+  box-shadow: 0 0 8px rgba(var(--sky-rgb), 0.6);
+}
+
+.plan-calibration-bar {
+  background: var(--surface-2);
+}
+
+.plan-calibration-bar strong {
+  color: var(--sky);
+  font-variant-numeric: tabular-nums;
+}
+
+.calibration-line {
+  stroke: var(--sky);
+  stroke-width: 2;
+  stroke-dasharray: 7 4;
+}
+
+.calibration-endpoint {
+  fill: var(--sky);
+  stroke: var(--pin-ring);
+  stroke-width: 2;
+}
+
+.calibration-label {
+  fill: var(--sky);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3D 轴测视图：几何由 plan-3d.ts 计算，配色全部走主题变量 */
+.plan-3d-canvas {
+  background:
+    radial-gradient(600px 280px at 50% 0%, rgba(var(--accent-rgb), 0.08), transparent 70%),
+    var(--plan-canvas-bg);
+}
+
+.room-3d-floor {
+  fill: var(--room-mint-fill);
+  stroke: none;
+}
+
+.room-3d-wall {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+
+.room-3d-wall-north {
+  fill: rgba(var(--mint-rgb), 0.15);
+}
+
+.room-3d-wall-east {
+  fill: rgba(var(--mint-rgb), 0.09);
+}
+
+.room-3d-wall-south {
+  fill: rgba(var(--accent-rgb), 0.13);
+}
+
+.room-3d-wall-west {
+  fill: rgba(var(--accent-rgb), 0.07);
+}
+
+.room-3d-outline {
+  fill: none;
+  stroke: var(--room-mint-stroke);
+  stroke-width: 1.5;
+}
+
+.room-3d-label {
+  fill: var(--text);
+  font-family: var(--font-ui);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.room-3d-area {
+  fill: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.device-3d-stem {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 3 4;
+  opacity: 0.65;
+}
+
+.device-3d-base {
+  fill: var(--accent);
+  opacity: 0.5;
+}
+
+.device-3d-halo {
+  fill: rgba(var(--accent-rgb), 0.14);
+  stroke: rgba(var(--accent-rgb), 0.45);
+  stroke-width: 1;
+}
+
+.device-3d-core {
+  fill: var(--accent-bright);
+  filter: drop-shadow(0 0 6px rgba(var(--accent-rgb), 0.7));
+}
+
+.device-3d-label {
+  fill: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 10px;
+}
+
 /* ==========================================================================
    Rules
    ========================================================================== */

@@ -1,5 +1,6 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, RuleCondition } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, RuleCondition } from "@homepivot/shared";
+import { createLayoutCalibration } from "@homepivot/shared";
 import { actionDescriptor } from "@homepivot/ha-client";
 
 export function hashPassword(password: string, salt = randomBytes(16).toString("hex")): string {
@@ -67,6 +68,25 @@ function clampNumber(input: unknown, min: number, max: number, fallback: number)
   return Math.min(max, Math.max(min, numeric));
 }
 
+/**
+ * 校验比例标定输入，并强制用两点距离重算米/像素。
+ * 客户端提交的 metersPerPixel 不作为可信值，避免手改备份或请求体造成面积失真。
+ */
+export function validateCalibration(input: unknown): LayoutCalibration | null {
+  if (input === null || input === undefined) {
+    return null;
+  }
+  const value = input as Partial<LayoutCalibration>;
+  if (!value.start || !value.end) {
+    throw new Error("比例标定缺少端点");
+  }
+  try {
+    return createLayoutCalibration(value.start, value.end, Number(value.lengthM));
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : "比例标定数据无效");
+  }
+}
+
 export function validateLayout(input: unknown): FloorLayout {
   const value = input as Partial<FloorLayout>;
   if (!value.name || typeof value.name !== "string") {
@@ -87,6 +107,8 @@ export function validateLayout(input: unknown): FloorLayout {
       throw new Error("设备落点数据无效");
     }
   }
+  const calibration = validateCalibration(value.calibration);
+  const legacyScale = Number.isFinite(value.scale) && (value.scale as number) > 0 ? (value.scale as number) : null;
   return {
     id: value.id ?? "main",
     name: value.name,
@@ -97,7 +119,8 @@ export function validateLayout(input: unknown): FloorLayout {
     imageScale: clampNumber(value.imageScale, 0.1, 5, 1),
     width: value.width as number,
     height: value.height as number,
-    scale: value.scale ?? null,
+    scale: calibration?.metersPerPixel ?? legacyScale,
+    calibration,
     rooms,
     devices,
     updatedAt: new Date().toISOString()

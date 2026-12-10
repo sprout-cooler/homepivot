@@ -5,18 +5,36 @@ import { join } from "node:path";
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
 
-export class Store {
-  readonly db: InstanceType<typeof DatabaseSync>;
+/** 当前数据库 schema 版本。每次新增迁移时 +1，并同步导出到备份文件。 */
+export const SCHEMA_VERSION = 2;
 
-  constructor(dataDir: string) {
-    mkdirSync(dataDir, { recursive: true });
-    this.db = new DatabaseSync(join(dataDir, "homepivot.db"));
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.migrate();
-  }
+interface Migration {
+  version: number;
+  name: string;
+  up: (db: InstanceType<typeof DatabaseSync>) => void;
+}
 
-  private migrate(): void {
-    this.db.exec(`
+function tableExists(db: InstanceType<typeof DatabaseSync>, name: string): boolean {
+  const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) as { name: string } | undefined;
+  return Boolean(row);
+}
+
+function columnExists(db: InstanceType<typeof DatabaseSync>, table: string, column: string): boolean {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return columns.some((item) => item.name === column);
+}
+
+/**
+ * 迁移按版本号单调递增执行，执行记录写入 schema_migrations。
+ * 0.2.3 及更早版本没有迁移台账，首次升级时先把既有库登记为 v1 基线，
+ * 再从 v2 开始补齐增量，避免重复建表或重复加列。
+ */
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: "initial-schema",
+    up: (db) => {
+      db.exec(`
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
@@ -93,13 +111,100 @@ export class Store {
         detail TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      `);
+    }
+  },
+  {
+    version: 2,
+    name: "account-disabled-and-query-indexes",
+    up: (db) => {
+      // 更早版本的 users 表没有 disabled 列，CREATE TABLE IF NOT EXISTS 不会补列。
+      if (!columnExists(db, "users", "disabled")) {
+        db.exec("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;");
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity_id, observed_at);
+        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created_at);
+        CREATE INDEX IF NOT EXISTS idx_commands_created ON commands(created_at);
+      `);
+    }
+  }
+];
+
+export class Store {
+  readonly db: InstanceType<typeof DatabaseSync>;
+
+  constructor(dataDir: string) {
+    mkdirSync(dataDir, { recursive: true });
+    this.db = new DatabaseSync(join(dataDir, "homepivot.db"));
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
     `);
 
-    // 旧版本数据库没有 disabled 列，CREATE TABLE IF NOT EXISTS 不会补列，
-    // 这里对既有库做一次幂等迁移，保证升级后停用账号能力可用。
-    const columns = this.db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
-    if (!columns.some((column) => column.name === "disabled")) {
-      this.db.exec("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;");
+    const applied = new Set(
+      (this.db.prepare("SELECT version FROM schema_migrations").all() as Array<{ version: number }>)
+        .map((row) => Number(row.version))
+    );
+
+    // 0.2.3 及更早版本没有台账：既有库的结构等价于 v1，直接登记基线。
+    // v1 本身全部是 CREATE TABLE IF NOT EXISTS，顺带补齐历史库里可能缺失的表。
+    if (applied.size === 0 && tableExists(this.db, "users")) {
+      MIGRATIONS[0].up(this.db);
+      this.db.prepare("INSERT INTO schema_migrations(version, name, applied_at) VALUES(1, 'legacy-baseline', ?)")
+        .run(new Date().toISOString());
+      applied.add(1);
+    }
+
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) {
+        continue;
+      }
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        migration.up(this.db);
+        this.db.prepare("INSERT INTO schema_migrations(version, name, applied_at) VALUES(?, ?, ?)")
+          .run(migration.version, migration.name, new Date().toISOString());
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    }
+  }
+
+  get schemaVersion(): number {
+    const row = this.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get() as { version: number | null };
+    return Number(row.version ?? 0);
+  }
+
+  get appliedMigrations(): Array<{ version: number; name: string; appliedAt: string }> {
+    return (this.db.prepare("SELECT version, name, applied_at FROM schema_migrations ORDER BY version").all() as Array<Record<string, unknown>>)
+      .map((row) => ({
+        version: Number(row.version),
+        name: String(row.name),
+        appliedAt: String(row.applied_at)
+      }));
+  }
+
+  /** 在单个事务中执行写入；任一步失败全部回滚。 */
+  transaction<T>(run: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
   }
 

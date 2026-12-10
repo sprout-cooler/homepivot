@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { conditionMatches, hashPassword, validateLayout, verifyPassword } from "../src/index";
+import { roomAreaSquareMeters } from "@homepivot/shared";
+import { conditionMatches, hashPassword, validateCalibration, validateLayout, verifyPassword } from "../src/index";
 
 describe("领域规则", () => {
   it("密码摘要可以验证原生密码", () => {
@@ -52,5 +53,38 @@ describe("领域规则", () => {
     expect(clamped.imageScale).toBe(0.1);
     expect(clamped.imageX).toBe(120);
     expect(clamped.imageY).toBe(-40);
+  });
+
+  it("比例标定按两点距离换算米/像素，并拒绝无效输入", () => {
+    const layout = validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [{ id: "room-1", name: "客厅", x: 0, y: 0, width: 400, height: 300 }],
+      devices: [],
+      calibration: { start: { x: 0, y: 0 }, end: { x: 100, y: 0 }, lengthM: 5 }
+    });
+    expect(layout.calibration).not.toBeNull();
+    expect(layout.calibration?.metersPerPixel).toBeCloseTo(0.05, 6);
+    // scale 与标定结果保持一致，供旧前端或面积统计直接使用。
+    expect(layout.scale).toBeCloseTo(0.05, 6);
+    expect(layout.calibration?.lengthM).toBe(5);
+
+    const area = roomAreaSquareMeters({ width: 400, height: 300 }, layout.calibration?.metersPerPixel);
+    expect(area).toBeCloseTo(300, 6);
+
+    expect(() => validateCalibration({ start: { x: 0, y: 0 }, end: { x: 0, y: 0 }, lengthM: 5 })).toThrow("不能重合");
+    expect(() => validateCalibration({ start: { x: 0, y: 0 }, end: { x: 10, y: 0 }, lengthM: 0 })).toThrow("必须大于 0");
+    expect(validateCalibration(null)).toBeNull();
+  });
+
+  it("忽略客户端伪造的米/像素值，始终按端点重算", () => {
+    const calibration = validateCalibration({
+      start: { x: 0, y: 0 },
+      end: { x: 200, y: 0 },
+      lengthM: 10,
+      metersPerPixel: 999
+    });
+    expect(calibration?.metersPerPixel).toBeCloseTo(0.05, 6);
   });
 });

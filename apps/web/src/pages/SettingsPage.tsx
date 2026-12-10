@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { EmptyState, Icon, PageHeader, StatusChip, domainIcon } from "../components/ui";
 
@@ -34,7 +34,7 @@ function domainRank(domain: string): number {
   return index === -1 ? domainOrder.length : index;
 }
 
-export function SettingsPage() {
+export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
@@ -44,6 +44,9 @@ export function SettingsPage() {
   const [query, setQuery] = useState("");
   const [activeDomain, setActiveDomain] = useState("all");
   const [message, setMessage] = useState("");
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMessage, setBackupMessage] = useState("");
+  const importRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     api<Settings>("/settings/ha").then((value) => {
@@ -116,6 +119,54 @@ export function SettingsPage() {
       setToken("");
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "保存失败");
+    }
+  }
+
+  async function exportBackup() {
+    setBackupBusy(true);
+    setBackupMessage("");
+    try {
+      const bundle = await api<unknown>("/backup");
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `homepivot-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      setBackupMessage("备份已导出");
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "导出失败");
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function onImportSelected(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0] ?? null;
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    if (!window.confirm("导入会替换当前账号、户型、底图与规则，并让所有会话失效。确认继续？")) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMessage("");
+    try {
+      const text = await file.text();
+      const result = await api<{ imported: { users: number; layouts: number; rules: number; image: boolean } }>("/backup/import", {
+        method: "POST",
+        body: text
+      });
+      setBackupMessage(
+        `导入完成：账号 ${result.imported.users}、户型 ${result.imported.layouts}、规则 ${result.imported.rules}${result.imported.image ? "、含底图" : ""}。请重新登录。`
+      );
+      window.setTimeout(() => window.location.reload(), 1200);
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "导入失败");
+    } finally {
+      setBackupBusy(false);
     }
   }
 
@@ -290,6 +341,44 @@ export function SettingsPage() {
           </small>
         </section>
       </div>
+
+      {isAdmin && (
+        <section className="panel form-panel">
+          <div className="panel-head">
+            <div>
+              <h2>备份与迁移</h2>
+              <p>导出连接设置、本地账号（含密码摘要）、户型布局和规则；导入前会校验备份的 schema 版本。</p>
+            </div>
+            <span className="panel-icon">
+              <Icon name="save" size={18} />
+            </span>
+          </div>
+          <div className="backup-actions">
+            <button className="btn ghost small" disabled={backupBusy} onClick={() => void exportBackup()}>
+              <Icon name="save" size={15} />
+              导出备份
+            </button>
+            <input
+              ref={importRef}
+              type="file"
+              accept="application/json,.json"
+              className="visually-hidden"
+              onChange={(event) => void onImportSelected(event)}
+            />
+            <button className="btn ghost small" disabled={backupBusy} onClick={() => importRef.current?.click()}>
+              导入备份
+            </button>
+            {backupMessage && (
+              <span className={backupMessage.includes("完成") || backupMessage.includes("已导出") ? "notice-inline ok" : "notice-inline error"}>
+                {backupMessage}
+              </span>
+            )}
+          </div>
+          <small className="muted">
+            导入会替换当前本地账号、户型（含底图）与规则，并注销全部会话；网关账号由 fnOS 维护，不受影响。
+          </small>
+        </section>
+      )}
 
       <div className="form-actions">
         <button className="btn" onClick={() => void save()} disabled={!settings}>

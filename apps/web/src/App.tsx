@@ -173,7 +173,7 @@ export function App() {
             {page === "rules" && <RulesPage isAdmin={user.role === "admin"} />}
             {page === "audit" && <AuditPage />}
             {page === "accounts" && <AccountsPage user={user} />}
-            {page === "settings" && <SettingsPage />}
+            {page === "settings" && <SettingsPage isAdmin={user.role === "admin"} />}
           </div>
         </main>
       </div>
