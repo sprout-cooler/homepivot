@@ -13,7 +13,7 @@
 | Tag 指向提交 | `faf805bb78f40753920692d43a66da31d87e33bb` |
 | 提交说明 | `release: v0.2.5` |
 | 三远端 tag 一致性 | GitHub / Gitee / GitCode 均为 `fabf1d5a…` |
-| 发布后 main 最新提交 | `97ec67e`（清理 releases/ 旧版本包） |
+| 发布后 main | 发布提交 `faf805b`，其后为 releases 清理与本核对清单提交 |
 
 ## 2. FPK 安装包与签名
 
