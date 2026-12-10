@@ -13,6 +13,7 @@ import {
 } from "./layout-image.js";
 
 const BACKUP_FORMAT = "homepivot-backup";
+const BACKUP_FEATURES = ["polygon-rooms"] as const;
 
 function badRequest(code: string, message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400, code });
@@ -85,6 +86,7 @@ export function buildBackup(context: AppContext): BackupBundle {
   return {
     format: BACKUP_FORMAT,
     schemaVersion: context.store.schemaVersion,
+    features: [...BACKUP_FEATURES],
     appVersion: readAppVersion(),
     createdAt: new Date().toISOString(),
     data: {
@@ -243,6 +245,19 @@ function parseBackup(input: unknown, currentSchemaVersion: number): ParsedBackup
       "BACKUP_VERSION_UNSUPPORTED",
       `备份 schema 版本 ${schemaVersion} 高于当前支持的 ${currentSchemaVersion}，请先升级 HomePivot`
     );
+  }
+  if (input.features !== undefined) {
+    if (!Array.isArray(input.features) || input.features.some((item) => typeof item !== "string")) {
+      throw badRequest("INVALID_BACKUP", "备份能力标记格式无效");
+    }
+    for (const feature of input.features) {
+      if (!(BACKUP_FEATURES as readonly string[]).includes(feature)) {
+        throw badRequest(
+          "BACKUP_FEATURE_UNSUPPORTED",
+          `备份包含当前版本不支持的布局能力：${feature}，请先升级 HomePivot`
+        );
+      }
+    }
   }
   if (!isRecord(input.data)) {
     throw badRequest("INVALID_BACKUP", "备份缺少数据段");

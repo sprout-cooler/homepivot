@@ -10,7 +10,7 @@
 - `entities`：实体标识、域、名称、区域、状态和属性。
 - `facts`：状态事实记录，包含来源与观察时间。
 - `commands`：命令票、请求人、动作、参数、状态和结果。
-- `layouts`：2D 布局 JSON。
+- `layouts`：2D 布局 JSON。房间可带可选 `points`（绝对画布坐标、首尾不重复）；缺省表示矩形。自由形状的 `x/y/width/height` 由服务端按顶点重算，备份 `schemaVersion=3` 并带 `polygon-rooms` 能力标记。
 - `rules`：规则定义、模式、启用状态和授权人。
 - `rule_runs`：规则评估与执行记录。
 - `audit`：审计事件。

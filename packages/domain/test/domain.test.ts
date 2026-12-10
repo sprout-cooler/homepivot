@@ -87,4 +87,97 @@ describe("领域规则", () => {
     });
     expect(calibration?.metersPerPixel).toBeCloseTo(0.05, 6);
   });
+
+  it("自由形状房间按顶点重算外接框，忽略客户端伪造的 x/y/width/height", () => {
+    const layout = validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [{
+        id: "room-1",
+        name: "L 形",
+        x: 999,
+        y: 999,
+        width: 1,
+        height: 1,
+        points: [
+          { x: 100, y: 100 },
+          { x: 300, y: 100 },
+          { x: 300, y: 200 },
+          { x: 200, y: 200 },
+          { x: 200, y: 300 },
+          { x: 100, y: 300 }
+        ]
+      }],
+      devices: []
+    });
+    expect(layout.rooms[0]).toMatchObject({
+      x: 100,
+      y: 100,
+      width: 200,
+      height: 200
+    });
+    expect(layout.rooms[0].points).toHaveLength(6);
+  });
+
+  it("自由形状房间拒绝顶点不足、非有限坐标、自交、零面积和越界", () => {
+    const base = { name: "test", width: 1000, height: 700, devices: [] };
+    const room = (points: unknown) => ({
+      id: "room-1",
+      name: "测试",
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      points
+    });
+
+    expect(() => validateLayout({ ...base, rooms: [room([{ x: 0, y: 0 }, { x: 10, y: 0 }])] }))
+      .toThrow("至少需要 3 个顶点");
+    expect(() => validateLayout({ ...base, rooms: [room([{ x: 0, y: 0 }, { x: Number.NaN, y: 0 }, { x: 10, y: 10 }])] }))
+      .toThrow("有限数值");
+    expect(() => validateLayout({ ...base, rooms: [room([
+      { x: 0, y: 0 },
+      { x: 100, y: 100 },
+      { x: 100, y: 0 },
+      { x: 0, y: 100 }
+    ])] })).toThrow("不能自交");
+    expect(() => validateLayout({ ...base, rooms: [room([
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 200, y: 0 }
+    ])] })).toThrow();
+    expect(() => validateLayout({ ...base, rooms: [room([
+      { x: 0, y: 0 },
+      { x: 1100, y: 0 },
+      { x: 1100, y: 100 },
+      { x: 0, y: 100 }
+    ])] })).toThrow("超出画布范围");
+  });
+
+  it("旧矩形房间数据继续兼容，并拒绝零面积与越界", () => {
+    const layout = validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [{ id: "room-1", name: "客厅", x: 20, y: 30, width: 400, height: 300 }],
+      devices: []
+    });
+    expect(layout.rooms[0]).toEqual({ id: "room-1", name: "客厅", x: 20, y: 30, width: 400, height: 300 });
+
+    expect(() => validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [{ id: "room-1", name: "零面积", x: 0, y: 0, width: 0, height: 100 }],
+      devices: []
+    })).toThrow("面积必须大于 0");
+    expect(() => validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [{ id: "room-1", name: "越界", x: 900, y: 0, width: 200, height: 100 }],
+      devices: []
+    })).toThrow("超出画布范围");
+  });
 });

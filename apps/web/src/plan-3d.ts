@@ -1,20 +1,16 @@
-import { roomAreaSquareMeters } from "../../../packages/shared/src/index";
+import {
+  roomAreaSquareMeters,
+  roomLabelPoint,
+  roomOutline,
+  type LayoutRoom
+} from "../../../packages/shared/src/index";
 
 /**
  * 2D 户型到 3D 轴测图的纯几何转换。
  *
- * 这里不引入 three.js 等运行时依赖：把房间矩形挤出成墙、把设备落点抬到悬浮高度，
+ * 这里不引入 three.js 等运行时依赖：把房间轮廓挤出成墙、把设备落点抬到悬浮高度，
  * 再用正交轴测投影成 SVG 多边形。配色与光照交给 CSS 变量，随亮/暗主题自动切换。
  */
-
-export interface Plan3DRoomInput {
-  id: string;
-  name: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
 
 export interface Plan3DDeviceInput {
   entityId: string;
@@ -25,7 +21,7 @@ export interface Plan3DDeviceInput {
 export interface Plan3DLayoutInput {
   width: number;
   height: number;
-  rooms: Plan3DRoomInput[];
+  rooms: LayoutRoom[];
   devices: Plan3DDeviceInput[];
   calibration?: { metersPerPixel: number } | null;
   scale?: number | null;
@@ -82,6 +78,14 @@ function pointsString(points: Plan3DPoint[]): string {
   return points.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ");
 }
 
+/** 按边的走向复用四类墙面配色；多边形每条边都会生成一面墙。 */
+function wallClassName(dx: number, dy: number): string {
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? "room-3d-wall-north" : "room-3d-wall-south";
+  }
+  return dy >= 0 ? "room-3d-wall-east" : "room-3d-wall-west";
+}
+
 function metersPerPixel(layout: Plan3DLayoutInput): number | null {
   const value = layout.calibration?.metersPerPixel ?? layout.scale ?? null;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
@@ -104,13 +108,10 @@ function sceneBounds(layout: Plan3DLayoutInput, wallHeight: number, deviceHeight
   track(projectPoint(0, layout.height, wallHeight));
   track(projectPoint(layout.width, layout.height, 0));
   for (const room of layout.rooms) {
-    for (const [x, y] of [
-      [room.x, room.y],
-      [room.x + room.width, room.y],
-      [room.x + room.width, room.y + room.height],
-      [room.x, room.y + room.height]
-    ]) {
-      track(projectPoint(x, y, wallHeight));
+    // 自由形状必须遍历全部顶点，不能只看外接框四角。
+    for (const point of roomOutline(room)) {
+      track(projectPoint(point.x, point.y, 0));
+      track(projectPoint(point.x, point.y, wallHeight));
     }
   }
   for (const device of layout.devices) {
@@ -133,28 +134,26 @@ export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
   const mpp = metersPerPixel(layout);
 
   // 深度越小（x+y 越小）在屏幕上越靠上，先画远处，保证近处房间覆盖远处。
-  const sortedRooms = [...layout.rooms].sort(
-    (a, b) => (a.x + a.y + a.width + a.height) - (b.x + b.y + b.width + b.height)
-  );
+  const roomDepth = (room: LayoutRoom): number => {
+    const points = roomOutline(room);
+    return points.length === 0 ? room.x + room.y : Math.max(...points.map((point) => point.x + point.y));
+  };
+  const sortedRooms = [...layout.rooms].sort((a, b) => roomDepth(a) - roomDepth(b));
 
   const rooms: Plan3DRoom[] = sortedRooms.map((room) => {
-    const corners = [
-      { x: room.x, y: room.y },
-      { x: room.x + room.width, y: room.y },
-      { x: room.x + room.width, y: room.y + room.height },
-      { x: room.x, y: room.y + room.height }
-    ];
+    const corners = roomOutline(room);
     const floorPoints = corners.map((corner) => projectPoint(corner.x, corner.y, 0));
     const topPoints = corners.map((corner) => projectPoint(corner.x, corner.y, wallHeight));
-    const wallNames = ["room-3d-wall-north", "room-3d-wall-east", "room-3d-wall-south", "room-3d-wall-west"];
-    const walls: Plan3DFace[] = corners.map((_, index) => {
+    const walls: Plan3DFace[] = corners.map((corner, index) => {
       const next = (index + 1) % corners.length;
+      const following = corners[next];
       return {
         points: pointsString([floorPoints[index], floorPoints[next], topPoints[next], topPoints[index]]),
-        className: wallNames[index]
+        className: wallClassName(following.x - corner.x, following.y - corner.y)
       };
     });
-    const center = projectPoint(room.x + room.width / 2, room.y + room.height / 2, wallHeight * 0.55);
+    const label = roomLabelPoint(room);
+    const center = projectPoint(label.x, label.y, wallHeight * 0.55);
     return {
       id: room.id,
       name: room.name,

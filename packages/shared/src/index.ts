@@ -46,13 +46,21 @@ export interface LayoutDevice {
   y: number;
 }
 
+export interface LayoutPoint {
+  x: number;
+  y: number;
+}
+
 export interface LayoutRoom {
   id: string;
   name: string;
+  /** 外接框；points 存在时由服务端按顶点重算，客户端不能伪造。 */
   x: number;
   y: number;
   width: number;
   height: number;
+  /** 自由形状顶点（绝对画布坐标，首尾不重复）；缺省或空数组表示矩形。 */
+  points?: LayoutPoint[] | null;
 }
 
 export interface LayoutCalibrationPoint {
@@ -119,15 +127,725 @@ export function createLayoutCalibration(
   };
 }
 
-/** 房间面积（平方米）。未标定时返回 null。 */
+const GEOMETRY_EPSILON = 1e-6;
+
+function isFinitePoint(point: LayoutPoint | null | undefined): point is LayoutPoint {
+  return Boolean(point) && Number.isFinite(point?.x) && Number.isFinite(point?.y);
+}
+
+function samePoint(a: LayoutPoint, b: LayoutPoint, epsilon = GEOMETRY_EPSILON): boolean {
+  return Math.abs(a.x - b.x) <= epsilon && Math.abs(a.y - b.y) <= epsilon;
+}
+
+function pointKey(point: LayoutPoint): string {
+  return `${Math.round(point.x / GEOMETRY_EPSILON)},${Math.round(point.y / GEOMETRY_EPSILON)}`;
+}
+
+function copyPoint(point: LayoutPoint): LayoutPoint {
+  return { x: point.x, y: point.y };
+}
+
+function dedupePolygonPoints(input: readonly LayoutPoint[]): LayoutPoint[] {
+  if (!Array.isArray(input)) {
+    return [];
+  }
+  const points: LayoutPoint[] = [];
+  for (const point of input) {
+    if (!isFinitePoint(point)) {
+      throw new Error("多边形顶点必须是有限坐标");
+    }
+    if (points.length === 0 || !samePoint(points[points.length - 1], point)) {
+      points.push(copyPoint(point));
+    }
+  }
+  if (points.length > 1 && samePoint(points[0], points[points.length - 1])) {
+    points.pop();
+  }
+  return points;
+}
+
+/**
+ * 规范化多边形：去掉连续重复点和首尾重复点，再移除位于相邻两点之间、位于同一直线上的多余顶点。
+ * 返回的顶点首尾不重复；顶点不足 3 个时抛错。
+ */
+export function normalizePolygon(input: readonly LayoutPoint[]): LayoutPoint[] {
+  let points = dedupePolygonPoints(input);
+  if (points.length < 3) {
+    throw new Error("多边形至少需要 3 个顶点");
+  }
+
+  let guard = points.length + 1;
+  while (points.length >= 3 && guard > 0) {
+    guard -= 1;
+    const next: LayoutPoint[] = [];
+    let removed = false;
+    for (let index = 0; index < points.length; index += 1) {
+      const prev = points[(index - 1 + points.length) % points.length];
+      const current = points[index];
+      const following = points[(index + 1) % points.length];
+      const baseX = following.x - prev.x;
+      const baseY = following.y - prev.y;
+      const baseLength = Math.hypot(baseX, baseY);
+      if (baseLength <= GEOMETRY_EPSILON) {
+        removed = true;
+        continue;
+      }
+      const cross = (current.x - prev.x) * baseY - (current.y - prev.y) * baseX;
+      const distance = Math.abs(cross) / baseLength;
+      const dot = (current.x - prev.x) * (current.x - following.x)
+        + (current.y - prev.y) * (current.y - following.y);
+      if (distance <= GEOMETRY_EPSILON && dot <= 0) {
+        removed = true;
+        continue;
+      }
+      next.push(current);
+    }
+    if (!removed) {
+      break;
+    }
+    points = next;
+  }
+
+  if (points.length < 3) {
+    throw new Error("多边形至少需要 3 个有效顶点");
+  }
+  return points;
+}
+
+function polygonSignedArea(points: readonly LayoutPoint[]): number {
+  let sum = 0;
+  for (let index = 0; index < points.length; index += 1) {
+    const current = points[index];
+    const next = points[(index + 1) % points.length];
+    sum += current.x * next.y - next.x * current.y;
+  }
+  return sum / 2;
+}
+
+function pointOnSegment(point: LayoutPoint, start: LayoutPoint, end: LayoutPoint): boolean {
+  const cross = (end.x - start.x) * (point.y - start.y) - (end.y - start.y) * (point.x - start.x);
+  if (Math.abs(cross) > GEOMETRY_EPSILON * 10) {
+    return false;
+  }
+  const dot = (point.x - start.x) * (point.x - end.x) + (point.y - start.y) * (point.y - end.y);
+  return dot <= GEOMETRY_EPSILON * 10;
+}
+
+function orientation(a: LayoutPoint, b: LayoutPoint, c: LayoutPoint): number {
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+function segmentsIntersect(a: LayoutPoint, b: LayoutPoint, c: LayoutPoint, d: LayoutPoint): boolean {
+  const o1 = orientation(a, b, c);
+  const o2 = orientation(a, b, d);
+  const o3 = orientation(c, d, a);
+  const o4 = orientation(c, d, b);
+  if ((o1 > 0 && o2 < 0 || o1 < 0 && o2 > 0) && (o3 > 0 && o4 < 0 || o3 < 0 && o4 > 0)) {
+    return true;
+  }
+  if (Math.abs(o1) <= GEOMETRY_EPSILON && pointOnSegment(c, a, b)) return true;
+  if (Math.abs(o2) <= GEOMETRY_EPSILON && pointOnSegment(d, a, b)) return true;
+  if (Math.abs(o3) <= GEOMETRY_EPSILON && pointOnSegment(a, c, d)) return true;
+  if (Math.abs(o4) <= GEOMETRY_EPSILON && pointOnSegment(b, c, d)) return true;
+  return false;
+}
+
+/** 判断多边形是否为简单多边形：顶点有效、无自交、无重合顶点且面积大于 0。 */
+export function isSimplePolygon(input: readonly LayoutPoint[]): boolean {
+  let points: LayoutPoint[];
+  try {
+    points = dedupePolygonPoints(input);
+  } catch {
+    return false;
+  }
+  if (points.length < 3) {
+    return false;
+  }
+  for (let index = 0; index < points.length; index += 1) {
+    const next = points[(index + 1) % points.length];
+    if (samePoint(points[index], next)) {
+      return false;
+    }
+  }
+  for (let first = 0; first < points.length; first += 1) {
+    const firstEnd = points[(first + 1) % points.length];
+    for (let second = first + 1; second < points.length; second += 1) {
+      if (second === first || second === (first + 1) % points.length || first === (second + 1) % points.length) {
+        continue;
+      }
+      const secondEnd = points[(second + 1) % points.length];
+      if (segmentsIntersect(points[first], firstEnd, points[second], secondEnd)) {
+        return false;
+      }
+    }
+  }
+  return Math.abs(polygonSignedArea(points)) > GEOMETRY_EPSILON;
+}
+
+/** 点是否落在房间内（矩形按外接框，自由形状按多边形）。 */
+export function pointInRoom(point: LayoutPoint, room: Pick<LayoutRoom, "x" | "y" | "width" | "height" | "points">): boolean {
+  if (!isFinitePoint(point)) {
+    return false;
+  }
+  const points = room.points;
+  if (Array.isArray(points) && points.length >= 3) {
+    return pointInPolygon(point, points);
+  }
+  const right = room.x + room.width;
+  const bottom = room.y + room.height;
+  return point.x >= room.x - GEOMETRY_EPSILON
+    && point.x <= right + GEOMETRY_EPSILON
+    && point.y >= room.y - GEOMETRY_EPSILON
+    && point.y <= bottom + GEOMETRY_EPSILON;
+}
+
+function pointInPolygon(point: LayoutPoint, polygon: readonly LayoutPoint[]): boolean {
+  let inside = false;
+  for (let index = 0; index < polygon.length; index += 1) {
+    const start = polygon[index];
+    const end = polygon[(index + 1) % polygon.length];
+    if (pointOnSegment(point, start, end)) {
+      return true;
+    }
+    const crosses = (start.y > point.y) !== (end.y > point.y);
+    if (crosses) {
+      const x = (end.x - start.x) * (point.y - start.y) / (end.y - start.y) + start.x;
+      if (point.x < x) {
+        inside = !inside;
+      }
+    }
+  }
+  return inside;
+}
+
+/** 房间轮廓顶点；矩形返回四个角点，自由形状返回保存的顶点。 */
+export function roomOutline(room: Pick<LayoutRoom, "x" | "y" | "width" | "height" | "points">): LayoutPoint[] {
+  if (Array.isArray(room.points) && room.points.length >= 3) {
+    return room.points.map(copyPoint);
+  }
+  return [
+    { x: room.x, y: room.y },
+    { x: room.x + room.width, y: room.y },
+    { x: room.x + room.width, y: room.y + room.height },
+    { x: room.x, y: room.y + room.height }
+  ];
+}
+
+/** 房间外接框；自由形状按全部顶点计算。 */
+export function roomBounds(
+  room: Pick<LayoutRoom, "x" | "y" | "width" | "height" | "points">
+): { x: number; y: number; width: number; height: number } {
+  const points = roomOutline(room);
+  if (points.length === 0) {
+    return { x: room.x, y: room.y, width: room.width, height: room.height };
+  }
+  let minX = points[0].x;
+  let minY = points[0].y;
+  let maxX = points[0].x;
+  let maxY = points[0].y;
+  for (const point of points) {
+    minX = Math.min(minX, point.x);
+    minY = Math.min(minY, point.y);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/** 房间面积（平方米）。矩形和多边形统一使用鞋带公式，未标定时返回 null。 */
 export function roomAreaSquareMeters(
-  room: Pick<LayoutRoom, "width" | "height">,
+  room: Pick<LayoutRoom, "width" | "height"> & Pick<Partial<LayoutRoom>, "x" | "y" | "points">,
   metersPerPixel: number | null | undefined
 ): number | null {
   if (!metersPerPixel || !Number.isFinite(metersPerPixel) || metersPerPixel <= 0) {
     return null;
   }
-  return room.width * room.height * metersPerPixel * metersPerPixel;
+  let area: number;
+  if (Array.isArray(room.points) && room.points.length >= 3) {
+    area = Math.abs(polygonSignedArea(room.points));
+  } else {
+    area = Math.abs(room.width * room.height);
+  }
+  return area * metersPerPixel * metersPerPixel;
+}
+
+/** 房间标签内部点：质心在多边形内时用质心，否则回退到内部采样点。 */
+export function roomLabelPoint(
+  room: Pick<LayoutRoom, "x" | "y" | "width" | "height" | "points">
+): LayoutPoint {
+  const points = roomOutline(room);
+  if (points.length < 3) {
+    return { x: room.x + room.width / 2, y: room.y + room.height / 2 };
+  }
+  const centroid = polygonCentroid(points);
+  if (pointInPolygon(centroid, points)) {
+    return centroid;
+  }
+  const bounds = roomBounds({ ...room, points });
+  const sampled = sampleInteriorPoint(points, bounds);
+  return sampled ?? centroid;
+}
+
+function polygonCentroid(points: readonly LayoutPoint[]): LayoutPoint {
+  let area2 = 0;
+  let x = 0;
+  let y = 0;
+  for (let index = 0; index < points.length; index += 1) {
+    const current = points[index];
+    const next = points[(index + 1) % points.length];
+    const cross = current.x * next.y - next.x * current.y;
+    area2 += cross;
+    x += (current.x + next.x) * cross;
+    y += (current.y + next.y) * cross;
+  }
+  if (Math.abs(area2) <= GEOMETRY_EPSILON) {
+    const sum = points.reduce((acc, point) => ({ x: acc.x + point.x, y: acc.y + point.y }), { x: 0, y: 0 });
+    return { x: sum.x / points.length, y: sum.y / points.length };
+  }
+  return { x: x / (3 * area2), y: y / (3 * area2) };
+}
+
+function sampleInteriorPoint(
+  points: readonly LayoutPoint[],
+  bounds: { x: number; y: number; width: number; height: number }
+): LayoutPoint | null {
+  const rows = 24;
+  const candidates = new Set<number>();
+  const centroid = polygonCentroid(points);
+  candidates.add(centroid.y);
+  candidates.add(bounds.y + bounds.height / 2);
+  for (let row = 1; row < rows; row += 1) {
+    candidates.add(bounds.y + (bounds.height * row) / rows);
+  }
+  for (const y of candidates) {
+    const intersections: number[] = [];
+    for (let index = 0; index < points.length; index += 1) {
+      const start = points[index];
+      const end = points[(index + 1) % points.length];
+      if ((start.y > y) === (end.y > y)) {
+        continue;
+      }
+      intersections.push((end.x - start.x) * (y - start.y) / (end.y - start.y) + start.x);
+    }
+    intersections.sort((a, b) => a - b);
+    for (let index = 0; index + 1 < intersections.length; index += 2) {
+      const midX = (intersections[index] + intersections[index + 1]) / 2;
+      const candidate = { x: midX, y };
+      if (pointInPolygon(candidate, points)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+interface RectangleLike {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function uniqueSorted(values: number[]): number[] {
+  values.sort((a, b) => a - b);
+  const result: number[] = [];
+  for (const value of values) {
+    if (result.length === 0 || Math.abs(value - result[result.length - 1]) > GEOMETRY_EPSILON) {
+      result.push(value);
+    }
+  }
+  return result;
+}
+
+function normalizeAngle(angle: number): number {
+  let value = angle;
+  while (value <= -Math.PI) value += Math.PI * 2;
+  while (value > Math.PI) value -= Math.PI * 2;
+  return value;
+}
+
+/**
+ * 矩形并集：坐标压缩后沿空格子边界追踪闭合轮廓，内部拼块不会保留。
+ * 只接受一个连通、无内部空洞的结果；否则抛错让调用方提示用户调整房间位置。
+ */
+export function unionRectanglesToPolygon(rectangles: readonly RectangleLike[]): LayoutPoint[] {
+  const rects = rectangles.filter((rect) => (
+    Number.isFinite(rect.x)
+    && Number.isFinite(rect.y)
+    && Number.isFinite(rect.width)
+    && Number.isFinite(rect.height)
+    && rect.width > 0
+    && rect.height > 0
+  ));
+  if (rects.length === 0) {
+    throw new Error("至少需要一个有效矩形才能合并");
+  }
+
+  const xs = uniqueSorted(rects.flatMap((rect) => [rect.x, rect.x + rect.width]));
+  const ys = uniqueSorted(rects.flatMap((rect) => [rect.y, rect.y + rect.height]));
+  if (xs.length < 2 || ys.length < 2) {
+    throw new Error("矩形尺寸无效");
+  }
+
+  const columns = xs.length - 1;
+  const rows = ys.length - 1;
+  const occupied: boolean[][] = Array.from({ length: rows }, () => Array<boolean>(columns).fill(false));
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const centerX = (xs[column] + xs[column + 1]) / 2;
+      const centerY = (ys[row] + ys[row + 1]) / 2;
+      occupied[row][column] = rects.some((rect) => (
+        centerX >= rect.x - GEOMETRY_EPSILON
+        && centerX <= rect.x + rect.width + GEOMETRY_EPSILON
+        && centerY >= rect.y - GEOMETRY_EPSILON
+        && centerY <= rect.y + rect.height + GEOMETRY_EPSILON
+      ));
+    }
+  }
+
+  interface DirectedEdge {
+    a: LayoutPoint;
+    b: LayoutPoint;
+    used: boolean;
+  }
+  const edges: DirectedEdge[] = [];
+  const addEdge = (a: LayoutPoint, b: LayoutPoint): void => {
+    edges.push({ a, b, used: false });
+  };
+
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      if (!occupied[row][column]) {
+        continue;
+      }
+      const left = xs[column];
+      const right = xs[column + 1];
+      const top = ys[row];
+      const bottom = ys[row + 1];
+      if (row === 0 || !occupied[row - 1][column]) {
+        addEdge({ x: left, y: top }, { x: right, y: top });
+      }
+      if (column === columns - 1 || !occupied[row][column + 1]) {
+        addEdge({ x: right, y: top }, { x: right, y: bottom });
+      }
+      if (row === rows - 1 || !occupied[row + 1][column]) {
+        addEdge({ x: right, y: bottom }, { x: left, y: bottom });
+      }
+      if (column === 0 || !occupied[row][column - 1]) {
+        addEdge({ x: left, y: bottom }, { x: left, y: top });
+      }
+    }
+  }
+
+  const outgoing = new Map<string, number[]>();
+  for (let index = 0; index < edges.length; index += 1) {
+    const key = pointKey(edges[index].a);
+    const list = outgoing.get(key);
+    if (list) {
+      list.push(index);
+    } else {
+      outgoing.set(key, [index]);
+    }
+  }
+
+  const chooseNext = (previous: DirectedEdge, candidates: number[]): number | null => {
+    const incoming = Math.atan2(previous.b.y - previous.a.y, previous.b.x - previous.a.x);
+    let bestIndex: number | null = null;
+    let bestTurn = Number.POSITIVE_INFINITY;
+    for (const index of candidates) {
+      if (edges[index].used) {
+        continue;
+      }
+      const candidate = edges[index];
+      const outgoingAngle = Math.atan2(candidate.b.y - candidate.a.y, candidate.b.x - candidate.a.x);
+      const turn = normalizeAngle(outgoingAngle - incoming);
+      if (turn < bestTurn) {
+        bestTurn = turn;
+        bestIndex = index;
+      }
+    }
+    return bestIndex;
+  };
+
+  const loops: LayoutPoint[][] = [];
+  for (let start = 0; start < edges.length; start += 1) {
+    if (edges[start].used) {
+      continue;
+    }
+    const loop: LayoutPoint[] = [];
+    let index = start;
+    const startKey = pointKey(edges[start].a);
+    let closed = false;
+    let guard = edges.length + 1;
+    while (guard > 0) {
+      guard -= 1;
+      const edge = edges[index];
+      edge.used = true;
+      loop.push(copyPoint(edge.a));
+      if (pointKey(edge.b) === startKey) {
+        closed = true;
+        break;
+      }
+      const candidates = outgoing.get(pointKey(edge.b)) ?? [];
+      const nextIndex = chooseNext(edge, candidates);
+      if (nextIndex === null) {
+        break;
+      }
+      index = nextIndex;
+    }
+    if (!closed) {
+      throw new Error("矩形并集边界不闭合，请检查房间是否连成一片");
+    }
+    loops.push(loop);
+  }
+
+  const outer: LayoutPoint[][] = [];
+  for (const loop of loops) {
+    const area = polygonSignedArea(loop);
+    if (Math.abs(area) <= GEOMETRY_EPSILON) {
+      continue;
+    }
+    if (area < 0) {
+      throw new Error("合并结果包含内部空洞，请调整房间位置后重试");
+    }
+    outer.push(loop);
+  }
+  if (outer.length === 0) {
+    throw new Error("合并结果没有有效轮廓");
+  }
+  if (outer.length > 1) {
+    throw new Error("选中的房间没有连成一片，无法合并为单个多边形");
+  }
+  return normalizePolygon(outer[0]);
+}
+
+function projectParam(point: LayoutPoint, start: LayoutPoint, end: LayoutPoint): number | null {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared <= GEOMETRY_EPSILON) {
+    return null;
+  }
+  return ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared;
+}
+
+function lerpPoint(start: LayoutPoint, end: LayoutPoint, t: number): LayoutPoint {
+  return {
+    x: start.x + (end.x - start.x) * t,
+    y: start.y + (end.y - start.y) * t
+  };
+}
+
+/** 任意简单多边形并集；用于自由形状房间继续参与合并。 */
+export function unionPolygonsToPolygon(polygons: readonly (readonly LayoutPoint[])[]): LayoutPoint[] {
+  const valid = polygons.map((polygon) => {
+    const normalized = normalizePolygon(polygon);
+    if (!isSimplePolygon(normalized)) {
+      throw new Error("待合并的房间轮廓不是简单多边形");
+    }
+    return normalized;
+  });
+  if (valid.length === 0) {
+    throw new Error("至少需要一个多边形才能合并");
+  }
+
+  interface SplittableSegment {
+    a: LayoutPoint;
+    b: LayoutPoint;
+    splits: number[];
+  }
+  const segments: SplittableSegment[] = [];
+  for (const polygon of valid) {
+    for (let index = 0; index < polygon.length; index += 1) {
+      segments.push({
+        a: polygon[index],
+        b: polygon[(index + 1) % polygon.length],
+        splits: []
+      });
+    }
+  }
+
+  for (let first = 0; first < segments.length; first += 1) {
+    for (let second = first + 1; second < segments.length; second += 1) {
+      const one = segments[first];
+      const two = segments[second];
+      const rx = one.b.x - one.a.x;
+      const ry = one.b.y - one.a.y;
+      const sx = two.b.x - two.a.x;
+      const sy = two.b.y - two.a.y;
+      const denominator = rx * sy - ry * sx;
+      const qpx = two.a.x - one.a.x;
+      const qpy = two.a.y - one.a.y;
+      if (Math.abs(denominator) > GEOMETRY_EPSILON) {
+        const t = (qpx * sy - qpy * sx) / denominator;
+        const u = (qpx * ry - qpy * rx) / denominator;
+        if (t >= -GEOMETRY_EPSILON && t <= 1 + GEOMETRY_EPSILON && u >= -GEOMETRY_EPSILON && u <= 1 + GEOMETRY_EPSILON) {
+          one.splits.push(Math.min(1, Math.max(0, t)));
+          two.splits.push(Math.min(1, Math.max(0, u)));
+        }
+      } else if (Math.abs(qpx * ry - qpy * rx) <= GEOMETRY_EPSILON) {
+        for (const point of [two.a, two.b]) {
+          const t = projectParam(point, one.a, one.b);
+          if (t !== null && t >= -GEOMETRY_EPSILON && t <= 1 + GEOMETRY_EPSILON) {
+            one.splits.push(Math.min(1, Math.max(0, t)));
+          }
+        }
+        for (const point of [one.a, one.b]) {
+          const u = projectParam(point, two.a, two.b);
+          if (u !== null && u >= -GEOMETRY_EPSILON && u <= 1 + GEOMETRY_EPSILON) {
+            two.splits.push(Math.min(1, Math.max(0, u)));
+          }
+        }
+      }
+    }
+  }
+
+  const unique = new Map<string, { a: LayoutPoint; b: LayoutPoint }>();
+  for (const segment of segments) {
+    const values = [0, 1, ...segment.splits].sort((a, b) => a - b);
+    for (let index = 0; index + 1 < values.length; index += 1) {
+      if (values[index + 1] - values[index] <= GEOMETRY_EPSILON) {
+        continue;
+      }
+      const a = lerpPoint(segment.a, segment.b, values[index]);
+      const b = lerpPoint(segment.a, segment.b, values[index + 1]);
+      if (samePoint(a, b)) {
+        continue;
+      }
+      const aKey = pointKey(a);
+      const bKey = pointKey(b);
+      const key = aKey < bKey ? `${aKey}|${bKey}` : `${bKey}|${aKey}`;
+      if (!unique.has(key)) {
+        unique.set(key, { a, b });
+      }
+    }
+  }
+
+  const isInsideUnion = (point: LayoutPoint): boolean => valid.some((polygon) => pointInPolygon(point, polygon));
+  interface DirectedEdge {
+    a: LayoutPoint;
+    b: LayoutPoint;
+    used: boolean;
+  }
+  const edges: DirectedEdge[] = [];
+  for (const segment of unique.values()) {
+    const midX = (segment.a.x + segment.b.x) / 2;
+    const midY = (segment.a.y + segment.b.y) / 2;
+    const dx = segment.b.x - segment.a.x;
+    const dy = segment.b.y - segment.a.y;
+    const length = Math.hypot(dx, dy);
+    if (length <= GEOMETRY_EPSILON) {
+      continue;
+    }
+    const offset = 1e-4;
+    const normalX = -dy / length;
+    const normalY = dx / length;
+    const left = { x: midX + normalX * offset, y: midY + normalY * offset };
+    const right = { x: midX - normalX * offset, y: midY - normalY * offset };
+    const insideLeft = isInsideUnion(left);
+    const insideRight = isInsideUnion(right);
+    if (insideLeft === insideRight) {
+      continue;
+    }
+    // 与矩形并集保持同一朝向：内部在左侧，外侧轮廓的鞋带面积为正，内部空洞为负。
+    if (insideLeft) {
+      edges.push({ a: segment.a, b: segment.b, used: false });
+    } else {
+      edges.push({ a: segment.b, b: segment.a, used: false });
+    }
+  }
+
+  const outgoing = new Map<string, number[]>();
+  for (let index = 0; index < edges.length; index += 1) {
+    const key = pointKey(edges[index].a);
+    const list = outgoing.get(key);
+    if (list) {
+      list.push(index);
+    } else {
+      outgoing.set(key, [index]);
+    }
+  }
+
+  const chooseNext = (previous: DirectedEdge, candidates: number[]): number | null => {
+    const incoming = Math.atan2(previous.b.y - previous.a.y, previous.b.x - previous.a.x);
+    let bestIndex: number | null = null;
+    let bestTurn = Number.POSITIVE_INFINITY;
+    for (const index of candidates) {
+      if (edges[index].used) {
+        continue;
+      }
+      const candidate = edges[index];
+      const outgoingAngle = Math.atan2(candidate.b.y - candidate.a.y, candidate.b.x - candidate.a.x);
+      const turn = normalizeAngle(outgoingAngle - incoming);
+      if (turn < bestTurn) {
+        bestTurn = turn;
+        bestIndex = index;
+      }
+    }
+    return bestIndex;
+  };
+
+  const loops: LayoutPoint[][] = [];
+  for (let start = 0; start < edges.length; start += 1) {
+    if (edges[start].used) {
+      continue;
+    }
+    const loop: LayoutPoint[] = [];
+    let index = start;
+    const startKey = pointKey(edges[start].a);
+    let closed = false;
+    let guard = edges.length + 1;
+    while (guard > 0) {
+      guard -= 1;
+      const edge = edges[index];
+      edge.used = true;
+      loop.push(copyPoint(edge.a));
+      if (pointKey(edge.b) === startKey) {
+        closed = true;
+        break;
+      }
+      const nextIndex = chooseNext(edge, outgoing.get(pointKey(edge.b)) ?? []);
+      if (nextIndex === null) {
+        break;
+      }
+      index = nextIndex;
+    }
+    if (!closed) {
+      throw new Error("多边形并集边界不闭合，请检查房间轮廓");
+    }
+    loops.push(loop);
+  }
+
+  const outer: LayoutPoint[][] = [];
+  for (const loop of loops) {
+    const area = polygonSignedArea(loop);
+    if (Math.abs(area) <= GEOMETRY_EPSILON) {
+      continue;
+    }
+    if (area < 0) {
+      throw new Error("合并结果包含内部空洞，请调整房间位置后重试");
+    }
+    outer.push(loop);
+  }
+  if (outer.length === 0) {
+    throw new Error("合并结果没有有效轮廓");
+  }
+  if (outer.length > 1) {
+    throw new Error("选中的房间没有连成一片，无法合并为单个多边形");
+  }
+  return normalizePolygon(outer[0]);
+}
+
+/** 合并多个房间为一个多边形；全部为矩形时走精确矩形并集，否则走任意简单多边形并集。 */
+export function unionRoomsToPolygon(rooms: readonly LayoutRoom[]): LayoutPoint[] {
+  if (!Array.isArray(rooms) || rooms.length < 2) {
+    throw new Error("至少选择两个房间才能合并");
+  }
+  const allRectangles = rooms.every((room) => !Array.isArray(room.points) || room.points.length === 0);
+  if (allRectangles) {
+    return unionRectanglesToPolygon(rooms);
+  }
+  return unionPolygonsToPolygon(rooms.map((room) => roomOutline(room)));
 }
 
 export interface RuleCondition {
@@ -198,6 +916,8 @@ export interface BackupBundle {
   format: "homepivot-backup";
   /** 导出时的数据库 schema 版本。导入端只接受不高于自身版本的备份。 */
   schemaVersion: number;
+  /** 备份依赖的布局能力；旧版本前端/服务端遇到未知能力会拒绝导入，避免把多边形按外接矩形误显示。 */
+  features?: string[];
   appVersion: string;
   createdAt: string;
   data: {

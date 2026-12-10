@@ -65,4 +65,44 @@ describe("3D 户型几何", () => {
     expect(values[2]).toBeGreaterThan(0);
     expect(values[3]).toBeGreaterThan(0);
   });
+
+  it("矩形房间挤出 4 面墙，自由形状按顶点数挤出 N 面墙", () => {
+    const rectangleScene = buildPlan3D({
+      width: 1000,
+      height: 700,
+      calibration: { metersPerPixel: 0.05 },
+      rooms: [{ id: "rect", name: "矩形", x: 100, y: 100, width: 200, height: 150 }],
+      devices: []
+    });
+    expect(rectangleScene.rooms[0].walls).toHaveLength(4);
+
+    const polygonScene = buildPlan3D({
+      width: 1000,
+      height: 700,
+      calibration: { metersPerPixel: 0.05 },
+      rooms: [{
+        id: "l",
+        name: "L 形",
+        x: 100,
+        y: 100,
+        width: 300,
+        height: 300,
+        points: [
+          { x: 100, y: 100 },
+          { x: 400, y: 100 },
+          { x: 400, y: 200 },
+          { x: 250, y: 200 },
+          { x: 250, y: 400 },
+          { x: 100, y: 400 }
+        ]
+      }],
+      devices: []
+    });
+    expect(polygonScene.rooms[0].walls).toHaveLength(6);
+    expect(polygonScene.rooms[0].areaM2).toBeCloseTo(60000 * 0.05 * 0.05, 5);
+    expect(polygonScene.rooms[0].floor.split(" ")).toHaveLength(6);
+    expect(polygonScene.rooms[0].outline.split(" ")).toHaveLength(6);
+    const values = polygonScene.viewBox.split(" ").map(Number);
+    expect(values.every((value) => Number.isFinite(value))).toBe(true);
+  });
 });

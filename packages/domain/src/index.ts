@@ -1,6 +1,11 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, LayoutCalibration, RuleCondition } from "@homepivot/shared";
-import { createLayoutCalibration } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, LayoutPoint, LayoutRoom, RuleCondition } from "@homepivot/shared";
+import {
+  createLayoutCalibration,
+  isSimplePolygon,
+  normalizePolygon,
+  roomBounds
+} from "@homepivot/shared";
 import { actionDescriptor } from "@homepivot/ha-client";
 
 export function hashPassword(password: string, salt = randomBytes(16).toString("hex")): string {
@@ -87,6 +92,102 @@ export function validateCalibration(input: unknown): LayoutCalibration | null {
   }
 }
 
+const MAX_ROOM_VERTICES = 256;
+const BOUNDS_EPSILON = 1e-6;
+
+function ensureInsideCanvas(
+  bounds: { x: number; y: number; width: number; height: number },
+  canvasWidth: number,
+  canvasHeight: number
+): void {
+  if (
+    bounds.x < -BOUNDS_EPSILON
+    || bounds.y < -BOUNDS_EPSILON
+    || bounds.x + bounds.width > canvasWidth + BOUNDS_EPSILON
+    || bounds.y + bounds.height > canvasHeight + BOUNDS_EPSILON
+  ) {
+    throw new Error("房间超出画布范围");
+  }
+}
+
+function validateRoom(input: unknown, canvasWidth: number, canvasHeight: number): LayoutRoom {
+  if (typeof input !== "object" || input === null) {
+    throw new Error("房间数据无效");
+  }
+  const room = input as Record<string, unknown>;
+  const id = typeof room.id === "string" ? room.id.trim() : "";
+  const name = typeof room.name === "string" ? room.name.trim() : "";
+  if (!id || !name) {
+    throw new Error("房间缺少 ID 或名称");
+  }
+
+  const rawPoints = room.points;
+  if (rawPoints !== undefined && rawPoints !== null && !Array.isArray(rawPoints)) {
+    throw new Error("房间顶点数据无效");
+  }
+
+  if (Array.isArray(rawPoints) && rawPoints.length > 0) {
+    if (rawPoints.length < 3) {
+      throw new Error("房间多边形至少需要 3 个顶点");
+    }
+    if (rawPoints.length > MAX_ROOM_VERTICES) {
+      throw new Error(`房间多边形顶点不能超过 ${MAX_ROOM_VERTICES} 个`);
+    }
+    const points: LayoutPoint[] = rawPoints.map((point) => {
+      if (typeof point !== "object" || point === null) {
+        throw new Error("房间顶点坐标无效");
+      }
+      const value = point as Record<string, unknown>;
+      const x = Number(value.x);
+      const y = Number(value.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new Error("房间顶点坐标必须是有限数值");
+      }
+      return { x, y };
+    });
+    let normalized: LayoutPoint[];
+    try {
+      normalized = normalizePolygon(points);
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : "房间多边形数据无效");
+    }
+    if (normalized.length < 3) {
+      throw new Error("房间多边形至少需要 3 个有效顶点");
+    }
+    if (!isSimplePolygon(normalized)) {
+      throw new Error("房间多边形不能自交，且面积必须大于 0");
+    }
+    const bounds = roomBounds({ x: 0, y: 0, width: 0, height: 0, points: normalized });
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      throw new Error("房间多边形面积必须大于 0");
+    }
+    ensureInsideCanvas(bounds, canvasWidth, canvasHeight);
+    // 外接框一律由服务端按顶点重算，客户端提交的 x/y/width/height 不可信。
+    return {
+      id,
+      name,
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      points: normalized
+    };
+  }
+
+  const x = Number(room.x);
+  const y = Number(room.y);
+  const width = Number(room.width);
+  const height = Number(room.height);
+  if (![x, y, width, height].every(Number.isFinite)) {
+    throw new Error("房间数据无效");
+  }
+  if (width <= 0 || height <= 0) {
+    throw new Error("房间面积必须大于 0");
+  }
+  ensureInsideCanvas({ x, y, width, height }, canvasWidth, canvasHeight);
+  return { id, name, x, y, width, height };
+}
+
 export function validateLayout(input: unknown): FloorLayout {
   const value = input as Partial<FloorLayout>;
   if (!value.name || typeof value.name !== "string") {
@@ -95,13 +196,10 @@ export function validateLayout(input: unknown): FloorLayout {
   if (!Number.isFinite(value.width) || !Number.isFinite(value.height) || (value.width ?? 0) <= 0 || (value.height ?? 0) <= 0) {
     throw new Error("布局尺寸必须为正数");
   }
-  const rooms = Array.isArray(value.rooms) ? value.rooms : [];
+  const rooms = Array.isArray(value.rooms)
+    ? value.rooms.map((room) => validateRoom(room, value.width as number, value.height as number))
+    : [];
   const devices = Array.isArray(value.devices) ? value.devices : [];
-  for (const room of rooms) {
-    if (!room.id || !room.name || [room.x, room.y, room.width, room.height].some((item) => !Number.isFinite(item))) {
-      throw new Error("房间数据无效");
-    }
-  }
   for (const device of devices) {
     if (!device.entityId || !Number.isFinite(device.x) || !Number.isFinite(device.y)) {
       throw new Error("设备落点数据无效");

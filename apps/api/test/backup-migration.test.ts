@@ -63,7 +63,7 @@ describe("数据库版本化迁移", () => {
     dirs.push(dataDir);
     const store = new Store(dataDir);
     expect(store.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2]);
+    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3]);
     store.close();
   });
 
@@ -86,7 +86,7 @@ describe("数据库版本化迁移", () => {
 
     const store = new Store(dataDir);
     expect(store.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2]);
+    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3]);
     const columns = store.db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
     expect(columns.some((column) => column.name === "disabled")).toBe(true);
     const row = store.db.prepare("SELECT username, disabled FROM users WHERE id = 'u1'").get() as { username: string; disabled: number };
@@ -190,6 +190,66 @@ describe("配置、账号与户型备份迁移", () => {
     const rules = await second.app.inject({ method: "GET", url: "/api/v1/rules", headers: adminHeaders });
     expect(rules.json()).toHaveLength(1);
     expect(rules.json()[0].name).toBe("客厅灯规则");
+  });
+
+  it("备份带布局能力门禁，并完整保留自由形状房间", async () => {
+    const first = await setup();
+    const saved = await first.app.inject({
+      method: "PUT",
+      url: "/api/v1/layout",
+      headers: adminHeaders,
+      payload: {
+        id: "main",
+        name: "自由形状",
+        width: 1000,
+        height: 700,
+        rooms: [{
+          id: "room-l",
+          name: "L 形客厅",
+          x: 999,
+          y: 999,
+          width: 1,
+          height: 1,
+          points: [
+            { x: 100, y: 100 },
+            { x: 400, y: 100 },
+            { x: 400, y: 200 },
+            { x: 250, y: 200 },
+            { x: 250, y: 400 },
+            { x: 100, y: 400 }
+          ]
+        }],
+        devices: []
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+
+    const bundle = (await first.app.inject({ method: "GET", url: "/api/v1/backup", headers: adminHeaders })).json();
+    expect(bundle.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(bundle.features).toContain("polygon-rooms");
+    expect(bundle.data.layouts[0].rooms[0].points).toHaveLength(6);
+
+    const rejected = await first.app.inject({
+      method: "POST",
+      url: "/api/v1/backup/import",
+      headers: adminHeaders,
+      payload: { ...bundle, features: ["future-room-geometry"] }
+    });
+    expect(rejected.statusCode).toBe(400);
+    expect(rejected.json().error.code).toBe("BACKUP_FEATURE_UNSUPPORTED");
+
+    const second = await setup();
+    const imported = await second.app.inject({
+      method: "POST",
+      url: "/api/v1/backup/import",
+      headers: adminHeaders,
+      payload: bundle
+    });
+    expect(imported.statusCode).toBe(200);
+
+    const restored = (await second.app.inject({ method: "GET", url: "/api/v1/layout", headers: adminHeaders })).json();
+    expect(restored.rooms[0].points).toHaveLength(6);
+    expect(restored.rooms[0]).toMatchObject({ x: 100, y: 100, width: 300, height: 300 });
   });
 
   it("拒绝高于当前 schema 的备份，成员不能导出或导入", async () => {

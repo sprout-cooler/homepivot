@@ -6,13 +6,18 @@ import { Plan3D } from "../components/Plan3D";
 import {
   createLayoutCalibration,
   roomAreaSquareMeters,
-  type LayoutCalibration
+  roomBounds,
+  roomLabelPoint,
+  roomOutline,
+  unionRoomsToPolygon,
+  type LayoutCalibration,
+  type LayoutPoint,
+  type LayoutRoom
 } from "../../../../packages/shared/src/index";
 import { moveRoom, resizeRoom, type ResizeHandle, type RoomRect } from "../room-editor";
 import { detectEnclosedRegions, mapPixelRegionToCanvas, rgbaToWallMask } from "../floorplan-detect";
 
 interface Entity { id: string; name: string }
-interface Room { id: string; name: string; x: number; y: number; width: number; height: number }
 interface DevicePoint { entityId: string; x: number; y: number }
 interface Layout {
   id: string;
@@ -26,7 +31,7 @@ interface Layout {
   height: number;
   scale: number | null;
   calibration: LayoutCalibration | null;
-  rooms: Room[];
+  rooms: LayoutRoom[];
   devices: DevicePoint[];
   updatedAt: string;
 }
@@ -34,7 +39,14 @@ interface Layout {
 type DragState =
   | { kind: "device"; entityId: string }
   | { kind: "image"; startX: number; startY: number; originX: number; originY: number }
-  | { kind: "room-move"; roomId: string; startX: number; startY: number; origin: RoomRect }
+  | {
+    kind: "room-move";
+    roomId: string;
+    startX: number;
+    startY: number;
+    origin: RoomRect;
+    originPoints: LayoutPoint[] | null;
+  }
   | {
     kind: "room-resize";
     roomId: string;
@@ -128,7 +140,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [calibrating, setCalibrating] = useState(false);
   const [calibrationPoints, setCalibrationPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [calibrationLength, setCalibrationLength] = useState("5");
-  const [selectedRoomId, setSelectedRoomId] = useState("");
+  const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
   const [detecting, setDetecting] = useState(false);
   const dragRef = useRef<DragState | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -184,33 +196,43 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: Room) {
+  function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: LayoutRoom) {
     if (!isAdmin || calibrating) {
       return;
     }
     event.stopPropagation();
-    setSelectedRoomId(room.id);
+    const additive = event.ctrlKey || event.metaKey || event.shiftKey;
+    if (additive) {
+      setSelectedRoomIds((current) => current.includes(room.id)
+        ? current.filter((id) => id !== room.id)
+        : [...current, room.id]);
+      return;
+    }
+    setSelectedRoomIds([room.id]);
     const point = pointFromEvent(event);
     dragRef.current = {
       kind: "room-move",
       roomId: room.id,
       startX: point.x,
       startY: point.y,
-      origin: { x: room.x, y: room.y, width: room.width, height: room.height }
+      origin: { x: room.x, y: room.y, width: room.width, height: room.height },
+      originPoints: Array.isArray(room.points) && room.points.length > 0
+        ? room.points.map((item) => ({ ...item }))
+        : null
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function onRoomHandlePointerDown(
     event: React.PointerEvent<SVGRectElement>,
-    room: Room,
+    room: LayoutRoom,
     handle: ResizeHandle
   ) {
     if (!isAdmin || calibrating) {
       return;
     }
     event.stopPropagation();
-    setSelectedRoomId(room.id);
+    setSelectedRoomIds([room.id]);
     const point = pointFromEvent(event);
     dragRef.current = {
       kind: "room-resize",
@@ -221,12 +243,6 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       origin: { x: room.x, y: room.y, width: room.width, height: room.height }
     };
     event.currentTarget.setPointerCapture(event.pointerId);
-  }
-
-  function updateRoom(roomId: string, rect: RoomRect) {
-    setLayout((prev) => prev
-      ? { ...prev, rooms: prev.rooms.map((room) => room.id === roomId ? { ...room, ...rect } : room) }
-      : prev);
   }
 
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
@@ -266,6 +282,17 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           if (room.id !== drag.roomId) {
             return room;
           }
+          if (drag.kind === "room-move" && drag.originPoints) {
+            const points = drag.originPoints;
+            const minX = Math.min(...points.map((item) => item.x));
+            const maxX = Math.max(...points.map((item) => item.x));
+            const minY = Math.min(...points.map((item) => item.y));
+            const maxY = Math.max(...points.map((item) => item.y));
+            const clampedDx = Math.min(Math.max(dx, -minX), prev.width - maxX);
+            const clampedDy = Math.min(Math.max(dy, -minY), prev.height - maxY);
+            const moved = points.map((item) => ({ x: item.x + clampedDx, y: item.y + clampedDy }));
+            return { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points: moved }), points: moved };
+          }
           const rect = drag.kind === "room-move"
             ? moveRoom(drag.origin, prev, dx, dy)
             : resizeRoom(drag.origin, drag.handle, prev, dx, dy);
@@ -284,7 +311,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       return;
     }
     if (!calibrating) {
-      setSelectedRoomId("");
+      setSelectedRoomIds([]);
       return;
     }
     const point = pointFromEvent(event);
@@ -328,7 +355,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout || !isAdmin) {
       return;
     }
-    const room: Room = {
+    const room: LayoutRoom = {
       id: createRoomId(),
       name: `房间 ${layout.rooms.length + 1}`,
       x: 40 + layout.rooms.length * 30,
@@ -337,7 +364,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       height: 150
     };
     setLayout({ ...layout, rooms: [...layout.rooms, room] });
-    setSelectedRoomId(room.id);
+    setSelectedRoomIds([room.id]);
     setMessage("已添加房间，可拖动调整位置、拖角点改尺寸，确认后保存布局");
   }
 
@@ -347,13 +374,45 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       : prev);
   }
 
-  function removeRoom(roomId: string) {
+  function removeSelectedRooms() {
+    if (!layout || !isAdmin || selectedRoomIds.length === 0) {
+      return;
+    }
+    setLayout({ ...layout, rooms: layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)) });
+    setSelectedRoomIds([]);
+    setMessage("已删除选中房间，保存布局后生效");
+  }
+
+  function mergeSelectedRooms() {
     if (!layout || !isAdmin) {
       return;
     }
-    setLayout({ ...layout, rooms: layout.rooms.filter((room) => room.id !== roomId) });
-    setSelectedRoomId((current) => current === roomId ? "" : current);
-    setMessage("已删除房间，保存布局后生效");
+    const rooms = layout.rooms.filter((room) => selectedRoomIds.includes(room.id));
+    if (rooms.length < 2) {
+      setMessage("请按住 Ctrl / Shift 点击至少两个房间，再执行合并");
+      return;
+    }
+    try {
+      const points = unionRoomsToPolygon(rooms);
+      const bounds = roomBounds({ x: 0, y: 0, width: 0, height: 0, points });
+      const merged: LayoutRoom = {
+        id: createRoomId(),
+        name: "合并房间",
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        points
+      };
+      setLayout({
+        ...layout,
+        rooms: [...layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)), merged]
+      });
+      setSelectedRoomIds([merged.id]);
+      setMessage(`已合并 ${rooms.length} 个房间为自由形状，内部拼块已移除；保存布局后生效`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "房间合并失败");
+    }
   }
 
   async function detectRooms() {
@@ -421,7 +480,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         setMessage("已取消自动识别");
         return;
       }
-      const rooms: Room[] = mapped.map((rect, index) => ({
+      const rooms: LayoutRoom[] = mapped.map((rect, index) => ({
         id: createRoomId(),
         name: `房间 ${index + 1}`,
         x: rect.x,
@@ -430,7 +489,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         height: rect.height
       }));
       setLayout({ ...layout, rooms });
-      setSelectedRoomId(rooms[0]?.id ?? "");
+      setSelectedRoomIds(rooms[0] ? [rooms[0].id] : []);
       setMessage(
         `已识别 ${rooms.length} 个房间（矩形近似）。可拖动房间、拖角点改尺寸或删除误识别项，确认后保存布局`
       );
@@ -528,7 +587,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
 
   const imageUrl = layout.image ? `${apiUrl("/layout/image")}?v=${encodeURIComponent(layout.image)}` : null;
   const mpp = metersPerPixel(layout);
-  const selectedRoom = layout.rooms.find((room) => room.id === selectedRoomId) ?? null;
+  const selectedRooms = layout.rooms.filter((room) => selectedRoomIds.includes(room.id));
+  const selectedRoom = selectedRooms.length === 1 ? selectedRooms[0] : null;
 
   return (
     <div className="stack">
@@ -575,19 +635,25 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               添加房间
             </button>
             {selectedRoom && (
-              <>
-                <label className="inline-field">
-                  <span>房间名</span>
-                  <input
-                    className="room-name-input"
-                    value={selectedRoom.name}
-                    onChange={(event) => renameRoom(selectedRoom.id, event.target.value)}
-                  />
-                </label>
-                <button className="btn ghost small danger" onClick={() => removeRoom(selectedRoom.id)}>
-                  删除房间
-                </button>
-              </>
+              <label className="inline-field">
+                <span>房间名</span>
+                <input
+                  className="room-name-input"
+                  value={selectedRoom.name}
+                  onChange={(event) => renameRoom(selectedRoom.id, event.target.value)}
+                />
+              </label>
+            )}
+            {selectedRooms.length > 0 && (
+              <button className="btn ghost small danger" onClick={removeSelectedRooms}>
+                {selectedRooms.length === 1 ? "删除房间" : `删除选中 ${selectedRooms.length} 个`}
+              </button>
+            )}
+            {selectedRooms.length >= 2 && (
+              <button className="btn ghost small" onClick={mergeSelectedRooms}>
+                <Icon name="layout" size={15} />
+                合并选中 ({selectedRooms.length})
+              </button>
             )}
             <span className="toolbar-sep" aria-hidden="true" />
             <label className="inline-field">
@@ -716,10 +782,17 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             {viewMode === "3d"
               ? "轴测视图：房间墙体挤出，设备节点悬浮在落点上方"
               : layout.image && isAdmin
-                ? "拖动底图对齐；拖动房间改位置，选中后拖四角改尺寸，也可拖动设备节点"
-                : "拖动设备节点调整位置"}
+                ? "拖动底图对齐；拖动房间改位置，选中后拖四角改尺寸；按住 Ctrl / Shift 点击可多选并合并"
+                : isAdmin
+                  ? "拖动房间改位置；按住 Ctrl / Shift 点击可多选并合并"
+                  : "拖动设备节点调整位置"}
           </span>
         </div>
+        {viewMode === "2d" && isAdmin && (
+          <p className="plan-hint">
+            多选合并会按房间轮廓求并集，内部拼块不会保留；自由形状房间可整体拖动，暂不支持拖角缩放。
+          </p>
+        )}
         {viewMode === "2d" && layout.image && isAdmin && (
           <p className="plan-hint">
             自动识别只对深色线条围成的闭合空白区域做矩形近似：门洞断线、低对比扫描、拍照倾斜或家具遮挡都会影响结果，识别后请拖动、缩放或删除修正。
@@ -760,46 +833,48 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           )}
           {layout.rooms.map((room, index) => {
             const area = roomAreaSquareMeters(room, mpp);
+            const outline = roomOutline(room);
+            const label = roomLabelPoint(room);
             const editable = isAdmin && !calibrating;
-            const selected = room.id === selectedRoomId;
+            const selected = selectedRoomIds.includes(room.id);
+            const rectangle = !Array.isArray(room.points) || room.points.length === 0;
             return (
               <g
                 key={room.id}
                 className={editable ? "room-group editable" : "room-group"}
                 onPointerDown={editable ? (event) => onRoomPointerDown(event, room) : undefined}
               >
-                <rect
+                <polygon
                   className={[
                     "room-shape",
                     index % 2 === 0 ? "room-mint" : "room-amber",
                     selected ? "selected" : ""
                   ].filter(Boolean).join(" ")}
-                  x={room.x}
-                  y={room.y}
-                  width={room.width}
-                  height={room.height}
-                  rx={12}
+                  points={outline.map((point) => `${point.x},${point.y}`).join(" ")}
                   strokeWidth={1.5}
                 />
                 <text
-                  x={room.x + 14}
-                  y={room.y + 28}
+                  x={label.x}
+                  y={label.y}
                   className="room-label"
+                  textAnchor="middle"
+                  dominantBaseline="middle"
                   pointerEvents="none"
                 >
                   {room.name}
                 </text>
                 {area !== null && (
                   <text
-                    x={room.x + 14}
-                    y={room.y + 49}
+                    x={label.x}
+                    y={label.y + 19}
                     className="room-area"
+                    textAnchor="middle"
                     pointerEvents="none"
                   >
                     {area.toFixed(1)} m²
                   </text>
                 )}
-                {editable && selected && (["nw", "ne", "sw", "se"] as const).map((handle) => {
+                {editable && selected && rectangle && (["nw", "ne", "sw", "se"] as const).map((handle) => {
                   const x = handle.includes("w") ? room.x : room.x + room.width;
                   const y = handle.includes("n") ? room.y : room.y + room.height;
                   return (

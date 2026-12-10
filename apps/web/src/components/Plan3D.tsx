@@ -25,8 +25,8 @@ export function Plan3D({ layout, entities }: { layout: Plan3DLayoutInput; entiti
       <g className="plan-3d-rooms">
         {scene.rooms.map((room) => (
           <g key={room.id}>
-            {room.walls.map((wall) => (
-              <polygon key={wall.className} className={`room-3d-wall ${wall.className}`} points={wall.points} />
+            {room.walls.map((wall, index) => (
+              <polygon key={`${room.id}-wall-${index}`} className={`room-3d-wall ${wall.className}`} points={wall.points} />
             ))}
             <polygon className="room-3d-floor" points={room.floor} />
             <polygon className="room-3d-outline" points={room.outline} />

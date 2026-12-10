@@ -6,7 +6,7 @@ const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
 
 /** 当前数据库 schema 版本。每次新增迁移时 +1，并同步导出到备份文件。 */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 interface Migration {
   version: number;
@@ -127,6 +127,15 @@ const MIGRATIONS: Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created_at);
         CREATE INDEX IF NOT EXISTS idx_commands_created ON commands(created_at);
       `);
+    }
+  },
+  {
+    version: 3,
+    name: "polygon-room-layouts",
+    up: () => {
+      // 布局几何保存在 layouts.data JSON 中，无需改表。
+      // 这里递增版本号，作为备份格式门禁：0.2.7 之前的版本会拒绝导入 schemaVersion=3 的备份，
+      // 避免旧前端把自由形状房间按外接矩形显示。
     }
   }
 ];
