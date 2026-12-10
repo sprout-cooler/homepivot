@@ -22,7 +22,9 @@ export function newToken(): string {
 }
 
 export function conditionMatches(entity: Entity | null, condition: RuleCondition): boolean {
-  if (!entity) {
+  // 规则条件只对 condition.entityId 指定的实体生效：
+  // 其他实体发生状态变化时，即使状态值恰好相同，也不能触发该规则。
+  if (!entity || entity.id !== condition.entityId) {
     return false;
   }
   const left = Number(entity.state);

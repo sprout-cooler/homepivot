@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import cookie from "@fastify/cookie";
 import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
@@ -36,6 +36,24 @@ function resolveWebRoot(): string | null {
     }
   }
   return null;
+}
+
+/**
+ * 渲染前端入口页，并把 <base href> 改成运行期的前缀。
+ *
+ * 为什么要改：构建产物里的 <base href="./"> 是相对地址，页面地址一旦没有尾部斜杠
+ * （fnOS 的 iframe 地址就是 /app/homepivot），浏览器会把 ./assets/app.js 解析成
+ * /app/assets/app.js —— 少一级前缀，资源 404，React 不挂载，页面全白。
+ * 注入绝对前缀后，资源地址与 URL 是否带斜杠无关。
+ */
+function renderIndexHtml(webRoot: string, prefix: string): string {
+  const file = join(webRoot, "index.html");
+  const html = readFileSync(file, "utf8");
+  const baseHref = prefix ? `${prefix}/` : "/";
+  if (/<base\s+href="[^"]*"\s*\/?>/i.test(html)) {
+    return html.replace(/<base\s+href="[^"]*"\s*\/?>/i, `<base href="${baseHref}" />`);
+  }
+  return html.replace(/<head>/i, `<head>\n    <base href="${baseHref}" />`);
 }
 
 export async function buildApp(context: AppContext): Promise<FastifyInstance> {
@@ -81,11 +99,24 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
     await app.register(registerRouteSet, { prefix: context.options.gatewayPrefix });
   }
 
+  // 入口页由我们自己的处理器返回（需要注入运行期 base 前缀），
+  // 必须注册在静态插件之前，否则插件会抢先用原始 index.html 响应。
+  if (webRoot) {
+    const indexHandler = async (_request: unknown, reply: FastifyReply): Promise<FastifyReply> =>
+      reply.type("text/html; charset=utf-8").send(renderIndexHtml(webRoot as string, context.options.gatewayPrefix));
+    app.get("/", indexHandler);
+    if (context.options.gatewayPrefix) {
+      app.get(`${context.options.gatewayPrefix}/`, indexHandler);
+    }
+  }
+
   if (webRoot) {
     await app.register(fastifyStatic, {
       root: webRoot,
       prefix: "/",
-      decorateReply: true
+      decorateReply: true,
+      // 入口页交给上面的处理器，静态插件不要再抢着返回原始 index.html。
+      index: false
     });
   }
 
@@ -100,6 +131,11 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
         error: { code: "WEB_NOT_BUILT", message: `前端尚未构建（已查找：${searched}）` }
       });
     }
+    // 网关前缀的裸路径（/app/homepivot）重定向到带斜杠版本，
+    // 让相对地址与 <base> 解析都落在正确的一级上。
+    if (context.options.gatewayPrefix && pathname === context.options.gatewayPrefix) {
+      return reply.redirect(`${context.options.gatewayPrefix}/`, 302);
+    }
     let relative = pathname;
     if (context.options.gatewayPrefix && relative.startsWith(context.options.gatewayPrefix)) {
       relative = relative.slice(context.options.gatewayPrefix.length) || "/";
@@ -108,7 +144,14 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
     if (candidate && existsSync(join(webRoot, candidate))) {
       return reply.sendFile(candidate);
     }
-    return reply.sendFile("index.html");
+    // 带扩展名的请求就是静态资源：找不到就如实 404。
+    // 之前这里一律回 index.html，浏览器会把 HTML 当 JS 解析 → 整页白屏且毫无报错线索。
+    if (/\.[a-z0-9]{2,5}$/i.test(candidate)) {
+      return reply.status(404).send({ error: { code: "NOT_FOUND", message: "静态资源不存在" } });
+    }
+    return reply
+      .type("text/html; charset=utf-8")
+      .send(renderIndexHtml(webRoot, context.options.gatewayPrefix));
   });
 
   return app;

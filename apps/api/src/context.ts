@@ -186,6 +186,11 @@ export function createContext(options: AppOptions): AppContext {
           grantedBy: row.granted_by ? String(row.granted_by) : null,
           createdAt: String(row.created_at)
         };
+        // 只评估「条件实体就是本次变化实体」的规则，避免别的设备状态
+        // 恰好等于条件值时误触发。
+        if (entity.id !== rule.condition.entityId) {
+          continue;
+        }
         if (!conditionMatches(entity, rule.condition)) {
           continue;
         }

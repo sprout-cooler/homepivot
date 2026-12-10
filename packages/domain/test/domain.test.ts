@@ -20,6 +20,7 @@ describe("领域规则", () => {
     };
     expect(conditionMatches(entity, { entityId: "sensor.temp", operator: "gt", value: 22 })).toBe(true);
     expect(conditionMatches(entity, { entityId: "sensor.temp", operator: "eq", value: "on" })).toBe(false);
+    expect(conditionMatches({ ...entity, id: "sensor.other" }, { entityId: "sensor.temp", operator: "gt", value: 22 })).toBe(false);
   });
 
   it("布局校验拒绝无效尺寸", () => {

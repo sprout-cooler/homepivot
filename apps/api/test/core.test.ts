@@ -140,6 +140,43 @@ describe("HomePivot P0 核心闭环", () => {
     expect(runs.json().some((run: { status: string }) => run.status === "executed")).toBe(true);
   });
 
+  it("规则条件只对条件实体生效，其他实体变化不触发", async () => {
+    const { app } = await setup();
+    await app.inject({ method: "POST", url: "/api/v1/entities/sync", headers: adminHeaders });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/rules",
+      headers: adminHeaders,
+      payload: {
+        name: "客厅灯开启时关闭",
+        condition: { entityId: "light.living", operator: "eq", value: "on" },
+        action: { entityId: "light.living", service: "light.turn_off", params: {} }
+      }
+    });
+
+    // 另一个实体变成同样的 "on" 状态，不应触发客厅灯规则。
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/mock/entities/fan.bedroom/state",
+      headers: adminHeaders,
+      payload: { state: "on" }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    let runs = await app.inject({ method: "GET", url: "/api/v1/rule-runs", headers: adminHeaders });
+    expect(runs.json()).toHaveLength(0);
+
+    // 条件实体本身变化时，规则仍然要正常触发。
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/mock/entities/light.living/state",
+      headers: adminHeaders,
+      payload: { state: "on" }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    runs = await app.inject({ method: "GET", url: "/api/v1/rule-runs", headers: adminHeaders });
+    expect(runs.json().some((run: { status: string }) => run.status === "suggested")).toBe(true);
+  });
+
   it("成员可以访问实体但不能查看审计", async () => {
     const { app } = await setup();
     const memberHeaders = { "x-trim-username": "member", "x-trim-isadmin": "false" };
@@ -172,7 +209,7 @@ describe("HomePivot P0 核心闭环", () => {
   it("前端静态目录可被正确解析并提供页面", async () => {
     const webDir = mkdtempSync(join(tmpdir(), "homepivot-web-"));
     dirs.push(webDir);
-    writeFileSync(join(webDir, "index.html"), "<!doctype html><title>家枢 HomePivot</title>");
+    writeFileSync(join(webDir, "index.html"), "<!doctype html><head><base href=\"./\" /></head><title>家枢 HomePivot</title>");
     mkdirSync(join(webDir, "assets"), { recursive: true });
     writeFileSync(join(webDir, "assets", "app.js"), "console.log(1)");
     process.env.HOMEPIVOT_WEB_DIR = webDir;
@@ -189,6 +226,32 @@ describe("HomePivot P0 核心闭环", () => {
       const prefixed = await app.inject({ method: "GET", url: "/app/homepivot/" });
       expect(prefixed.statusCode).toBe(200);
       expect(prefixed.body).toContain("家枢 HomePivot");
+    } finally {
+      delete process.env.HOMEPIVOT_WEB_DIR;
+    }
+  });
+
+  it("入口页注入运行期 base 前缀，静态资源缺失时如实 404", async () => {
+    const webDir = mkdtempSync(join(tmpdir(), "homepivot-web-"));
+    dirs.push(webDir);
+    writeFileSync(join(webDir, "index.html"), "<!doctype html><head><base href=\"./\" /></head><title>家枢 HomePivot</title>");
+    process.env.HOMEPIVOT_WEB_DIR = webDir;
+    try {
+      const { app } = await setup();
+
+      // base 必须被替换成网关前缀的绝对地址，否则相对资源路径会少一级 → 白屏。
+      const prefixed = await app.inject({ method: "GET", url: "/app/homepivot/" });
+      expect(prefixed.body).toContain('<base href="/app/homepivot/" />');
+
+      // 裸前缀路径重定向到带斜杠版本。
+      const redirect = await app.inject({ method: "GET", url: "/app/homepivot" });
+      expect(redirect.statusCode).toBe(302);
+      expect(redirect.headers.location).toBe("/app/homepivot/");
+
+      // 缺失的 .js 不能再回退成 HTML：浏览器会把 HTML 当 JS 解析 → 整页白屏。
+      const missing = await app.inject({ method: "GET", url: "/app/homepivot/assets/missing.js" });
+      expect(missing.statusCode).toBe(404);
+      expect(missing.headers["content-type"]).toContain("application/json");
     } finally {
       delete process.env.HOMEPIVOT_WEB_DIR;
     }

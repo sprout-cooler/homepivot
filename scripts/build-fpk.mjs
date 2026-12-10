@@ -86,13 +86,19 @@ function syncImageVersion(version) {
 
 const manifestPath = join(root, "infra/fnos/manifest");
 const releasesDir = join(root, "releases");
+const rebuild = process.argv.includes("--rebuild");
 let manifest = readFileSync(manifestPath, "utf8");
 const current = manifest.match(/^version=(.+)$/m)?.[1]?.trim() ?? "0.0.0";
 const parts = current.split(".").map(Number);
-parts[2] = (parts[2] ?? 0) + 1;
-const next = parts.join(".");
+if (rebuild) {
+  // 重打当前版本：不递增版本号，仅重新产出安装包（用于修复构建内容但版本不变）。
+  console.log(`重打版本：${current}`);
+} else {
+  parts[2] = (parts[2] ?? 0) + 1;
+}
+const next = rebuild ? current : parts.join(".");
 
-if (existsSync(join(releasesDir, `homepivot_${next}_all.fpk`))) {
+if (!rebuild && existsSync(join(releasesDir, `homepivot_${next}_all.fpk`))) {
   throw new Error(`版本 ${next} 已存在构建产物，拒绝复用版本号`);
 }
 
