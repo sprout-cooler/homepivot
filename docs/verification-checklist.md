@@ -9,7 +9,7 @@
    失败时提供：安装界面截图、`cmd/main` 输出或应用日志。
 
 2. 操作：安装过程中观察进度（上一版会长时间停在 55%）。
-   通过标准：进度能走完；`docker images | grep kwink/homepivot` 能看到 `kwink/homepivot:0.1.5`。
+   通过标准：进度能走完；`docker images | grep kwink/homepivot` 能看到 `kwink/homepivot:0.1.6`。
    失败时提供：安装界面截图与报错原文（若提示拉取失败，请同时提供 NAS 的镜像加速/代理配置截图）。
 
 3. 操作：从应用中心打开“家枢 HomePivot”。

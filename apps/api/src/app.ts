@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
@@ -8,10 +9,39 @@ import { registerRoutes } from "./routes.js";
 import { requireUser } from "./auth.js";
 import type { AppContext } from "./context.js";
 
-const webDist = fileURLToPath(new URL("../../web/dist", import.meta.url));
+/**
+ * 定位前端静态目录。
+ *
+ * 同一份服务端代码会跑在不同目录布局下，路径不能写死：
+ * · 本地开发：apps/api/src/app.ts → apps/web/dist
+ * · FPK 镜像：/app/server/app.ts       → /app/web（构建时 dist 内容被直接放进 web/）
+ * · 独立镜像：/app/apps/api/src/app.ts → /app/apps/web/dist
+ * 命中规则是「目录下必须有 index.html」，否则不认。
+ */
+const webRootCandidates = (): string[] => {
+  return [
+    process.env.HOMEPIVOT_WEB_DIR ?? "",
+    fileURLToPath(new URL("../../web/dist", import.meta.url)),
+    fileURLToPath(new URL("../../web", import.meta.url)),
+    fileURLToPath(new URL("../web", import.meta.url)),
+    join(process.cwd(), "web", "dist"),
+    join(process.cwd(), "web")
+  ].filter((item) => item.length > 0);
+};
+
+function resolveWebRoot(): string | null {
+  for (const dir of webRootCandidates()) {
+    if (existsSync(join(dir, "index.html"))) {
+      return dir;
+    }
+  }
+  return null;
+}
 
 export async function buildApp(context: AppContext): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, trustProxy: true });
+  // 前端目录每次构建时解析：允许用 HOMEPIVOT_WEB_DIR 显式指定，也便于测试注入。
+  const webRoot = resolveWebRoot();
 
   app.setErrorHandler((error, _request, reply) => {
     const statusCode = typeof (error as { statusCode?: unknown }).statusCode === "number"
@@ -51,9 +81,9 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
     await app.register(registerRouteSet, { prefix: context.options.gatewayPrefix });
   }
 
-  if (existsSync(webDist)) {
+  if (webRoot) {
     await app.register(fastifyStatic, {
-      root: webDist,
+      root: webRoot,
       prefix: "/",
       decorateReply: true
     });
@@ -64,15 +94,18 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
     if (pathname.startsWith("/api/") || pathname.startsWith("/ws/")) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "接口不存在" } });
     }
-    if (!existsSync(webDist)) {
-      return reply.status(404).send({ error: { code: "WEB_NOT_BUILT", message: "前端尚未构建" } });
+    if (!webRoot) {
+      const searched = webRootCandidates().join(" | ");
+      return reply.status(404).send({
+        error: { code: "WEB_NOT_BUILT", message: `前端尚未构建（已查找：${searched}）` }
+      });
     }
     let relative = pathname;
     if (context.options.gatewayPrefix && relative.startsWith(context.options.gatewayPrefix)) {
       relative = relative.slice(context.options.gatewayPrefix.length) || "/";
     }
     const candidate = relative.replace(/^\/+/, "");
-    if (candidate && existsSync(`${webDist}/${candidate}`)) {
+    if (candidate && existsSync(join(webRoot, candidate))) {
       return reply.sendFile(candidate);
     }
     return reply.sendFile("index.html");

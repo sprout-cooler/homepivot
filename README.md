@@ -6,6 +6,7 @@ HomePivot 是运行在 fnOS 上的独立家庭设备编排台。该项目从公�
 
 | 版本 | 日期 | 状态 | 变更要点 |
 |---|---|---|---|
+| 0.1.6 | 2026-12-10 | 未发布 | 修复容器内前端目录解析错误（镜像里前端在 `/app/web`，服务端却按本地开发路径去找 `/web/dist`，导致页面返回 `WEB_NOT_BUILT`）；前端目录改为多候选探测并支持 `HOMEPIVOT_WEB_DIR` 覆盖，找不到时错误信息列出全部已查找路径；补「前端静态目录解析」回归用例。 |
 | 0.1.5 | 2026-12-10 | 已发布 | 前端接入 WebSocket 实时更新与断线重连、概览页改为完整命令记录、新增退出登录；`/ws/events` 增加登录鉴权；修正安装卡 55% 的根因（compose 改用已发布镜像 `kwink/homepivot`，不再指向不存在的镜像也不再在 NAS 现场构建）；双架构镜像已推送 Docker Hub；三平台仓库（GitHub/Gitee/GitCode）与发行版已发布。 |
 | 0.1.4 | 2026-12-10 | 本地未签名构建 | 完成 P0 核心闭环、假网关验证、打包门禁和包含完整运行负载的本地 FPK 构建；未签名包不能提交上架。 |
 | 0.1.0 | 2026-12-10 | 未发布 | 建立独立工程骨架，实现 P0 核心闭环的代码与基础验证。 |
@@ -18,7 +19,7 @@ HomePivot 是运行在 fnOS 上的独立家庭设备编排台。该项目从公�
 ### 1. 安装与进入
 
 1. 在 fnOS 应用中心手动安装 `releases/` 或发行版页面里的 `.fpk` 安装包。
-2. 安装时系统会从 Docker Hub 拉取镜像 `kwink/homepivot:0.1.5`（同时提供 x86 与 ARM 两种架构），**安装过程需要 NAS 能访问 Docker Hub**；拉取失败时应用中心会报错，此时检查 NAS 的镜像加速或网络代理设置。
+2. 安装时系统会从 Docker Hub 拉取镜像 `kwink/homepivot:0.1.6`（同时提供 x86 与 ARM 两种架构），**安装过程需要 NAS 能访问 Docker Hub**；拉取失败时应用中心会报错，此时检查 NAS 的镜像加速或网络代理设置。
 3. 安装完成后应用状态显示「运行中」，从应用中心打开「家枢 HomePivot」。
 4. 应用入口固定在 `/app/homepivot` 网关前缀下；所有 fnOS 账号都可以打开，看到的内容由账号角色决定。
 
@@ -76,7 +77,7 @@ HomePivot 是运行在 fnOS 上的独立家庭设备编排台。该项目从公�
 
 - 「审计」页仅管理员可见，记录登录、配置变更、同步、命令、布局和规则事件，展示最近 200 条。
 - 升级时在 fnOS 应用中心安装新版 `.fpk`；账号、HA 配置、实体、布局、规则与审计记录保留。
-- 运行镜像：`docker.io/kwink/homepivot`，版本化标签（当前 `0.1.5`，另有 `latest`），同时提供 `linux/amd64` 与 `linux/arm64`。
+- 运行镜像：`docker.io/kwink/homepivot`，版本化标签（当前 `0.1.6`，另有 `latest`），同时提供 `linux/amd64` 与 `linux/arm64`。
 - 不用 fnOS、只想在普通 Linux / 第三方 NAS 上跑时，用 `infra/docker/docker-compose.yaml`：`docker compose up -d` 即可，默认端口 `8787`，数据保存在具名卷 `homepivot-data`。
 - 真实设备与真实 HA 环境的逐项验收清单见 `docs/verification-checklist.md`。
 

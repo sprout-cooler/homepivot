@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildApp } from "../src/app";
@@ -167,5 +167,30 @@ describe("HomePivot P0 核心闭环", () => {
     });
     expect(result.frame).toContain("UNAUTHORIZED");
     expect(result.code).toBe(4401);
+  });
+
+  it("前端静态目录可被正确解析并提供页面", async () => {
+    const webDir = mkdtempSync(join(tmpdir(), "homepivot-web-"));
+    dirs.push(webDir);
+    writeFileSync(join(webDir, "index.html"), "<!doctype html><title>家枢 HomePivot</title>");
+    mkdirSync(join(webDir, "assets"), { recursive: true });
+    writeFileSync(join(webDir, "assets", "app.js"), "console.log(1)");
+    process.env.HOMEPIVOT_WEB_DIR = webDir;
+    try {
+      const { app } = await setup();
+      const root = await app.inject({ method: "GET", url: "/" });
+      expect(root.statusCode).toBe(200);
+      expect(root.body).toContain("家枢 HomePivot");
+
+      const asset = await app.inject({ method: "GET", url: "/assets/app.js" });
+      expect(asset.statusCode).toBe(200);
+
+      // 网关前缀下的前端路径同样要能落到页面。
+      const prefixed = await app.inject({ method: "GET", url: "/app/homepivot/" });
+      expect(prefixed.statusCode).toBe(200);
+      expect(prefixed.body).toContain("家枢 HomePivot");
+    } finally {
+      delete process.env.HOMEPIVOT_WEB_DIR;
+    }
   });
 });
