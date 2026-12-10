@@ -40,5 +40,11 @@
     "file": "/releases/homepivot_0.2.0_all_20261210.fpk",
     "builtAt": "2026-12-10T07:48:39.756Z",
     "commit": "8139816ab9fac3938d716cb20370257d3e7caf2c"
+  },
+  {
+    "version": "0.2.1",
+    "file": "/releases/homepivot_0.2.1_all_20261210.fpk",
+    "builtAt": "2026-12-10T09:16:16.913Z",
+    "commit": "53f9f63b7c5ec8ed0c906af2924fae9e95270966"
   }
 ]
