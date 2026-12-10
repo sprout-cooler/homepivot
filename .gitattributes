@@ -1,0 +1,26 @@
+# FPK 内的 Linux 生命周期文件必须是 UTF-8 无 BOM + LF：
+# CRLF 会让 shebang 解析失败，BOM 会让 manifest/JSON 解析失败。
+# Git 负责换行与工作区编码归一，scripts/build-fpk.mjs 在打包前再做字节级清洗与回读。
+* text=auto eol=lf
+
+infra/fnos/manifest text eol=lf working-tree-encoding=UTF-8
+infra/fnos/cmd/* text eol=lf working-tree-encoding=UTF-8
+infra/fnos/config/* text eol=lf working-tree-encoding=UTF-8
+infra/fnos/wizard/* text eol=lf working-tree-encoding=UTF-8
+infra/fnos/app/ui/config text eol=lf working-tree-encoding=UTF-8
+infra/fnos/app/docker/Dockerfile text eol=lf working-tree-encoding=UTF-8
+infra/fnos/app/docker/docker-compose.yaml text eol=lf working-tree-encoding=UTF-8
+infra/fnos/app/docker/.dockerignore text eol=lf working-tree-encoding=UTF-8
+infra/docker/Dockerfile text eol=lf working-tree-encoding=UTF-8
+infra/docker/docker-compose.yaml text eol=lf working-tree-encoding=UTF-8
+infra/docker/.dockerignore text eol=lf working-tree-encoding=UTF-8
+scripts/*.mjs text eol=lf
+scripts/*.ts text eol=lf
+
+*.png binary
+*.PNG binary
+*.jpg binary
+*.jpeg binary
+*.fpk binary
+*.tgz binary
+*.db binary

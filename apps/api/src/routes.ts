@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { hashPassword } from "@homepivot/domain";
+import { hashPassword, verifyPassword } from "@homepivot/domain";
 import { validateLayout } from "@homepivot/domain";
 import type { AppContext } from "./context.js";
 import { createSession, requireAdmin, requireUser, verifyLogin } from "./auth.js";
-import type { AuditEvent, CommandTicket, Entity, FloorLayout, RuleDefinition, RuleRun } from "@homepivot/shared";
+import type { AuditEvent, CommandTicket, Entity, FloorLayout, Role, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
 
 function body(request: { body: unknown }): Record<string, unknown> {
   return (request.body ?? {}) as Record<string, unknown>;
@@ -19,6 +19,32 @@ function parseJson<T>(value: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function badRequest(code: string, message: string): Error {
+  return Object.assign(new Error(message), { statusCode: 400, code });
+}
+
+function toAccount(row: Record<string, unknown>): UserAccount {
+  const id = String(row.id);
+  return {
+    id,
+    username: String(row.username),
+    role: String(row.role) === "admin" ? "admin" : "member",
+    disabled: Number(row.disabled) === 1,
+    source: id.startsWith("gateway:") ? "gateway" : "local",
+    createdAt: String(row.created_at)
+  };
+}
+
+function normalizeRole(value: unknown, fallback: Role = "member"): Role {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (value !== "admin" && value !== "member") {
+    throw badRequest("INVALID_ROLE", "角色只能是 admin 或 member");
+  }
+  return value;
 }
 
 export async function registerRoutes(app: FastifyInstance, context: AppContext): Promise<void> {
@@ -75,6 +101,131 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     return user;
   });
 
+  app.post("/api/v1/auth/password", async (request, reply) => {
+    const user = requireUser(context, request);
+    const payload = body(request);
+    const currentPassword = String(payload.currentPassword ?? "");
+    const newPassword = String(payload.newPassword ?? "");
+    if (newPassword.length < 8) {
+      throw badRequest("INVALID_INPUT", "新密码至少 8 字符");
+    }
+    const row = context.store.db.prepare("SELECT password_hash FROM users WHERE id = ?").get(user.id) as { password_hash: string } | undefined;
+    if (!row || row.password_hash === "gateway") {
+      throw badRequest("GATEWAY_MANAGED", "当前账号由 fnOS 网关统一认证，密码请在 fnOS 中修改");
+    }
+    if (!verifyPassword(currentPassword, row.password_hash)) {
+      throw badRequest("INVALID_CREDENTIALS", "当前密码不正确");
+    }
+    context.store.db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(newPassword), user.id);
+    // 改密后让其他设备上的旧会话全部失效，并给当前浏览器换发新会话。
+    context.store.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(user.id);
+    const token = createSession(context, user.id);
+    reply.setCookie("hp_session", token, { path: "/", httpOnly: true, sameSite: "lax" });
+    context.store.audit(user.username, "auth", "password", "修改本人密码");
+    return { ok: true };
+  });
+
+  app.get("/api/v1/users", async (request) => {
+    requireAdmin(context, request);
+    const rows = context.store.db.prepare(`
+      SELECT id, username, role, disabled, created_at FROM users ORDER BY created_at, username
+    `).all() as Array<Record<string, unknown>>;
+    return rows.map(toAccount);
+  });
+
+  app.post("/api/v1/users", async (request, reply) => {
+    const actor = requireAdmin(context, request);
+    const payload = body(request);
+    const username = String(payload.username ?? "").trim();
+    const password = String(payload.password ?? "");
+    const role = normalizeRole(payload.role);
+    if (username.length < 3) {
+      throw badRequest("INVALID_INPUT", "用户名至少 3 字符");
+    }
+    if (password.length < 8) {
+      throw badRequest("INVALID_INPUT", "密码至少 8 字符");
+    }
+    const existing = context.store.db.prepare("SELECT id FROM users WHERE username = ?").get(username);
+    if (existing) {
+      return reply.status(409).send({ error: { code: "USERNAME_TAKEN", message: "用户名已存在" } });
+    }
+    const id = randomUUID();
+    const createdAt = new Date().toISOString();
+    context.store.db.prepare(`
+      INSERT INTO users(id, username, password_hash, role, disabled, created_at) VALUES(?, ?, ?, ?, 0, ?)
+    `).run(id, username, hashPassword(password), role, createdAt);
+    context.store.audit(actor.username, "user", username, `创建${role === "admin" ? "管理员" : "成员"}账号`);
+    return { id, username, role, disabled: false, source: "local", createdAt } satisfies UserAccount;
+  });
+
+  app.post("/api/v1/users/:id/password", async (request) => {
+    const actor = requireAdmin(context, request);
+    const id = (request.params as { id: string }).id;
+    const row = context.store.db.prepare("SELECT id, username, password_hash FROM users WHERE id = ?").get(id) as { id: string; username: string; password_hash: string } | undefined;
+    if (!row) {
+      throw Object.assign(new Error("账号不存在"), { statusCode: 404, code: "USER_NOT_FOUND" });
+    }
+    if (row.password_hash === "gateway" || id.startsWith("gateway:")) {
+      throw badRequest("GATEWAY_MANAGED", "网关账号由 fnOS 统一认证，不能在这里重置密码");
+    }
+    const password = String(body(request).password ?? "");
+    if (password.length < 8) {
+      throw badRequest("INVALID_INPUT", "密码至少 8 字符");
+    }
+    context.store.db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(password), id);
+    context.store.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
+    context.store.audit(actor.username, "user", row.username, "重置成员密码");
+    return { ok: true };
+  });
+
+  app.patch("/api/v1/users/:id", async (request) => {
+    const actor = requireAdmin(context, request);
+    const id = (request.params as { id: string }).id;
+    const row = context.store.db.prepare(`
+      SELECT id, username, role, disabled, created_at FROM users WHERE id = ?
+    `).get(id) as { id: string; username: string; role: string; disabled: number; created_at: string } | undefined;
+    if (!row) {
+      throw Object.assign(new Error("账号不存在"), { statusCode: 404, code: "USER_NOT_FOUND" });
+    }
+    const payload = body(request);
+    const isGateway = id.startsWith("gateway:");
+    const currentRole = row.role === "admin" ? "admin" : "member";
+    const currentDisabled = Number(row.disabled) === 1;
+    const nextRole = normalizeRole(payload.role, currentRole);
+    let nextDisabled = currentDisabled;
+    if (payload.disabled !== undefined) {
+      if (typeof payload.disabled !== "boolean") {
+        throw badRequest("INVALID_INPUT", "disabled 必须是布尔值");
+      }
+      nextDisabled = payload.disabled;
+    }
+    if (isGateway && nextRole !== currentRole) {
+      throw badRequest("GATEWAY_MANAGED", "网关账号的角色由 fnOS 账号权限同步，不能在这里修改");
+    }
+    if (id === actor.id && (nextRole !== currentRole || nextDisabled)) {
+      throw badRequest("SELF_OPERATION", "不能停用或降级当前登录账号");
+    }
+    context.store.db.prepare("UPDATE users SET role = ?, disabled = ? WHERE id = ?").run(nextRole, nextDisabled ? 1 : 0, id);
+    if (nextDisabled && !currentDisabled) {
+      context.store.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
+    }
+    const changes: string[] = [];
+    if (nextRole !== currentRole) {
+      changes.push(`角色改为${nextRole === "admin" ? "管理员" : "成员"}`);
+    }
+    if (nextDisabled !== currentDisabled) {
+      changes.push(nextDisabled ? "停用账号" : "启用账号");
+    }
+    context.store.audit(actor.username, "user", row.username, changes.join("，") || "更新账号");
+    return toAccount({
+      id,
+      username: row.username,
+      role: nextRole,
+      disabled: nextDisabled ? 1 : 0,
+      created_at: row.created_at
+    });
+  });
+
   app.get("/api/v1/settings/ha", async (request) => {
     requireAdmin(context, request);
     const settings = context.settings();
@@ -87,7 +238,7 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
   });
 
   app.put("/api/v1/settings/ha", async (request) => {
-    requireAdmin(context, request);
+    const user = requireAdmin(context, request);
     const payload = body(request);
     const url = String(payload.url ?? "").trim().replace(/\/$/, "");
     const token = String(payload.token ?? "");
@@ -102,7 +253,7 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
       await context.ha.testConnection();
     }
     context.saveSettings({ url, token: nextToken, mode });
-    context.store.audit("admin", "settings", "ha", `更新 HA 配置为 ${mode} 模式`);
+    context.store.audit(user.username, "settings", "ha", `更新 HA 配置为 ${mode} 模式`);
     return { url, mode, configured: Boolean(url && nextToken) };
   });
 

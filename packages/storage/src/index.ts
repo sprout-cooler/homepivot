@@ -22,6 +22,7 @@ export class Store {
         username TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         role TEXT NOT NULL,
+        disabled INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS sessions (
@@ -93,6 +94,13 @@ export class Store {
         created_at TEXT NOT NULL
       );
     `);
+
+    // 旧版本数据库没有 disabled 列，CREATE TABLE IF NOT EXISTS 不会补列，
+    // 这里对既有库做一次幂等迁移，保证升级后停用账号能力可用。
+    const columns = this.db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "disabled")) {
+      this.db.exec("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;");
+    }
   }
 
   getSetting<T>(key: string, fallback: T): T {

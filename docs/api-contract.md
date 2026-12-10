@@ -1,6 +1,6 @@
 # HomePivot API 契约（P0）
 
-所有接口在根路径和网关前缀下各注册一次。前端使用相对路径调用。
+所有接口在根路径和网关前缀下各注册一次。前端不使用固定相对路径：启动时通过公开的 `GET /api/v1/health` 依次探测当前页面路径、其上一级路径和站点根路径，运行期解析出可用的绝对基址并记住；REST 与 WebSocket 都基于该基址拼接，兼容网关保留或剥离 `/app/homepivot` 前缀。
 
 ## 认证
 
@@ -8,6 +8,16 @@
 - `POST /api/v1/auth/login`：账号密码登录。
 - `POST /api/v1/auth/logout`：注销会话。
 - `GET /api/v1/auth/me`：读取当前用户。
+- `POST /api/v1/auth/password`：登录用户修改自己的密码（需当前密码；成功后旧会话全部失效并换发新会话）。
+
+## 账号管理（管理员）
+
+- `GET /api/v1/users`：读取账号列表（不含密码摘要）。
+- `POST /api/v1/users`：创建本地账号，请求体为 `{ username, password, role }`，`role` 为 `admin` 或 `member`。
+- `PATCH /api/v1/users/:id`：修改角色或启停状态，请求体可含 `{ role?, disabled? }`；停用会同时注销该账号的所有会话。
+- `POST /api/v1/users/:id/password`：重置本地账号密码，请求体为 `{ password }`；重置后该账号旧会话全部失效。
+
+`id` 以 `gateway:` 开头的账号由 fnOS 网关注入身份：角色始终以 `x-trim-isadmin` 为准，不能在这里改角色或重置密码，但可以停用/启用。所有账号操作都写入审计，操作人为当前真实登录用户。
 
 ## 连接与实体
 

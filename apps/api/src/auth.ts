@@ -24,12 +24,17 @@ export function currentUser(context: AppContext, request: FastifyRequest): AuthU
     const username = trimUsername;
     const role: Role = request.headers["x-trim-isadmin"] === "true" ? "admin" : "member";
     const id = `gateway:${username}`;
-    const existing = context.store.db.prepare("SELECT id, username, role FROM users WHERE id = ?").get(id) as { id: string; username: string; role: string } | undefined;
+    const existing = context.store.db.prepare("SELECT id, username, role, disabled FROM users WHERE id = ?").get(id) as { id: string; username: string; role: string; disabled: number } | undefined;
     if (!existing) {
       context.store.db.prepare(`
-        INSERT INTO users(id, username, password_hash, role, created_at) VALUES(?, ?, ?, ?, ?)
+        INSERT INTO users(id, username, password_hash, role, disabled, created_at) VALUES(?, ?, ?, ?, 0, ?)
       `).run(id, username, "gateway", role, new Date().toISOString());
     } else {
+      // 网关身份的头信息是唯一角色来源；停用状态由管理员在账号页维护，
+      // 不能在每次请求时被覆盖。
+      if (Number(existing.disabled) === 1) {
+        return null;
+      }
       context.store.db.prepare("UPDATE users SET role = ? WHERE id = ?").run(role, id);
     }
     return { id, username, role, source: "gateway" };
@@ -47,9 +52,9 @@ export function currentUser(context: AppContext, request: FastifyRequest): AuthU
     return null;
   }
   const user = context.store.db.prepare(`
-    SELECT id, username, role FROM users WHERE id = ?
-  `).get(session.user_id) as { id: string; username: string; role: string } | undefined;
-  if (!user) {
+    SELECT id, username, role, disabled FROM users WHERE id = ?
+  `).get(session.user_id) as { id: string; username: string; role: string; disabled: number } | undefined;
+  if (!user || Number(user.disabled) === 1) {
     return null;
   }
   return { id: user.id, username: user.username, role: user.role as Role, source: "session" };
@@ -81,9 +86,9 @@ export function createSession(context: AppContext, userId: string): string {
 
 export function verifyLogin(context: AppContext, username: string, password: string): AuthUser | null {
   const row = context.store.db.prepare(`
-    SELECT id, username, password_hash, role FROM users WHERE username = ?
-  `).get(username) as { id: string; username: string; password_hash: string; role: string } | undefined;
-  if (!row || row.password_hash === "gateway") {
+    SELECT id, username, password_hash, role, disabled FROM users WHERE username = ?
+  `).get(username) as { id: string; username: string; password_hash: string; role: string; disabled: number } | undefined;
+  if (!row || row.password_hash === "gateway" || Number(row.disabled) === 1) {
     return null;
   }
   const [salt, expected] = row.password_hash.split(":");

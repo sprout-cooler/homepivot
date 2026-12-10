@@ -1892,6 +1892,20 @@ code {
   gap: 14px;
 }
 
+.account-select {
+  width: auto;
+  min-width: 104px;
+  padding: 7px 32px 7px 10px;
+  font-size: 12.5px;
+  border-radius: 9px;
+}
+
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* ==========================================================================
    Auth
    ========================================================================== */

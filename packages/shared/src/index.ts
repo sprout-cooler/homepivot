@@ -7,6 +7,15 @@ export interface AuthUser {
   source: "session" | "gateway";
 }
 
+export interface UserAccount {
+  id: string;
+  username: string;
+  role: Role;
+  disabled: boolean;
+  source: "local" | "gateway";
+  createdAt: string;
+}
+
 export interface Entity {
   id: string;
   domain: string;

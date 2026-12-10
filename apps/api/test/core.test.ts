@@ -290,3 +290,216 @@ describe("HomePivot P0 核心闭环", () => {
     expect(response.json().role).toBe("admin");
   });
 });
+
+describe("成员账号管理", () => {
+  const actorHeaders = {
+    "x-trim-username": "alice",
+    "x-trim-isadmin": "true"
+  };
+
+  function cookieHeaders(response: { cookies: Array<{ name: string; value: string }> }): Record<string, string> {
+    const token = response.cookies.find((item) => item.name === "hp_session")?.value;
+    return { cookie: `hp_session=${token}` };
+  }
+
+  async function createMember(app: Awaited<ReturnType<typeof buildApp>>, username: string, password: string) {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/users",
+      headers: actorHeaders,
+      payload: { username, password, role: "member" }
+    });
+    expect(response.statusCode).toBe(200);
+    return response.json() as { id: string; username: string; role: string };
+  }
+
+  async function login(app: Awaited<ReturnType<typeof buildApp>>, username: string, password: string) {
+    return app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { username, password } });
+  }
+
+  it("创建账号、重名拒绝并记录真实操作人", async () => {
+    const { app } = await setup();
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/v1/users",
+      headers: actorHeaders,
+      payload: { username: "bob", password: "member123", role: "member" }
+    });
+    expect(created.statusCode).toBe(200);
+    expect(created.json().source).toBe("local");
+    expect(created.json().disabled).toBe(false);
+    expect(created.json().role).toBe("member");
+
+    const duplicate = await app.inject({
+      method: "POST",
+      url: "/api/v1/users",
+      headers: actorHeaders,
+      payload: { username: "bob", password: "member123", role: "member" }
+    });
+    expect(duplicate.statusCode).toBe(409);
+    expect(duplicate.json().error.code).toBe("USERNAME_TAKEN");
+
+    let audit = await app.inject({ method: "GET", url: "/api/v1/audit", headers: actorHeaders });
+    const createdEvent = audit.json().find((event: { action: string }) => event.action === "user");
+    expect(createdEvent.actor).toBe("alice");
+    expect(createdEvent.detail).toContain("创建成员账号");
+
+    // HA 设置变更也必须记录真实操作人，而不是硬编码 admin。
+    const saved = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/ha",
+      headers: actorHeaders,
+      payload: { mode: "mock" }
+    });
+    expect(saved.statusCode).toBe(200);
+    audit = await app.inject({ method: "GET", url: "/api/v1/audit", headers: actorHeaders });
+    const settingsEvent = audit.json().find((event: { action: string }) => event.action === "settings");
+    expect(settingsEvent.actor).toBe("alice");
+  });
+
+  it("成员可以修改自己的密码，旧会话随即失效", async () => {
+    const { app } = await setup();
+    await createMember(app, "bob", "member123");
+
+    const loginResponse = await login(app, "bob", "member123");
+    expect(loginResponse.statusCode).toBe(200);
+    const session = cookieHeaders(loginResponse);
+    const denied = await app.inject({ method: "GET", url: "/api/v1/users", headers: session });
+    expect(denied.statusCode).toBe(403);
+
+    const wrong = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/password",
+      headers: session,
+      payload: { currentPassword: "not-the-password", newPassword: "newmember123" }
+    });
+    expect(wrong.statusCode).toBe(400);
+    expect(wrong.json().error.code).toBe("INVALID_CREDENTIALS");
+
+    const changed = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/password",
+      headers: session,
+      payload: { currentPassword: "member123", newPassword: "newmember123" }
+    });
+    expect(changed.statusCode).toBe(200);
+
+    const oldSession = await app.inject({ method: "GET", url: "/api/v1/auth/me", headers: session });
+    expect(oldSession.statusCode).toBe(401);
+    expect((await login(app, "bob", "member123")).statusCode).toBe(401);
+    expect((await login(app, "bob", "newmember123")).statusCode).toBe(200);
+  });
+
+  it("管理员可以改角色、重置密码并停用账号", async () => {
+    const { app } = await setup();
+    const member = await createMember(app, "carol", "member123");
+
+    const promoted = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/users/${member.id}`,
+      headers: actorHeaders,
+      payload: { role: "admin" }
+    });
+    expect(promoted.statusCode).toBe(200);
+    expect(promoted.json().role).toBe("admin");
+    expect(promoted.json().source).toBe("local");
+
+    const demoted = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/users/${member.id}`,
+      headers: actorHeaders,
+      payload: { role: "member" }
+    });
+    expect(demoted.json().role).toBe("member");
+
+    const reset = await app.inject({
+      method: "POST",
+      url: `/api/v1/users/${member.id}/password`,
+      headers: actorHeaders,
+      payload: { password: "resetpass123" }
+    });
+    expect(reset.statusCode).toBe(200);
+    expect((await login(app, "carol", "member123")).statusCode).toBe(401);
+    const relogin = await login(app, "carol", "resetpass123");
+    expect(relogin.statusCode).toBe(200);
+    const session = cookieHeaders(relogin);
+
+    const disabled = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/users/${member.id}`,
+      headers: actorHeaders,
+      payload: { disabled: true }
+    });
+    expect(disabled.statusCode).toBe(200);
+    expect(disabled.json().disabled).toBe(true);
+    expect((await login(app, "carol", "resetpass123")).statusCode).toBe(401);
+    const existingSession = await app.inject({ method: "GET", url: "/api/v1/auth/me", headers: session });
+    expect(existingSession.statusCode).toBe(401);
+
+    const enabled = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/users/${member.id}`,
+      headers: actorHeaders,
+      payload: { disabled: false }
+    });
+    expect(enabled.json().disabled).toBe(false);
+    expect((await login(app, "carol", "resetpass123")).statusCode).toBe(200);
+  });
+
+  it("不能停用或降级当前登录账号", async () => {
+    const { app } = await setup();
+    const list = await app.inject({ method: "GET", url: "/api/v1/users", headers: actorHeaders });
+    const self = list.json().find((item: { id: string }) => item.id === "gateway:alice");
+    expect(self).toBeTruthy();
+
+    const disabled = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/users/${self.id}`,
+      headers: actorHeaders,
+      payload: { disabled: true }
+    });
+    expect(disabled.statusCode).toBe(400);
+    expect(disabled.json().error.code).toBe("SELF_OPERATION");
+
+    const demoted = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/users/${self.id}`,
+      headers: actorHeaders,
+      payload: { role: "member" }
+    });
+    expect(demoted.statusCode).toBe(400);
+    // 网关账号的角色始终以 fnOS 身份头为准，这里先命中 GATEWAY_MANAGED。
+    expect(demoted.json().error.code).toBe("GATEWAY_MANAGED");
+  });
+
+  it("网关身份保持兼容，角色只读、停用后拒绝访问", async () => {
+    const { app } = await setup();
+    const memberHeaders = { "x-trim-username": "member", "x-trim-isadmin": "false" };
+    const first = await app.inject({ method: "GET", url: "/api/v1/entities", headers: memberHeaders });
+    expect(first.statusCode).toBe(200);
+
+    const list = await app.inject({ method: "GET", url: "/api/v1/users", headers: actorHeaders });
+    const gatewayMember = list.json().find((item: { id: string }) => item.id === "gateway:member");
+    expect(gatewayMember.source).toBe("gateway");
+    expect(gatewayMember.role).toBe("member");
+
+    const roleChange = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/users/gateway:member",
+      headers: actorHeaders,
+      payload: { role: "admin" }
+    });
+    expect(roleChange.statusCode).toBe(400);
+    expect(roleChange.json().error.code).toBe("GATEWAY_MANAGED");
+
+    const disabled = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/users/gateway:member",
+      headers: actorHeaders,
+      payload: { disabled: true }
+    });
+    expect(disabled.statusCode).toBe(200);
+    const blocked = await app.inject({ method: "GET", url: "/api/v1/entities", headers: memberHeaders });
+    expect(blocked.statusCode).toBe(401);
+  });
+});

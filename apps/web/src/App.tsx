@@ -12,9 +12,10 @@ import { EntitiesPage } from "./pages/EntitiesPage";
 import { LayoutPage } from "./pages/LayoutPage";
 import { RulesPage } from "./pages/RulesPage";
 import { AuditPage } from "./pages/AuditPage";
+import { AccountsPage } from "./pages/AccountsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
-type PageKey = "dashboard" | "entities" | "layout" | "rules" | "audit" | "settings";
+type PageKey = "dashboard" | "entities" | "layout" | "rules" | "audit" | "accounts" | "settings";
 
 const pages: Array<{ key: PageKey; label: string; icon: IconName }> = [
   { key: "dashboard", label: "概览", icon: "dashboard" },
@@ -22,6 +23,7 @@ const pages: Array<{ key: PageKey; label: string; icon: IconName }> = [
   { key: "layout", label: "户型", icon: "layout" },
   { key: "rules", label: "规则", icon: "rules" },
   { key: "audit", label: "审计", icon: "audit" },
+  { key: "accounts", label: "账号", icon: "user" },
   { key: "settings", label: "连接设置", icon: "settings" }
 ];
 
@@ -170,6 +172,7 @@ export function App() {
             {page === "layout" && <LayoutPage isAdmin={user.role === "admin"} />}
             {page === "rules" && <RulesPage isAdmin={user.role === "admin"} />}
             {page === "audit" && <AuditPage />}
+            {page === "accounts" && <AccountsPage user={user} />}
             {page === "settings" && <SettingsPage />}
           </div>
         </main>
