@@ -1,5 +1,7 @@
 # HomePivot 0.2.5 发布核对清单
 
+> 注意：0.2.5 的 Windows 构建包内 `cmd/*` 为 `0666`，不符合 POSIX 执行位要求。已按发布纪律顺延发布 0.2.6，改用官方 Linux fnpack 1.3.4 在源目录完成 `chmod 0755` 后签名。请使用 0.2.6 安装包，详见 `docs/release-checklist-0.2.6.md`。
+
 核对时间：2026-12-10（Asia/Shanghai）
 应用：家枢 HomePivot（`homepivot`）
 版本：`0.2.5`
