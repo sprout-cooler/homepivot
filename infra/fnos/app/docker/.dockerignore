@@ -1,0 +1,8 @@
+node_modules
+dist
+data
+releases
+.git
+*.log
+.env
+.env.local

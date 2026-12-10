@@ -1,0 +1,91 @@
+import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import type { Entity, FloorLayout, RuleCondition } from "@homepivot/shared";
+import { actionDescriptor } from "@homepivot/ha-client";
+
+export function hashPassword(password: string, salt = randomBytes(16).toString("hex")): string {
+  const derived = scryptSync(password, salt, 32).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const [salt, expected] = stored.split(":");
+  if (!salt || !expected) {
+    return false;
+  }
+  const actual = scryptSync(password, salt, 32);
+  const expectedBuffer = Buffer.from(expected, "hex");
+  return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+}
+
+export function newToken(): string {
+  return randomBytes(32).toString("hex");
+}
+
+export function conditionMatches(entity: Entity | null, condition: RuleCondition): boolean {
+  if (!entity) {
+    return false;
+  }
+  const left = Number(entity.state);
+  const right = Number(condition.value);
+  if (!Number.isNaN(left) && !Number.isNaN(right)) {
+    switch (condition.operator) {
+      case "eq": return left === right;
+      case "neq": return left !== right;
+      case "gt": return left > right;
+      case "lt": return left < right;
+    }
+  }
+  switch (condition.operator) {
+    case "eq": return entity.state === String(condition.value);
+    case "neq": return entity.state !== String(condition.value);
+    default: return false;
+  }
+}
+
+export function readBackMatches(entity: Entity, action: string, params: Record<string, unknown>): boolean {
+  const descriptor = actionDescriptor(action);
+  if (!descriptor) {
+    return false;
+  }
+  const expected = descriptor.expected(params);
+  if (expected.state && entity.state !== expected.state) {
+    return false;
+  }
+  if (expected.attribute) {
+    return entity.attributes[expected.attribute[0]] === expected.attribute[1];
+  }
+  return true;
+}
+
+export function validateLayout(input: unknown): FloorLayout {
+  const value = input as Partial<FloorLayout>;
+  if (!value.name || typeof value.name !== "string") {
+    throw new Error("布局名称不能为空");
+  }
+  if (!Number.isFinite(value.width) || !Number.isFinite(value.height) || (value.width ?? 0) <= 0 || (value.height ?? 0) <= 0) {
+    throw new Error("布局尺寸必须为正数");
+  }
+  const rooms = Array.isArray(value.rooms) ? value.rooms : [];
+  const devices = Array.isArray(value.devices) ? value.devices : [];
+  for (const room of rooms) {
+    if (!room.id || !room.name || [room.x, room.y, room.width, room.height].some((item) => !Number.isFinite(item))) {
+      throw new Error("房间数据无效");
+    }
+  }
+  for (const device of devices) {
+    if (!device.entityId || !Number.isFinite(device.x) || !Number.isFinite(device.y)) {
+      throw new Error("设备落点数据无效");
+    }
+  }
+  return {
+    id: value.id ?? "main",
+    name: value.name,
+    image: value.image ?? null,
+    width: value.width as number,
+    height: value.height as number,
+    scale: value.scale ?? null,
+    rooms,
+    devices,
+    updatedAt: new Date().toISOString()
+  };
+}

@@ -1,0 +1,29 @@
+#!/bin/bash
+set -u
+
+CONTAINER_NAME="homepivot-api"
+LOG_FILE="${TRIM_TEMP_LOGFILE:-/tmp/homepivot-lifecycle.log}"
+
+is_running() {
+  docker inspect "$CONTAINER_NAME" 2>/dev/null | grep -q '"Status": "running"'
+}
+
+case "${1:-}" in
+  start)
+    exit 0
+    ;;
+  stop)
+    exit 0
+    ;;
+  status)
+    if is_running; then
+      exit 0
+    fi
+    echo "HomePivot 容器未运行" > "$LOG_FILE"
+    exit 3
+    ;;
+  *)
+    echo "未知命令：${1:-}" > "$LOG_FILE"
+    exit 1
+    ;;
+esac

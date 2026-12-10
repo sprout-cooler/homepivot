@@ -1,0 +1,17 @@
+services:
+  homepivot:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+    container_name: homepivot-standalone
+    restart: unless-stopped
+    ports:
+      - "${HOMEPIVOT_PORT:-8787}:8787"
+    environment:
+      HOMEPIVOT_DATA_DIR: /data
+      HA_MODE: ${HA_MODE:-mock}
+    volumes:
+      - homepivot-data:/data
+
+volumes:
+  homepivot-data:

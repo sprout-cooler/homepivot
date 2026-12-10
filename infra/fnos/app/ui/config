@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "homepivot.main": {
+      "title": "家枢 HomePivot",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/homepivot",
+      "gatewaySocket": "app.sock",
+      "url": "/app/homepivot",
+      "allUsers": true
+    }
+  }
+}

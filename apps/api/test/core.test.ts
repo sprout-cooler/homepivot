@@ -1,0 +1,151 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildApp } from "../src/app";
+import { createContext } from "../src/context";
+
+const dirs: string[] = [];
+const instances: Array<{ context: ReturnType<typeof createContext>; app: Awaited<ReturnType<typeof buildApp>> }> = [];
+
+async function setup() {
+  const dataDir = mkdtempSync(join(tmpdir(), "homepivot-test-"));
+  dirs.push(dataDir);
+  const context = createContext({
+    dataDir,
+    gatewayMode: true,
+    gatewayPrefix: "/app/homepivot",
+    socketPath: ""
+  });
+  const app = await buildApp(context);
+  instances.push({ context, app });
+  return { context, app };
+}
+
+afterEach(async () => {
+  while (instances.length > 0) {
+    const instance = instances.pop() as { context: ReturnType<typeof createContext>; app: Awaited<ReturnType<typeof buildApp>> };
+    await instance.app.close();
+    instance.context.store.close();
+  }
+  while (dirs.length > 0) {
+    rmSync(dirs.pop() as string, { recursive: true, force: true });
+  }
+});
+
+const adminHeaders = {
+  "x-trim-username": "admin",
+  "x-trim-isadmin": "true",
+  "x-trim-userid": "1000"
+};
+
+describe("HomePivot P0 核心闭环", () => {
+  it("健康检查同时挂载根路径与网关前缀", async () => {
+    const { app } = await setup();
+    const root = await app.inject({ method: "GET", url: "/api/v1/health" });
+    const prefixed = await app.inject({ method: "GET", url: "/app/homepivot/api/v1/health" });
+    expect(root.statusCode).toBe(200);
+    expect(root.json().status).toBe("ok");
+    expect(prefixed.statusCode).toBe(200);
+  });
+
+  it("未登录用户不能读取实体", async () => {
+    const { app } = await setup();
+    const response = await app.inject({ method: "GET", url: "/api/v1/entities" });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("管理员可以同步实体并控制允许列表内的设备", async () => {
+    const { app } = await setup();
+    const sync = await app.inject({ method: "POST", url: "/api/v1/entities/sync", headers: adminHeaders });
+    expect(sync.statusCode).toBe(200);
+    expect(sync.json().count).toBe(4);
+
+    const allow = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/security",
+      headers: adminHeaders,
+      payload: { allowedTargets: ["light.living"] }
+    });
+    expect(allow.statusCode).toBe(200);
+
+    const allowed = await app.inject({
+      method: "POST",
+      url: "/api/v1/commands",
+      headers: adminHeaders,
+      payload: { entityId: "light.living", action: "light.turn_on", params: {} }
+    });
+    expect(allowed.statusCode).toBe(200);
+    expect(allowed.json().status).toBe("confirmed");
+
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/commands",
+      headers: adminHeaders,
+      payload: { entityId: "fan.bedroom", action: "fan.turn_on", params: {} }
+    });
+    expect(blocked.json().status).toBe("rejected");
+  });
+
+  it("规则默认仅建议，授权后才会自动执行", async () => {
+    const { app } = await setup();
+    await app.inject({ method: "POST", url: "/api/v1/entities/sync", headers: adminHeaders });
+    await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/security",
+      headers: adminHeaders,
+      payload: { allowedTargets: ["light.living"] }
+    });
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/v1/rules",
+      headers: adminHeaders,
+      payload: {
+        name: "客厅灯开启时关闭",
+        condition: { entityId: "light.living", operator: "eq", value: "on" },
+        action: { entityId: "light.living", service: "light.turn_off", params: {} }
+      }
+    });
+    expect(created.json().mode).toBe("suggest");
+    expect(created.json().grantedBy).toBeNull();
+
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/mock/entities/light.living/state",
+      headers: adminHeaders,
+      payload: { state: "on" }
+    });
+    let runs = await app.inject({ method: "GET", url: "/api/v1/rule-runs", headers: adminHeaders });
+    expect(runs.json().some((run: { status: string }) => run.status === "suggested")).toBe(true);
+
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/rules/${created.json().id}/grant`,
+      headers: adminHeaders
+    });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/mock/entities/light.living/state",
+      headers: adminHeaders,
+      payload: { state: "off" }
+    });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/mock/entities/light.living/state",
+      headers: adminHeaders,
+      payload: { state: "on" }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    runs = await app.inject({ method: "GET", url: "/api/v1/rule-runs", headers: adminHeaders });
+    expect(runs.json().some((run: { status: string }) => run.status === "executed")).toBe(true);
+  });
+
+  it("成员可以访问实体但不能查看审计", async () => {
+    const { app } = await setup();
+    const memberHeaders = { "x-trim-username": "member", "x-trim-isadmin": "false" };
+    const entities = await app.inject({ method: "GET", url: "/api/v1/entities", headers: memberHeaders });
+    expect(entities.statusCode).toBe(200);
+    const audit = await app.inject({ method: "GET", url: "/api/v1/audit", headers: memberHeaders });
+    expect(audit.statusCode).toBe(403);
+  });
+});

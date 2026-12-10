@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.tmp/
+*.log
+.DS_Store
+data/
+.env
+.env.local
+.tools/
+releases/*.tgz
+releases/appdir/
+releases/output/
+releases/*.fpk.unpacked/

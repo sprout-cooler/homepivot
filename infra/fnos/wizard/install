@@ -1,0 +1,15 @@
+[
+  {
+    "stepTitle": "运行模式",
+    "items": [
+      {
+        "type": "select",
+        "field": "ha_mode",
+        "label": "Home Assistant 连接模式",
+        "options": ["mock", "live"],
+        "initValue": "mock",
+        "helpText": "模拟模式用于首次验证；真实模式需要在应用内填写 HA 地址与长期令牌。"
+      }
+    ]
+  }
+]

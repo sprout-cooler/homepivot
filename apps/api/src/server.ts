@@ -1,0 +1,22 @@
+import { rmSync } from "node:fs";
+import { resolve } from "node:path";
+import { buildApp } from "./app.js";
+import { createContext } from "./context.js";
+
+const dataDir = process.env.HOMEPIVOT_DATA_DIR ?? resolve(process.cwd(), "data");
+const gatewayPrefix = process.env.HOMEPIVOT_GATEWAY_PREFIX ?? "";
+const socketPath = process.env.SOCKET_PATH ?? "";
+const gatewayMode = Boolean(gatewayPrefix || socketPath || process.env.HOMEPIVOT_GATEWAY_MODE === "true");
+
+const context = createContext({ dataDir, gatewayPrefix, socketPath, gatewayMode });
+const app = await buildApp(context);
+
+if (socketPath) {
+  rmSync(socketPath, { force: true });
+  await app.listen({ path: socketPath });
+  console.log(`HomePivot API 已监听 Unix Socket：${socketPath}`);
+} else {
+  const port = Number(process.env.PORT ?? 8787);
+  await app.listen({ host: "0.0.0.0", port });
+  console.log(`HomePivot API 已监听 http://0.0.0.0:${port}`);
+}

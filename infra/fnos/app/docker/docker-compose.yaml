@@ -1,0 +1,15 @@
+services:
+  homepivot-api:
+    image: homepivot:${APP_VERSION:-0.1.0}
+    container_name: homepivot-api
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SOCKET_PATH: /host/app.sock
+      HOMEPIVOT_DATA_DIR: /data
+      HOMEPIVOT_GATEWAY_PREFIX: /app/homepivot
+      HOMEPIVOT_GATEWAY_MODE: "true"
+      HA_MODE: ${ha_mode:-mock}
+    volumes:
+      - ${TRIM_APPDEST}:/host
+      - ${TRIM_PKGVAR}/homepivot:/data
