@@ -1470,6 +1470,56 @@ code {
   stroke: var(--plan-grid);
 }
 
+.plan-image {
+  pointer-events: none;
+}
+
+.plan-image.editable {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.plan-image.editable:active {
+  cursor: grabbing;
+}
+
+.plan-image-bar {
+  background: var(--surface-2);
+}
+
+.plan-image-bar .inline-field {
+  gap: 10px;
+}
+
+.plan-image-bar input[type="range"] {
+  width: 130px;
+  accent-color: var(--accent);
+}
+
+.range-value {
+  min-width: 46px;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.legend-dot.image {
+  border: 1px solid var(--line-strong);
+  background: var(--surface-1);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .room-shape.room-mint {
   fill: var(--room-mint-fill);
   stroke: var(--room-mint-stroke);

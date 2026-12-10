@@ -59,6 +59,14 @@ export function readBackMatches(entity: Entity, action: string, params: Record<s
   return true;
 }
 
+function clampNumber(input: unknown, min: number, max: number, fallback: number): number {
+  const numeric = typeof input === "number" ? input : Number(input);
+  if (!Number.isFinite(numeric)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, numeric));
+}
+
 export function validateLayout(input: unknown): FloorLayout {
   const value = input as Partial<FloorLayout>;
   if (!value.name || typeof value.name !== "string") {
@@ -82,7 +90,11 @@ export function validateLayout(input: unknown): FloorLayout {
   return {
     id: value.id ?? "main",
     name: value.name,
-    image: value.image ?? null,
+    image: typeof value.image === "string" && value.image.trim() ? value.image.trim().slice(0, 128) : null,
+    imageOpacity: clampNumber(value.imageOpacity, 0, 1, 0.85),
+    imageX: clampNumber(value.imageX, -100000, 100000, 0),
+    imageY: clampNumber(value.imageY, -100000, 100000, 0),
+    imageScale: clampNumber(value.imageScale, 0.1, 5, 1),
     width: value.width as number,
     height: value.height as number,
     scale: value.scale ?? null,

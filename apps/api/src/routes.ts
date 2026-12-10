@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { hashPassword, verifyPassword } from "@homepivot/domain";
 import { validateLayout } from "@homepivot/domain";
@@ -23,6 +25,72 @@ function parseJson<T>(value: unknown, fallback: T): T {
 
 function badRequest(code: string, message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400, code });
+}
+
+const MAX_LAYOUT_IMAGE_BYTES = 5 * 1024 * 1024;
+const LAYOUT_IMAGE_SETTING = "layoutImage";
+
+const LAYOUT_IMAGE_TYPES: Record<string, { ext: string; matches: (buffer: Buffer) => boolean }> = {
+  "image/png": {
+    ext: "png",
+    matches: (buffer) => buffer.length >= 8
+      && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  },
+  "image/jpeg": {
+    ext: "jpg",
+    matches: (buffer) => buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+  },
+  "image/webp": {
+    ext: "webp",
+    matches: (buffer) => buffer.length >= 12
+      && buffer.toString("ascii", 0, 4) === "RIFF"
+      && buffer.toString("ascii", 8, 12) === "WEBP"
+  }
+};
+
+interface LayoutImageMeta {
+  file: string;
+  contentType: string;
+  size: number;
+  revision: string;
+  updatedAt: string;
+}
+
+function defaultLayout(): FloorLayout {
+  return {
+    id: "main",
+    name: "默认户型",
+    image: null,
+    imageOpacity: 0.85,
+    imageX: 0,
+    imageY: 0,
+    imageScale: 1,
+    width: 1000,
+    height: 700,
+    scale: null,
+    rooms: [],
+    devices: [],
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function layoutImageDir(context: AppContext): string {
+  return join(context.options.dataDir, "layout");
+}
+
+function readLayoutImageMeta(context: AppContext): LayoutImageMeta | null {
+  return context.store.getSetting<LayoutImageMeta | null>(LAYOUT_IMAGE_SETTING, null) ?? null;
+}
+
+function normalizeLayout(raw: FloorLayout): FloorLayout {
+  return {
+    ...raw,
+    image: typeof raw.image === "string" && raw.image ? raw.image : null,
+    imageOpacity: Number.isFinite(raw.imageOpacity) ? raw.imageOpacity : 0.85,
+    imageX: Number.isFinite(raw.imageX) ? raw.imageX : 0,
+    imageY: Number.isFinite(raw.imageY) ? raw.imageY : 0,
+    imageScale: Number.isFinite(raw.imageScale) ? raw.imageScale : 1
+  };
 }
 
 function toAccount(row: Record<string, unknown>): UserAccount {
@@ -318,31 +386,110 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
   app.get("/api/v1/layout", async (request) => {
     requireUser(context, request);
     const row = context.store.db.prepare("SELECT data FROM layouts WHERE id = 'main'").get() as { data: string } | undefined;
-    if (!row) {
-      return {
-        id: "main",
-        name: "默认户型",
-        image: null,
-        width: 1000,
-        height: 700,
-        scale: null,
-        rooms: [],
-        devices: [],
-        updatedAt: new Date().toISOString()
-      } satisfies FloorLayout;
+    const layout = normalizeLayout(row ? parseJson<FloorLayout>(row.data, defaultLayout()) : defaultLayout());
+    // 底图是否存在以服务端持久化记录为准，避免前端用过期修订号渲染。
+    const meta = readLayoutImageMeta(context);
+    if (meta) {
+      if (layout.image && layout.image !== meta.revision) {
+        // 底图已被替换：旧图的对齐参数不再适用，先回到默认位置，待用户调整后保存。
+        layout.imageX = 0;
+        layout.imageY = 0;
+        layout.imageScale = 1;
+      }
+      layout.image = meta.revision;
+    } else {
+      layout.image = null;
     }
-    return parseJson<FloorLayout>(row.data, { id: "main", name: "默认户型", image: null, width: 1000, height: 700, scale: null, rooms: [], devices: [], updatedAt: new Date().toISOString() });
+    return layout;
   });
 
   app.put("/api/v1/layout", async (request) => {
     const user = requireAdmin(context, request);
     const layout = validateLayout(body(request));
+    // 底图修订号只由服务端上传接口产生，这里不信任客户端提交的任意图片引用。
+    layout.image = readLayoutImageMeta(context)?.revision ?? null;
     context.store.db.prepare(`
       INSERT INTO layouts(id, name, data, updated_at) VALUES('main', ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data, updated_at = excluded.updated_at
     `).run(layout.name, JSON.stringify(layout), layout.updatedAt);
     context.store.audit(user.username, "layout", "main", "保存 2D 布局");
     return layout;
+  });
+
+  app.get("/api/v1/layout/image", async (request, reply) => {
+    requireUser(context, request);
+    const meta = readLayoutImageMeta(context);
+    if (!meta) {
+      return reply.status(404).send({ error: { code: "IMAGE_NOT_FOUND", message: "尚未导入底图" } });
+    }
+    const file = join(layoutImageDir(context), meta.file);
+    if (!existsSync(file)) {
+      return reply.status(404).send({ error: { code: "IMAGE_NOT_FOUND", message: "底图文件已丢失，请重新上传" } });
+    }
+    return reply
+      .type(meta.contentType)
+      .header("Cache-Control", "private, max-age=0, must-revalidate")
+      .header("ETag", `"${meta.revision}"`)
+      .send(readFileSync(file));
+  });
+
+  app.post("/api/v1/layout/image", { bodyLimit: 8 * 1024 * 1024 }, async (request) => {
+    const user = requireAdmin(context, request);
+    const payload = body(request);
+    const contentType = String(payload.type ?? "").toLowerCase();
+    const definition = LAYOUT_IMAGE_TYPES[contentType];
+    if (!definition) {
+      throw badRequest("UNSUPPORTED_IMAGE_TYPE", "底图仅支持 PNG / JPEG / WebP 图片");
+    }
+    const encoded = typeof payload.data === "string" ? payload.data : "";
+    const buffer = Buffer.from(encoded, "base64");
+    if (buffer.length === 0) {
+      throw badRequest("INVALID_IMAGE", "图片内容为空");
+    }
+    if (buffer.length > MAX_LAYOUT_IMAGE_BYTES) {
+      throw badRequest("IMAGE_TOO_LARGE", "底图不能超过 5MB");
+    }
+    if (!definition.matches(buffer)) {
+      throw badRequest("INVALID_IMAGE", "图片内容与声明的类型不符");
+    }
+
+    // 固定文件名 + 清理旧扩展名，切换图片格式时不会残留旧文件。
+    const dir = layoutImageDir(context);
+    mkdirSync(dir, { recursive: true });
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith("floorplan.")) {
+        rmSync(join(dir, name), { force: true });
+      }
+    }
+    const file = `floorplan.${definition.ext}`;
+    writeFileSync(join(dir, file), buffer);
+
+    const meta: LayoutImageMeta = {
+      file,
+      contentType,
+      size: buffer.length,
+      revision: `${Date.now()}-${buffer.length}`,
+      updatedAt: new Date().toISOString()
+    };
+    context.store.setSetting(LAYOUT_IMAGE_SETTING, meta);
+    context.store.audit(
+      user.username,
+      "layout",
+      "image",
+      `上传 2D 户型底图（${contentType}，${(buffer.length / 1024).toFixed(0)}KB）`
+    );
+    return { image: meta.revision, size: meta.size, contentType };
+  });
+
+  app.delete("/api/v1/layout/image", async (request) => {
+    const user = requireAdmin(context, request);
+    const meta = readLayoutImageMeta(context);
+    if (meta) {
+      rmSync(join(layoutImageDir(context), meta.file), { force: true });
+      context.store.db.prepare("DELETE FROM settings WHERE key = ?").run(LAYOUT_IMAGE_SETTING);
+      context.store.audit(user.username, "layout", "image", "删除 2D 户型底图");
+    }
+    return { ok: true };
   });
 
   app.get("/api/v1/rules", async (request) => {

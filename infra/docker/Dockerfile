@@ -7,7 +7,9 @@ COPY package.json package-lock.json* ./
 COPY apps ./apps
 COPY packages ./packages
 COPY tsconfig.json ./
-RUN npm install --no-audit --no-fund && npm run build -w @homepivot/web
+# NODE_ENV=production 会让 npm 跳过 devDependencies，而前端构建需要 vite、
+# 运行期入口又依赖 tsx，因此这里显式包含 devDependencies。
+RUN npm install --include=dev --no-audit --no-fund && npm run build -w @homepivot/web
 
 EXPOSE 8787
 CMD ["node", "--import", "tsx", "apps/api/src/server.ts"]

@@ -58,7 +58,15 @@ export interface LayoutRoom {
 export interface FloorLayout {
   id: string;
   name: string;
+  /** 底图修订标识；null 表示未导入底图。实际文件由服务端持久化并通过接口读取。 */
   image: string | null;
+  /** 底图不透明度，0–1。 */
+  imageOpacity: number;
+  /** 底图左上角在画布坐标系中的偏移。 */
+  imageX: number;
+  imageY: number;
+  /** 底图缩放倍数。 */
+  imageScale: number;
   width: number;
   height: number;
   scale: number | null;
