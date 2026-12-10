@@ -3,6 +3,31 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#080b0a" />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("homepivot:theme");
+          if (mode !== "light" && mode !== "dark" && mode !== "system") {
+            mode = "system";
+          }
+          var system =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+          var theme = mode === "system" ? system : mode;
+          var root = document.documentElement;
+          root.setAttribute("data-theme", theme);
+          root.setAttribute("data-theme-mode", mode);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute("content", theme === "light" ? "#f4f1e9" : "#080b0a");
+          }
+        } catch (error) {
+          var fallback =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+          document.documentElement.setAttribute("data-theme", fallback);
+        }
+      })();
+    </script>
     <base href="./" />
     <title>HomePivot 家枢</title>
   </head>

@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { useLive } from "../live-context";
+import {
+  EmptyState,
+  Icon,
+  LiveBadge,
+  PageHeader,
+  StatusChip,
+  formatTime,
+  type Tone
+} from "../components/ui";
 
 interface Entity { id: string; name: string; domain: string }
 interface Rule {
@@ -13,6 +22,27 @@ interface Rule {
   grantedBy: string | null;
 }
 interface RuleRun { id: string; ruleId: string; status: string; detail: string; createdAt?: string }
+
+const operatorLabels: Record<string, string> = {
+  eq: "等于",
+  neq: "不等于",
+  gt: "大于",
+  lt: "小于"
+};
+
+const runLabels: Record<string, string> = {
+  suggested: "已建议",
+  executed: "已执行",
+  blocked: "已阻止",
+  error: "执行异常"
+};
+
+const runTones: Record<string, Tone> = {
+  suggested: "accent",
+  executed: "ok",
+  blocked: "danger",
+  error: "danger"
+};
 
 export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const [entities, setEntities] = useState<Entity[]>([]);
@@ -96,67 +126,177 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
     await load();
   }
 
+  const entityName = (id: string) => entities.find((entity) => entity.id === id)?.name ?? id;
+  const ruleName = (id: string) => rules.find((rule) => rule.id === id)?.name ?? id;
+
   return (
-    <div>
-      <h1>规则</h1>
-      {message && <p className="muted">{message}</p>}
-      {isAdmin && (
-        <div className="card grid">
-          <input placeholder="规则名称" value={name} onChange={(event) => setName(event.target.value)} />
-          <div className="row">
-            <select value={conditionId} onChange={(event) => setConditionId(event.target.value)}>
-              {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
-            </select>
-            <select value={operator} onChange={(event) => setOperator(event.target.value)}>
-              <option value="eq">等于</option>
-              <option value="neq">不等于</option>
-              <option value="gt">大于</option>
-              <option value="lt">小于</option>
-            </select>
-            <input value={value} onChange={(event) => setValue(event.target.value)} />
+    <div className="stack">
+      <PageHeader
+        eyebrow="自动化"
+        title="规则"
+        subtitle="基于实体状态编排建议与自动执行，所有自动行为都需要显式授权。"
+        actions={<LiveBadge />}
+      />
+      {message && <p className={message.includes("已创建") ? "notice ok" : "notice"}>{message}</p>}
+
+      <div className={isAdmin ? "rules-layout with-form" : "rules-layout"}>
+        {isAdmin && (
+          <section className="panel form-panel">
+            <div className="panel-head">
+              <div>
+                <h2>新建规则</h2>
+                <p>规则创建后默认只给出建议，需要管理员授权才会自动执行</p>
+              </div>
+            </div>
+            <form
+              className="form-grid"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void create();
+              }}
+            >
+              <label className="field">
+                <span>规则名称</span>
+                <input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：回家自动开灯" />
+              </label>
+              <div className="field-row">
+                <label className="field">
+                  <span>触发实体</span>
+                  <select value={conditionId} onChange={(event) => setConditionId(event.target.value)}>
+                    {entities.length === 0 && <option value="">暂无实体</option>}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>条件</span>
+                  <select value={operator} onChange={(event) => setOperator(event.target.value)}>
+                    <option value="eq">等于</option>
+                    <option value="neq">不等于</option>
+                    <option value="gt">大于</option>
+                    <option value="lt">小于</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>比较值</span>
+                  <input value={value} onChange={(event) => setValue(event.target.value)} />
+                </label>
+              </div>
+              <div className="field-row">
+                <label className="field">
+                  <span>执行实体</span>
+                  <select value={actionId} onChange={(event) => setActionId(event.target.value)}>
+                    {entities.length === 0 && <option value="">暂无实体</option>}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>服务</span>
+                  <input value={service} onChange={(event) => setService(event.target.value)} />
+                </label>
+                <label className="field">
+                  <span>参数 JSON</span>
+                  <input value={params} onChange={(event) => setParams(event.target.value)} />
+                </label>
+              </div>
+              <button className="btn" type="submit">
+                <Icon name="bolt" size={15} />
+                创建规则
+              </button>
+            </form>
+          </section>
+        )}
+
+        <section className="panel">
+          <div className="panel-head">
+            <div>
+              <h2>规则列表</h2>
+              <p>条件触发后按授权状态执行或给出建议</p>
+            </div>
+            <span className="count-pill">{rules.length}</span>
           </div>
-          <div className="row">
-            <select value={actionId} onChange={(event) => setActionId(event.target.value)}>
-              {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
-            </select>
-            <input value={service} onChange={(event) => setService(event.target.value)} />
-            <input value={params} onChange={(event) => setParams(event.target.value)} />
-          </div>
-          <button onClick={() => void create()}>创建规则</button>
-        </div>
-      )}
-      <div className="card">
-        <table>
-          <thead><tr><th>名称</th><th>条件</th><th>动作</th><th>模式</th><th>操作</th></tr></thead>
-          <tbody>
-            {rules.map((rule) => (
-              <tr key={rule.id}>
-                <td>{rule.name}</td>
-                <td>{rule.condition.entityId} {rule.condition.operator} {String(rule.condition.value)}</td>
-                <td>{rule.action.service} → {rule.action.entityId}</td>
-                <td>{rule.grantedBy ? `自动执行（${rule.grantedBy}）` : "仅建议"}</td>
-                <td>
-                  <div className="row">
-                    {isAdmin && !rule.grantedBy && <button onClick={() => void grant(rule.id)}>授权</button>}
-                    {isAdmin && <button className="danger" onClick={() => void remove(rule.id)}>删除</button>}
+          {rules.length === 0 ? (
+            <EmptyState
+              icon="rules"
+              title="还没有规则"
+              hint={isAdmin ? "在左侧填写触发条件与执行动作，创建第一条自动化规则。" : "管理员创建规则后，这里会展示条件与执行链路。"}
+            />
+          ) : (
+            <div className="rule-list">
+              {rules.map((rule) => (
+                <article className="rule-card" key={rule.id}>
+                  <div className="rule-head">
+                    <div className="rule-title">
+                      <h3>{rule.name}</h3>
+                      <StatusChip tone={rule.grantedBy ? "ok" : "muted"}>
+                        {rule.grantedBy ? `自动执行 · ${rule.grantedBy}` : "仅建议"}
+                      </StatusChip>
+                    </div>
+                    {isAdmin && (
+                      <div className="rule-actions">
+                        {!rule.grantedBy && (
+                          <button className="btn ghost small" onClick={() => void grant(rule.id)}>
+                            授权自动执行
+                          </button>
+                        )}
+                        <button className="btn danger small" onClick={() => void remove(rule.id)}>
+                          删除
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+                  <div className="rule-flow">
+                    <div className="flow-node">
+                      <span className="flow-label">当</span>
+                      <strong>{entityName(rule.condition.entityId)}</strong>
+                      <span className="flow-detail">
+                        {operatorLabels[rule.condition.operator] ?? rule.condition.operator} {String(rule.condition.value)}
+                      </span>
+                    </div>
+                    <span className="flow-arrow" aria-hidden="true">→</span>
+                    <div className="flow-node accent">
+                      <span className="flow-label">则</span>
+                      <strong>{rule.action.service}</strong>
+                      <span className="flow-detail">作用于 {entityName(rule.action.entityId)}</span>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
-      <div className="card">
-        <strong>运行记录</strong>
-        <table>
-          <thead><tr><th>规则</th><th>状态</th><th>详情</th></tr></thead>
-          <tbody>
-            {runs.map((run) => (
-              <tr key={run.id}><td>{run.ruleId}</td><td>{run.status}</td><td>{run.detail}</td></tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h2>运行记录</h2>
+            <p>规则最近一次触发、执行或拦截的结果</p>
+          </div>
+          <span className="count-pill">{runs.length}</span>
+        </div>
+        {runs.length === 0 ? (
+          <EmptyState icon="clock" title="暂无运行记录" hint="规则被触发后，执行结果会实时追加到这里。" />
+        ) : (
+          <ol className="timeline">
+            {runs.map((run) => {
+              const tone = runTones[run.status] ?? "muted";
+              return (
+                <li className="timeline-item" key={run.id}>
+                  <span className={`timeline-dot tone-${tone}`} aria-hidden="true" />
+                  <div className="timeline-body">
+                    <div className="timeline-head">
+                      <strong>{ruleName(run.ruleId)}</strong>
+                      <StatusChip tone={tone}>{runLabels[run.status] ?? run.status}</StatusChip>
+                      {run.createdAt && <time className="muted small">{formatTime(run.createdAt)}</time>}
+                    </div>
+                    <p>{run.detail || "无详细信息"}</p>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </section>
     </div>
   );
 }

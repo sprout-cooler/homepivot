@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { Icon, PageHeader } from "../components/ui";
 
 interface Entity { id: string; name: string }
 interface Room { id: string; name: string; x: number; y: number; width: number; height: number }
@@ -116,40 +117,92 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   return (
-    <div>
-      <div className="row">
-        <h1>2D 户型</h1>
-        {isAdmin && <button className="secondary" onClick={addRoom}>添加房间</button>}
-        {isAdmin && (
+    <div className="stack">
+      <PageHeader
+        eyebrow="空间编排"
+        title="2D 户型"
+        subtitle="拖动设备点安排位置，保存后同步到全屋视图。"
+        actions={
+          isAdmin ? (
+            <button className="btn" onClick={() => void save()}>
+              <Icon name="save" size={15} />
+              保存布局
+            </button>
+          ) : (
+            <span className="chip chip-muted">只读权限</span>
+          )
+        }
+      />
+
+      <div className="toolbar">
+        {isAdmin ? (
           <>
-            <select value={selected} onChange={(event) => setSelected(event.target.value)}>
-              {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
-            </select>
-            <button className="secondary" onClick={addDevice}>添加设备点</button>
-            <button onClick={() => void save()}>保存</button>
+            <button className="btn ghost small" onClick={addRoom}>
+              <Icon name="layout" size={15} />
+              添加房间
+            </button>
+            <span className="toolbar-sep" aria-hidden="true" />
+            <label className="inline-field">
+              <span>设备</span>
+              <select value={selected} onChange={(event) => setSelected(event.target.value)}>
+                {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+              </select>
+            </label>
+            <button className="btn ghost small" onClick={addDevice}>
+              <Icon name="entities" size={15} />
+              添加设备点
+            </button>
           </>
+        ) : (
+          <span className="muted small">编辑户型需要管理员权限</span>
         )}
+        {message && <span className="toolbar-note">{message}</span>}
       </div>
-      {message && <p className="muted">{message}</p>}
-      <div className="card">
+
+      <div className="plan-shell">
+        <div className="plan-legend">
+          <span><i className="legend-dot room" aria-hidden="true" />房间区域</span>
+          <span><i className="legend-dot device" aria-hidden="true" />设备节点</span>
+          <span className="muted">拖动设备节点调整位置</span>
+        </div>
         <svg
           ref={svgRef}
+          className="plan-canvas"
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           width="100%"
-          style={{ background: "#f8fafc", border: "1px solid #e4e7ec", borderRadius: 8, touchAction: "none" }}
+          style={{ touchAction: "none" }}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
         >
-          {layout.rooms.map((room) => (
+          <defs>
+            <pattern id="plan-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+              <path className="plan-grid-line" d="M40 0H0v40" fill="none" strokeWidth="1" />
+            </pattern>
+          </defs>
+          <rect width={layout.width} height={layout.height} fill="url(#plan-grid)" />
+          {layout.rooms.map((room, index) => (
             <g key={room.id}>
-              <rect x={room.x} y={room.y} width={room.width} height={room.height} fill="#e0e7ff" stroke="#4f46e5" />
-              <text x={room.x + 10} y={room.y + 24} fontSize="18" fill="#312e81">{room.name}</text>
+              <rect
+                className={index % 2 === 0 ? "room-shape room-mint" : "room-shape room-amber"}
+                x={room.x}
+                y={room.y}
+                width={room.width}
+                height={room.height}
+                rx={12}
+                strokeWidth={1.5}
+              />
+              <text x={room.x + 14} y={room.y + 28} className="room-label">{room.name}</text>
             </g>
           ))}
           {layout.devices.map((device) => (
-            <g key={device.entityId} onPointerDown={(event) => onPointerDown(event, device.entityId)}>
-              <circle cx={device.x} cy={device.y} r="12" fill="#dc2626" stroke="white" strokeWidth="2" />
-              <text x={device.x + 16} y={device.y + 5} fontSize="14" fill="#111827">
+            <g
+              key={device.entityId}
+              className="device-pin"
+              onPointerDown={(event) => onPointerDown(event, device.entityId)}
+            >
+              <circle className="device-halo" cx={device.x} cy={device.y} r="22" />
+              <circle className="device-core" cx={device.x} cy={device.y} r="10" />
+              <text className="device-label" x={device.x + 18} y={device.y + 5}>
                 {entities.find((entity) => entity.id === device.entityId)?.name ?? device.entityId}
               </text>
             </g>
