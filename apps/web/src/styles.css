@@ -1530,6 +1530,40 @@ code {
   stroke: var(--room-amber-stroke);
 }
 
+.room-group.editable {
+  cursor: move;
+}
+
+.room-group.editable:active {
+  cursor: grabbing;
+}
+
+.room-shape {
+  transition: stroke-width 0.12s ease, fill 0.12s ease;
+}
+
+.room-shape.selected {
+  stroke-width: 2.5;
+}
+
+.room-handle {
+  fill: var(--accent-bright);
+  stroke: var(--pin-ring);
+  stroke-width: 2;
+}
+
+.room-name-input {
+  width: 120px;
+  padding: 8px 10px;
+}
+
+.plan-hint {
+  margin: 0 6px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
 .room-label {
   fill: var(--text-soft);
   font-family: var(--font-ui);

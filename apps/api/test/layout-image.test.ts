@@ -213,4 +213,38 @@ describe("2D 户型底图", () => {
     expect(image.statusCode).toBe(404);
     expect(image.json().error.code).toBe("IMAGE_NOT_FOUND");
   });
+
+  it("保存房间位置与尺寸后读回一致", async () => {
+    const { app } = await setup();
+    const rooms = [
+      { id: "room-living", name: "客厅", x: 120, y: 80, width: 300, height: 200 },
+      { id: "room-bed", name: "卧室", x: 460, y: 90, width: 240, height: 180 }
+    ];
+
+    const saved = await app.inject({
+      method: "PUT",
+      url: "/api/v1/layout",
+      headers: adminHeaders,
+      payload: {
+        id: "main",
+        name: "默认户型",
+        image: null,
+        imageOpacity: 0.85,
+        imageX: 0,
+        imageY: 0,
+        imageScale: 1,
+        width: 1000,
+        height: 700,
+        scale: null,
+        calibration: null,
+        rooms,
+        devices: []
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().rooms).toEqual(rooms);
+
+    const read = await app.inject({ method: "GET", url: "/api/v1/layout", headers: adminHeaders });
+    expect(read.json().rooms).toEqual(rooms);
+  });
 });

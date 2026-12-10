@@ -1,8 +1,20 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, X509Certificate } from "node:crypto";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { TextDecoder } from "node:util";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gunzipSync } from "node:zlib";
 
 const root = resolve(import.meta.dirname, "..");
 const manifestPath = join(root, "infra/fnos/manifest");
@@ -75,6 +87,77 @@ function headCommit() {
     return result.stdout.trim();
   }
   return process.env.GIT_COMMIT ?? null;
+}
+
+/**
+ * 定位并校验 fnpack。
+ *
+ * 只接受项目内置的 1.3.4：旧版 1.2.x 不支持签名，PATH 里恰好装了旧版时
+ * 静默回退会产出未签名包。因此这里不做 PATH 回退，找不到或版本不符直接报错。
+ */
+function resolveFnpack() {
+  const defaultName = process.platform === "win32" ? "fnpack.exe" : "fnpack";
+  const configured = process.env.FNPACK_PATH;
+  const fnpackPath = configured ? resolve(configured) : join(root, ".tools", defaultName);
+  if (!existsSync(fnpackPath)) {
+    throw new Error(
+      `找不到 fnpack：${fnpackPath}。请把 fnpack 1.3.4 放到 .tools/，或用 FNPACK_PATH 指向它（不会回退到 PATH）。`
+    );
+  }
+  const result = spawnSync(fnpackPath, ["--help"], { encoding: "utf8" });
+  const output = `${result.stdout || ""}${result.stderr || ""}`;
+  const version = output.match(/Version\s+(\d+\.\d+\.\d+)/)?.[1] ?? null;
+  if (result.status !== 0 || version !== "1.3.4") {
+    throw new Error(
+      `fnpack 版本不支持：${version ?? "无法识别"}（需要 1.3.4）。路径：${fnpackPath}`
+    );
+  }
+  return fnpackPath;
+}
+
+/** 签名包必须使用已导入的开发者证书；未就绪时立即失败。 */
+function ensureSigningReady(fnpackPath) {
+  if (process.env.FNPACK_NOSIGN === "true") {
+    console.log("FNPACK_NOSIGN=true：本次构建跳过签名（仅限本地调试）");
+    return;
+  }
+  const result = spawnSync(fnpackPath, ["cert", "status"], { encoding: "utf8" });
+  const output = `${result.stdout || ""}${result.stderr || ""}`;
+  if (result.status !== 0 || !/certificate is ready/i.test(output)) {
+    throw new Error(
+      `fnpack 开发者证书未就绪，拒绝产出未签名包。请先执行 fnpack cert import。输出：${output.trim().slice(0, 400)}`
+    );
+  }
+}
+
+/**
+ * 执行位必须在打包前处理。
+ *
+ * fnpack 签名后禁止再改包内任何字节（否则 checksums 失配），因此这里只改源目录。
+ * Windows 的 tar 头无法表达 0755，fnOS 安装器会以 bash 调用 cmd/*；POSIX 平台则强制校验 0755。
+ */
+function prepareSourceExecutableBits() {
+  const cmdDir = join(root, "infra/fnos/cmd");
+  let count = 0;
+  for (const name of cmdScripts) {
+    const path = join(cmdDir, name);
+    if (!existsSync(path)) {
+      continue;
+    }
+    chmodSync(path, 0o755);
+    if (process.platform !== "win32") {
+      const mode = statSync(path).mode & 0o777;
+      if (mode !== 0o755) {
+        throw new Error(`源目录执行位设置失败：cmd/${name} mode=${mode.toString(8)}`);
+      }
+    }
+    count += 1;
+  }
+  console.log(
+    process.platform === "win32"
+      ? `已准备源目录执行位：${count} 个 cmd 脚本（Windows 无法在 tar 头表达 0755，安装器以 bash 调用）`
+      : `已准备源目录执行位：${count} 个 cmd 脚本（0755 已校验）`
+  );
 }
 
 function findReleasePackage(version) {
@@ -267,62 +350,78 @@ function parseTar(buffer) {
   return entries;
 }
 
-function writeTarOctal(header, offset, length, value) {
-  const text = value.toString(8).padStart(length - 1, "0");
-  header.write(text, offset, length - 1, "ascii");
-  header[offset + length - 1] = 0;
-}
-
-function updateTarChecksum(header) {
-  header.fill(0x20, 148, 156);
-  let sum = 0;
-  for (const byte of header) {
-    sum += byte;
-  }
-  header.write(sum.toString(8).padStart(6, "0"), 148, 6, "ascii");
-  header[154] = 0;
-  header[155] = 0x20;
+function sha256Hex(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
 }
 
 /**
- * fnpack 在 Windows 上产出的 tar 头不带可执行位。
- * 解压外层 tar，直接改写 cmd/* 的 mode 为 0755、目录为 0755、其余文件为 0644，
- * 重新计算 tar 校验和后写回 gzip。
+ * 签名守卫：包内必须有 META-INF/checksums.json、signature.json、developer.crt，
+ * 且 checksums 清单逐项重算后与包内字节一致。签名后任何字节改写都会在这里暴露。
  */
-function normalizeFpkModes(fpkPath) {
-  const tar = gunzipSync(readFileSync(fpkPath));
-  const output = Buffer.from(tar);
-  let offset = 0;
-  let changed = 0;
-  while (offset + 512 <= output.length) {
-    const header = output.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) {
-      break;
-    }
-    const name = readTarString(header, 0, 100);
-    const prefix = readTarString(header, 345, 155);
-    const fullName = prefix ? `${prefix}/${name}` : name;
-    const sizeText = readTarString(header, 124, 12).trim();
-    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
-    const type = String.fromCharCode(header[156] || 48);
-
-    let mode = null;
-    if (type === "5") {
-      mode = 0o755;
-    } else if (fullName.startsWith("cmd/")) {
-      mode = 0o755;
-    } else if (type === "0" || type === "\0") {
-      mode = 0o644;
-    }
-    if (mode !== null) {
-      writeTarOctal(header, 100, 8, mode);
-      updateTarChecksum(header);
-      changed += 1;
-    }
-    offset += 512 + Math.ceil(size / 512) * 512;
+function verifySignature(entries, byName) {
+  const checksumsEntry = byName.get("META-INF/checksums.json");
+  const signatureEntry = byName.get("META-INF/signature.json");
+  const certEntry = byName.get("META-INF/developer.crt");
+  if (!checksumsEntry || !signatureEntry || !certEntry) {
+    throw new Error("FPK 未签名：缺少 META-INF/checksums.json、signature.json 或 developer.crt");
   }
-  writeFileSync(fpkPath, gzipSync(output));
-  console.log(`已补齐 FPK 执行位与常规权限：${changed} 个条目`);
+
+  let checksums;
+  try {
+    checksums = JSON.parse(checksumsEntry.data.toString("utf8"));
+  } catch {
+    throw new Error("FPK 签名校验失败：META-INF/checksums.json 不是有效 JSON");
+  }
+  if (checksums.version !== 1 || checksums.hash !== "sha256" || !Array.isArray(checksums.files)) {
+    throw new Error("FPK 签名校验失败：checksums.json 格式不受支持");
+  }
+
+  const listed = new Set();
+  for (const item of checksums.files) {
+    if (!item || typeof item.path !== "string" || typeof item.sha256 !== "string") {
+      throw new Error("FPK 签名校验失败：checksums.json 存在无效条目");
+    }
+    const entry = byName.get(item.path);
+    if (!entry) {
+      throw new Error(`FPK 签名校验失败：清单中的文件不存在：${item.path}`);
+    }
+    const actual = sha256Hex(entry.data);
+    if (actual !== item.sha256) {
+      throw new Error(`FPK 签名校验失败：${item.path} 的 SHA256 与清单不一致`);
+    }
+    listed.add(item.path);
+  }
+
+  // 包内所有非目录、非 META-INF 条目都必须在清单里，防止夹带未校验文件。
+  for (const entry of entries) {
+    if (entry.type === "5" || entry.name === "META-INF" || entry.name.startsWith("META-INF/")) {
+      continue;
+    }
+    if (!listed.has(entry.name)) {
+      throw new Error(`FPK 签名校验失败：文件未纳入 checksums 清单：${entry.name}`);
+    }
+  }
+
+  let signature;
+  try {
+    signature = JSON.parse(signatureEntry.data.toString("utf8"));
+  } catch {
+    throw new Error("FPK 签名校验失败：META-INF/signature.json 不是有效 JSON");
+  }
+  if (signature.version !== 1 || signature.algorithm !== "RSA-SHA256" || !signature.signature) {
+    throw new Error("FPK 签名校验失败：signature.json 格式不受支持");
+  }
+  // signature.json 里记录的是证书 DER 的 SHA256 指纹，不是 PEM 文件字节的哈希。
+  let certFingerprint;
+  try {
+    certFingerprint = new X509Certificate(certEntry.data).fingerprint256.replace(/:/g, "").toLowerCase();
+  } catch {
+    throw new Error("FPK 签名校验失败：META-INF/developer.crt 不是有效证书");
+  }
+  if (String(signature.certificate_sha256 || "").toLowerCase() !== certFingerprint) {
+    throw new Error("FPK 签名校验失败：证书指纹与 signature.json 不一致");
+  }
+  console.log(`FPK 签名校验通过：${checksums.files.length} 个文件逐项哈希一致，证书指纹 ${certFingerprint.slice(0, 16)}…`);
 }
 
 function verifyFpk(fpkPath, version) {
@@ -336,7 +435,7 @@ function verifyFpk(fpkPath, version) {
     if (!entry) {
       throw new Error(`FPK 缺少 cmd/${name}`);
     }
-    if ((entry.mode & 0o777) !== 0o755) {
+    if (process.platform !== "win32" && (entry.mode & 0o777) !== 0o755) {
       throw new Error(`FPK 执行位错误：cmd/${name} mode=${(entry.mode & 0o777).toString(8)}`);
     }
     if (hasUtf8Bom(entry.data) || entry.data.includes(0x0d)) {
@@ -353,7 +452,8 @@ function verifyFpk(fpkPath, version) {
   if (packagedVersion !== version) {
     throw new Error(`FPK 内 manifest 版本不是 ${version}，实际 ${packagedVersion ?? "缺失"}`);
   }
-  console.log("FPK 回读校验通过：九脚本 0755、cmd 为 UTF-8 无 BOM + LF、manifest 版本正确");
+  verifySignature(entries, byName);
+  console.log("FPK 回读校验通过：签名与 checksums 一致、cmd 为 UTF-8 无 BOM + LF、manifest 版本正确");
 }
 
 let manifest = readFileSync(manifestPath, "utf8");
@@ -405,18 +505,21 @@ for (const path of [
 }
 
 cleanLinuxTextFiles();
+prepareSourceExecutableBits();
 execFileSync(process.execPath, [join(root, "scripts/check-package.mjs")], { stdio: "inherit", cwd: root });
 execFileSync("npm", ["run", "build"], { stdio: "inherit", cwd: root, shell: process.platform === "win32" });
 syncRuntimePayload(next);
 
-const fnpack = process.env.FNPACK_PATH ?? "fnpack";
-const fnpackArgs = process.env.FNPACK_SIGN === "true"
-  ? ["build", "--directory", "infra/fnos"]
-  : ["build", "--directory", "infra/fnos", "--nosign"];
+const fnpack = resolveFnpack();
+ensureSigningReady(fnpack);
+const fnpackArgs = ["build", "--directory", "infra/fnos"];
+if (process.env.FNPACK_NOSIGN === "true") {
+  fnpackArgs.push("--nosign");
+}
 try {
-  execFileSync(fnpack, fnpackArgs, { stdio: "inherit", cwd: root, shell: process.platform === "win32" });
+  execFileSync(fnpack, fnpackArgs, { stdio: "inherit", cwd: root });
 } catch (error) {
-  throw new Error(`fnpack 构建失败。请先安装 fnpack 或设置 FNPACK_PATH。原始错误：${error instanceof Error ? error.message : String(error)}`);
+  throw new Error(`fnpack 构建失败（${fnpack}）。原始错误：${error instanceof Error ? error.message : String(error)}`);
 }
 
 const candidates = [
@@ -429,7 +532,6 @@ const source = candidates.find((path) => existsSync(path));
 if (!source) {
   throw new Error("fnpack 未产出可识别的 .fpk 文件");
 }
-normalizeFpkModes(source);
 verifyFpk(source, next);
 
 mkdirSync(releasesDir, { recursive: true });

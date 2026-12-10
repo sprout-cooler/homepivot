@@ -2,7 +2,7 @@ services:
   homepivot-api:
     # 已发布到 Docker Hub 的版本化镜像；安装时直接拉取，不在 NAS 上现场构建。
     # 版本号由 scripts/build-fpk.mjs 在每次打包时同步为 manifest.version。
-    image: kwink/homepivot:${APP_VERSION:-0.2.4}
+    image: kwink/homepivot:${APP_VERSION:-0.2.5}
     container_name: homepivot-api
     restart: unless-stopped
     network_mode: host

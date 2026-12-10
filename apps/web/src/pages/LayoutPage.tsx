@@ -8,6 +8,8 @@ import {
   roomAreaSquareMeters,
   type LayoutCalibration
 } from "../../../../packages/shared/src/index";
+import { moveRoom, resizeRoom, type ResizeHandle, type RoomRect } from "../room-editor";
+import { detectEnclosedRegions, mapPixelRegionToCanvas, rgbaToWallMask } from "../floorplan-detect";
 
 interface Entity { id: string; name: string }
 interface Room { id: string; name: string; x: number; y: number; width: number; height: number }
@@ -31,7 +33,16 @@ interface Layout {
 
 type DragState =
   | { kind: "device"; entityId: string }
-  | { kind: "image"; startX: number; startY: number; originX: number; originY: number };
+  | { kind: "image"; startX: number; startY: number; originX: number; originY: number }
+  | { kind: "room-move"; roomId: string; startX: number; startY: number; origin: RoomRect }
+  | {
+    kind: "room-resize";
+    roomId: string;
+    handle: ResizeHandle;
+    startX: number;
+    startY: number;
+    origin: RoomRect;
+  };
 
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -62,6 +73,51 @@ function readAsDataUrl(file: File): Promise<string> {
   });
 }
 
+interface DecodedImage {
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  dispose: () => void;
+}
+
+async function decodeImage(blob: Blob): Promise<DecodedImage> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        dispose: () => bitmap.close()
+      };
+    } catch {
+      // 某些浏览器对特定图片格式不支持 createImageBitmap，回退到 <img>。
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error("底图解码失败"));
+      element.src = url;
+    });
+    return {
+      source: image,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      dispose: () => URL.revokeObjectURL(url)
+    };
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
+}
+
+function createRoomId(): string {
+  return `room-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [layout, setLayout] = useState<Layout | null>(null);
   const [entities, setEntities] = useState<Entity[]>([]);
@@ -72,6 +128,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [calibrating, setCalibrating] = useState(false);
   const [calibrationPoints, setCalibrationPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [calibrationLength, setCalibrationLength] = useState("5");
+  const [selectedRoomId, setSelectedRoomId] = useState("");
+  const [detecting, setDetecting] = useState(false);
   const dragRef = useRef<DragState | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -105,6 +163,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (calibrating) {
       return;
     }
+    event.stopPropagation();
     dragRef.current = { kind: "device", entityId };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -125,23 +184,94 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
+  function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: Room) {
+    if (!isAdmin || calibrating) {
+      return;
+    }
+    event.stopPropagation();
+    setSelectedRoomId(room.id);
+    const point = pointFromEvent(event);
+    dragRef.current = {
+      kind: "room-move",
+      roomId: room.id,
+      startX: point.x,
+      startY: point.y,
+      origin: { x: room.x, y: room.y, width: room.width, height: room.height }
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function onRoomHandlePointerDown(
+    event: React.PointerEvent<SVGRectElement>,
+    room: Room,
+    handle: ResizeHandle
+  ) {
+    if (!isAdmin || calibrating) {
+      return;
+    }
+    event.stopPropagation();
+    setSelectedRoomId(room.id);
+    const point = pointFromEvent(event);
+    dragRef.current = {
+      kind: "room-resize",
+      roomId: room.id,
+      handle,
+      startX: point.x,
+      startY: point.y,
+      origin: { x: room.x, y: room.y, width: room.width, height: room.height }
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function updateRoom(roomId: string, rect: RoomRect) {
+    setLayout((prev) => prev
+      ? { ...prev, rooms: prev.rooms.map((room) => room.id === roomId ? { ...room, ...rect } : room) }
+      : prev);
+  }
+
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
     const drag = dragRef.current;
-    if (!drag || !layout) {
+    if (!drag) {
       return;
     }
     const point = pointFromEvent(event);
     if (drag.kind === "device") {
-      setLayout({
-        ...layout,
-        devices: layout.devices.map((device) => device.entityId === drag.entityId ? { ...device, ...point } : device)
-      });
+      setLayout((prev) => prev
+        ? {
+          ...prev,
+          devices: prev.devices.map((device) => device.entityId === drag.entityId ? { ...device, ...point } : device)
+        }
+        : prev);
       return;
     }
-    setLayout({
-      ...layout,
-      imageX: Math.round(drag.originX + point.x - drag.startX),
-      imageY: Math.round(drag.originY + point.y - drag.startY)
+    if (drag.kind === "image") {
+      setLayout((prev) => prev
+        ? {
+          ...prev,
+          imageX: Math.round(drag.originX + point.x - drag.startX),
+          imageY: Math.round(drag.originY + point.y - drag.startY)
+        }
+        : prev);
+      return;
+    }
+    const dx = point.x - drag.startX;
+    const dy = point.y - drag.startY;
+    setLayout((prev) => {
+      if (!prev) {
+        return prev;
+      }
+      return {
+        ...prev,
+        rooms: prev.rooms.map((room) => {
+          if (room.id !== drag.roomId) {
+            return room;
+          }
+          const rect = drag.kind === "room-move"
+            ? moveRoom(drag.origin, prev, dx, dy)
+            : resizeRoom(drag.origin, drag.handle, prev, dx, dy);
+          return { ...room, ...rect };
+        })
+      };
     });
   }
 
@@ -150,7 +280,11 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onPlanPointerDown(event: React.PointerEvent<SVGSVGElement>) {
-    if (!layout || !isAdmin || !calibrating) {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    if (!calibrating) {
+      setSelectedRoomId("");
       return;
     }
     const point = pointFromEvent(event);
@@ -194,17 +328,117 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout || !isAdmin) {
       return;
     }
-    setLayout({
-      ...layout,
-      rooms: [...layout.rooms, {
-        id: `room-${Date.now()}`,
-        name: `房间 ${layout.rooms.length + 1}`,
-        x: 40 + layout.rooms.length * 30,
-        y: 40 + layout.rooms.length * 20,
-        width: 220,
-        height: 150
-      }]
-    });
+    const room: Room = {
+      id: createRoomId(),
+      name: `房间 ${layout.rooms.length + 1}`,
+      x: 40 + layout.rooms.length * 30,
+      y: 40 + layout.rooms.length * 20,
+      width: 220,
+      height: 150
+    };
+    setLayout({ ...layout, rooms: [...layout.rooms, room] });
+    setSelectedRoomId(room.id);
+    setMessage("已添加房间，可拖动调整位置、拖角点改尺寸，确认后保存布局");
+  }
+
+  function renameRoom(roomId: string, name: string) {
+    setLayout((prev) => prev
+      ? { ...prev, rooms: prev.rooms.map((room) => room.id === roomId ? { ...room, name } : room) }
+      : prev);
+  }
+
+  function removeRoom(roomId: string) {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    setLayout({ ...layout, rooms: layout.rooms.filter((room) => room.id !== roomId) });
+    setSelectedRoomId((current) => current === roomId ? "" : current);
+    setMessage("已删除房间，保存布局后生效");
+  }
+
+  async function detectRooms() {
+    if (!layout || !layout.image || !isAdmin) {
+      return;
+    }
+    setDetecting(true);
+    setMessage("正在分析底图线条与闭合区域…");
+    try {
+      const response = await fetch(
+        `${apiUrl("/layout/image")}?v=${encodeURIComponent(layout.image)}`,
+        { credentials: "same-origin" }
+      );
+      if (!response.ok) {
+        throw new Error(`底图读取失败：HTTP ${response.status}`);
+      }
+      const decoded = await decodeImage(await response.blob());
+      const maxSide = 640;
+      const ratio = Math.min(1, maxSide / Math.max(decoded.width, decoded.height));
+      const sampleWidth = Math.max(1, Math.round(decoded.width * ratio));
+      const sampleHeight = Math.max(1, Math.round(decoded.height * ratio));
+      let pixels: ImageData;
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = sampleWidth;
+        canvas.height = sampleHeight;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        if (!context) {
+          throw new Error("当前浏览器不支持画布分析");
+        }
+        context.drawImage(decoded.source, 0, 0, sampleWidth, sampleHeight);
+        pixels = context.getImageData(0, 0, sampleWidth, sampleHeight);
+      } finally {
+        decoded.dispose();
+      }
+
+      const wallMask = rgbaToWallMask(pixels.data, sampleWidth, sampleHeight);
+      const regions = detectEnclosedRegions(wallMask, sampleWidth, sampleHeight);
+      const display = {
+        x: layout.imageX,
+        y: layout.imageY,
+        width: layout.width * layout.imageScale,
+        height: layout.height * layout.imageScale
+      };
+      const canvasSize = { width: layout.width, height: layout.height };
+      const mapped: RoomRect[] = [];
+      for (const region of regions) {
+        const rect = mapPixelRegionToCanvas(
+          region,
+          { width: sampleWidth, height: sampleHeight },
+          display,
+          canvasSize
+        );
+        if (rect) {
+          mapped.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+        }
+      }
+      if (mapped.length === 0) {
+        setMessage("未识别到闭合房间：底图可能是拍照/低对比图，或墙体有较大断口。可调整缩放后重试，或手动添加房间。");
+        return;
+      }
+      if (layout.rooms.length > 0 && !window.confirm(
+        `将用识别出的 ${mapped.length} 个房间替换现有 ${layout.rooms.length} 个房间，继续？`
+      )) {
+        setMessage("已取消自动识别");
+        return;
+      }
+      const rooms: Room[] = mapped.map((rect, index) => ({
+        id: createRoomId(),
+        name: `房间 ${index + 1}`,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height
+      }));
+      setLayout({ ...layout, rooms });
+      setSelectedRoomId(rooms[0]?.id ?? "");
+      setMessage(
+        `已识别 ${rooms.length} 个房间（矩形近似）。可拖动房间、拖角点改尺寸或删除误识别项，确认后保存布局`
+      );
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "自动识别失败");
+    } finally {
+      setDetecting(false);
+    }
   }
 
   function addDevice() {
@@ -263,7 +497,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         calibration: null,
         scale: null
       } : prev);
-      setMessage("底图已导入，可拖动对齐并调整缩放/透明度后保存布局");
+      setMessage("底图已导入，可点「自动识别房间」生成房间，或手动添加后拖动调整");
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "底图上传失败");
     } finally {
@@ -294,6 +528,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
 
   const imageUrl = layout.image ? `${apiUrl("/layout/image")}?v=${encodeURIComponent(layout.image)}` : null;
   const mpp = metersPerPixel(layout);
+  const selectedRoom = layout.rooms.find((room) => room.id === selectedRoomId) ?? null;
 
   return (
     <div className="stack">
@@ -339,6 +574,21 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <Icon name="layout" size={15} />
               添加房间
             </button>
+            {selectedRoom && (
+              <>
+                <label className="inline-field">
+                  <span>房间名</span>
+                  <input
+                    className="room-name-input"
+                    value={selectedRoom.name}
+                    onChange={(event) => renameRoom(selectedRoom.id, event.target.value)}
+                  />
+                </label>
+                <button className="btn ghost small danger" onClick={() => removeRoom(selectedRoom.id)}>
+                  删除房间
+                </button>
+              </>
+            )}
             <span className="toolbar-sep" aria-hidden="true" />
             <label className="inline-field">
               <span>实际长度</span>
@@ -390,6 +640,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <Icon name="auto" size={15} />
               {uploading ? "导入中…" : layout.image ? "替换底图" : "导入底图"}
             </button>
+            {layout.image && viewMode === "2d" && (
+              <button
+                className="btn ghost small"
+                disabled={detecting}
+                onClick={() => void detectRooms()}
+              >
+                <Icon name="bolt" size={15} />
+                {detecting ? "识别中…" : "自动识别房间"}
+              </button>
+            )}
             {layout.image && (
               <button className="btn ghost small danger" onClick={() => void removeImage()}>
                 删除底图
@@ -456,10 +716,15 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             {viewMode === "3d"
               ? "轴测视图：房间墙体挤出，设备节点悬浮在落点上方"
               : layout.image && isAdmin
-                ? "拖动底图对齐，拖动设备节点调整位置"
+                ? "拖动底图对齐；拖动房间改位置，选中后拖四角改尺寸，也可拖动设备节点"
                 : "拖动设备节点调整位置"}
           </span>
         </div>
+        {viewMode === "2d" && layout.image && isAdmin && (
+          <p className="plan-hint">
+            自动识别只对深色线条围成的闭合空白区域做矩形近似：门洞断线、低对比扫描、拍照倾斜或家具遮挡都会影响结果，识别后请拖动、缩放或删除修正。
+          </p>
+        )}
         {viewMode === "3d" ? (
           <Plan3D layout={layout} entities={entities} />
         ) : (
@@ -472,6 +737,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           onPointerDown={onPlanPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
         >
           <defs>
             <pattern id="plan-grid" width="40" height="40" patternUnits="userSpaceOnUse">
@@ -494,10 +760,20 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           )}
           {layout.rooms.map((room, index) => {
             const area = roomAreaSquareMeters(room, mpp);
+            const editable = isAdmin && !calibrating;
+            const selected = room.id === selectedRoomId;
             return (
-              <g key={room.id} pointerEvents="none">
+              <g
+                key={room.id}
+                className={editable ? "room-group editable" : "room-group"}
+                onPointerDown={editable ? (event) => onRoomPointerDown(event, room) : undefined}
+              >
                 <rect
-                  className={index % 2 === 0 ? "room-shape room-mint" : "room-shape room-amber"}
+                  className={[
+                    "room-shape",
+                    index % 2 === 0 ? "room-mint" : "room-amber",
+                    selected ? "selected" : ""
+                  ].filter(Boolean).join(" ")}
                   x={room.x}
                   y={room.y}
                   width={room.width}
@@ -505,12 +781,41 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                   rx={12}
                   strokeWidth={1.5}
                 />
-                <text x={room.x + 14} y={room.y + 28} className="room-label">{room.name}</text>
+                <text
+                  x={room.x + 14}
+                  y={room.y + 28}
+                  className="room-label"
+                  pointerEvents="none"
+                >
+                  {room.name}
+                </text>
                 {area !== null && (
-                  <text x={room.x + 14} y={room.y + 49} className="room-area">
+                  <text
+                    x={room.x + 14}
+                    y={room.y + 49}
+                    className="room-area"
+                    pointerEvents="none"
+                  >
                     {area.toFixed(1)} m²
                   </text>
                 )}
+                {editable && selected && (["nw", "ne", "sw", "se"] as const).map((handle) => {
+                  const x = handle.includes("w") ? room.x : room.x + room.width;
+                  const y = handle.includes("n") ? room.y : room.y + room.height;
+                  return (
+                    <rect
+                      key={handle}
+                      className="room-handle"
+                      x={x - 7}
+                      y={y - 7}
+                      width={14}
+                      height={14}
+                      rx={3}
+                      style={{ cursor: handle === "nw" || handle === "se" ? "nwse-resize" : "nesw-resize" }}
+                      onPointerDown={(event) => onRoomHandlePointerDown(event, room, handle)}
+                    />
+                  );
+                })}
               </g>
             );
           })}
