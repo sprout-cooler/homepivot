@@ -1,8 +1,60 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
+
+function syncRuntimePayload(version) {
+  const appDir = join(root, "infra/fnos/app");
+  for (const name of ["server", "packages", "web"]) {
+    rmSync(join(appDir, name), { recursive: true, force: true });
+  }
+  mkdirSync(appDir, { recursive: true });
+  cpSync(join(root, "apps/api/src"), join(appDir, "server"), { recursive: true });
+  cpSync(join(root, "packages"), join(appDir, "packages"), { recursive: true });
+  cpSync(join(root, "apps/web/dist"), join(appDir, "web"), { recursive: true });
+
+  const runtimePackage = {
+    name: "homepivot-runtime",
+    version,
+    private: true,
+    type: "module",
+    scripts: { start: "node --import tsx server/server.ts" },
+    dependencies: {
+      "@fastify/cookie": "^11.0.1",
+      "@fastify/static": "^8.1.0",
+      "@fastify/websocket": "^11.0.1",
+      fastify: "^5.2.1",
+      tsx: "^4.19.2"
+    }
+  };
+  writeFileSync(join(appDir, "package.json"), `${JSON.stringify(runtimePackage, null, 2)}\n`);
+
+  const runtimeTsconfig = {
+    compilerOptions: {
+      target: "ES2022",
+      module: "ESNext",
+      moduleResolution: "Bundler",
+      strict: true,
+      esModuleInterop: true,
+      skipLibCheck: true,
+      allowImportingTsExtensions: true,
+      noEmit: true,
+      types: ["node"],
+      baseUrl: ".",
+      paths: {
+        "@homepivot/shared": ["packages/shared/src/index.ts"],
+        "@homepivot/storage": ["packages/storage/src/index.ts"],
+        "@homepivot/ha-client": ["packages/ha-client/src/index.ts"],
+        "@homepivot/domain": ["packages/domain/src/index.ts"],
+        "@homepivot/ai-gateway": ["packages/ai-gateway/src/index.ts"]
+      }
+    },
+    include: ["server/**/*.ts", "packages/**/*.ts"]
+  };
+  writeFileSync(join(appDir, "tsconfig.json"), `${JSON.stringify(runtimeTsconfig, null, 2)}\n`);
+}
+
 const manifestPath = join(root, "infra/fnos/manifest");
 const releasesDir = join(root, "releases");
 let manifest = readFileSync(manifestPath, "utf8");
@@ -38,10 +90,14 @@ for (const path of [
 
 execFileSync(process.execPath, [join(root, "scripts/check-package.mjs")], { stdio: "inherit", cwd: root });
 execFileSync("npm", ["run", "build"], { stdio: "inherit", cwd: root, shell: process.platform === "win32" });
+syncRuntimePayload(next);
 
 const fnpack = process.env.FNPACK_PATH ?? "fnpack";
+const fnpackArgs = process.env.FNPACK_SIGN === "true"
+  ? ["build", "--directory", "infra/fnos"]
+  : ["build", "--directory", "infra/fnos", "--nosign"];
 try {
-  execFileSync(fnpack, ["build", "--directory", "infra/fnos"], { stdio: "inherit", cwd: root, shell: process.platform === "win32" });
+  execFileSync(fnpack, fnpackArgs, { stdio: "inherit", cwd: root, shell: process.platform === "win32" });
 } catch (error) {
   throw new Error(`fnpack 构建失败。请先安装 fnpack 或设置 FNPACK_PATH。原始错误：${error instanceof Error ? error.message : String(error)}`);
 }

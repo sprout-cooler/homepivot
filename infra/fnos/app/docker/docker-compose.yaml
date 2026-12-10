@@ -1,6 +1,9 @@
 services:
   homepivot-api:
-    image: homepivot:${APP_VERSION:-0.1.0}
+    image: homepivot:${APP_VERSION:-0.1.3}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
     container_name: homepivot-api
     restart: unless-stopped
     network_mode: host

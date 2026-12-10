@@ -1,5 +1,5 @@
 appname=homepivot
-version=0.1.0
+version=0.1.4
 display_name=家枢 HomePivot
 desc=独立家庭设备编排台，连接 Home Assistant 并提供受控设备操作、空间布局与规则审计。
 maintainer=HomePivot Team

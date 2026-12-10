@@ -12,3 +12,8 @@ releases/*.tgz
 releases/appdir/
 releases/output/
 releases/*.fpk.unpacked/
+infra/fnos/app/server/
+infra/fnos/app/packages/
+infra/fnos/app/web/
+infra/fnos/app/package.json
+infra/fnos/app/tsconfig.json
