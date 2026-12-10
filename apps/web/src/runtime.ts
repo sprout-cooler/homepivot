@@ -12,6 +12,7 @@
  */
 
 let basePath = "";
+let resolving: Promise<string> | null = null;
 
 function candidateBasePaths(): string[] {
   const pathname = window.location.pathname || "/";
@@ -48,6 +49,21 @@ export async function resolveBasePath(): Promise<string> {
   }
   basePath = "";
   return basePath;
+}
+
+/**
+ * 保证基址已解析。
+ *
+ * 首次渲染时 App 会立刻请求 /auth/me，此时若还没解析网关前缀，
+ * 请求会落到站点根路径 `/api/v1/...`，在 fnOS 上返回的是 HTML 页面，
+ * 前端再按 JSON 解析就报 `Unexpected token '<'`。
+ * 所有接口调用都必须先等这一步完成。
+ */
+export function ensureBasePath(): Promise<string> {
+  if (!resolving) {
+    resolving = resolveBasePath();
+  }
+  return resolving;
 }
 
 export function getBasePath(): string {

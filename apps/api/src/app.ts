@@ -122,7 +122,13 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
 
   app.setNotFoundHandler((request, reply) => {
     const pathname = request.url.split("?")[0] ?? "/";
-    if (pathname.startsWith("/api/") || pathname.startsWith("/ws/")) {
+    // 网关前缀下的接口路径（/app/homepivot/api/...）也要按接口处理，
+    // 否则未命中的 API 会落进下面的前端兜底，把 index.html 返回给 fetch，
+    // 前端按 JSON 解析就报 `Unexpected token '<'`。
+    const routePath = context.options.gatewayPrefix && pathname.startsWith(`${context.options.gatewayPrefix}/`)
+      ? pathname.slice(context.options.gatewayPrefix.length)
+      : pathname;
+    if (routePath.startsWith("/api/") || routePath.startsWith("/ws/")) {
       return reply.status(404).send({ error: { code: "NOT_FOUND", message: "接口不存在" } });
     }
     if (!webRoot) {

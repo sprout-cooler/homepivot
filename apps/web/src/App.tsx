@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import { LiveContext } from "./live-context";
-import { resolveBasePath } from "./runtime";
+import { ensureBasePath } from "./runtime";
 import { LiveClient, type LiveStatus } from "./ws";
 import type { AuthUser } from "../../../packages/shared/src/index";
 import { AuthPage } from "./pages/AuthPage";
@@ -58,7 +58,7 @@ export function App() {
     }
     let live: LiveClient | null = null;
     let disposed = false;
-    void resolveBasePath().then(() => {
+    void ensureBasePath().then(() => {
       if (disposed) {
         return;
       }

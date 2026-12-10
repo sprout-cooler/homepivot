@@ -256,4 +256,37 @@ describe("HomePivot P0 核心闭环", () => {
       delete process.env.HOMEPIVOT_WEB_DIR;
     }
   });
+
+  it("网关前缀下未命中的接口返回 JSON 404，不回退 index.html", async () => {
+    const webDir = mkdtempSync(join(tmpdir(), "homepivot-web-"));
+    dirs.push(webDir);
+    writeFileSync(join(webDir, "index.html"), "<!doctype html><head><base href=\"./\" /></head><title>家枢 HomePivot</title>");
+    process.env.HOMEPIVOT_WEB_DIR = webDir;
+    try {
+      const { app } = await setup();
+      const response = await app.inject({
+        method: "POST",
+        url: "/app/homepivot/api/v1/not-exist",
+        payload: {}
+      });
+      expect(response.statusCode).toBe(404);
+      expect(response.headers["content-type"]).toContain("application/json");
+      expect(response.json().error.code).toBe("NOT_FOUND");
+    } finally {
+      delete process.env.HOMEPIVOT_WEB_DIR;
+    }
+  });
+
+  it("网关前缀下可以创建首位管理员", async () => {
+    const { app } = await setup();
+    const response = await app.inject({
+      method: "POST",
+      url: "/app/homepivot/api/v1/auth/init",
+      payload: { username: "admin", password: "homepivot123" }
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/json");
+    expect(response.json().username).toBe("admin");
+    expect(response.json().role).toBe("admin");
+  });
 });

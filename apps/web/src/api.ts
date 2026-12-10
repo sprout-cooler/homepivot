@@ -1,4 +1,4 @@
-import { apiUrl } from "./runtime";
+import { apiUrl, ensureBasePath } from "./runtime";
 
 export class ApiError extends Error {
   code: string;
@@ -12,6 +12,7 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  await ensureBasePath();
   const response = await fetch(apiUrl(path), {
     credentials: "same-origin",
     headers: {
