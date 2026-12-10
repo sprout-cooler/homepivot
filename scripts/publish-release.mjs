@@ -125,10 +125,14 @@ function parseManifest(file) {
   return out;
 }
 
-/** 找应用 manifest：优先仓库根，其次一级子目录（排除扩展/插件目录） */
+/** 找应用 manifest：优先仓库根，其次 infra/fnos，最后一级子目录（排除扩展/插件目录） */
 function findAppManifest(repoRoot) {
   const rootManifest = path.join(repoRoot, "manifest");
   if (fs.existsSync(rootManifest)) return rootManifest;
+
+  // 本项目的 fnOS 包源固定在 infra/fnos 下。
+  const fnosManifest = path.join(repoRoot, "infra", "fnos", "manifest");
+  if (fs.existsSync(fnosManifest)) return fnosManifest;
 
   const EXCLUDE = new Set([
     "releases", "extension", "plugins", "node_modules", "tools", "scripts",
@@ -594,7 +598,10 @@ async function ensureTagOnPlatform(platKey, plat, repo, tag, repoRoot, dryRun) {
     : platKey === "gitcode" ? "gitcode.com"
     : "github.com";
 
-  const tokenUrl = `https://x-access-token:${encodeURIComponent(plat.token)}@${host}/${repo.owner}/${repo.repo}.git`;
+  // Gitee 不接受 "x-access-token" 作为用户名（会报 The token username invalid），
+  // 必须用账号登录名；GitHub / GitCode 才用 x-access-token。
+  const tokenUser = platKey === "gitee" ? repo.owner : "x-access-token";
+  const tokenUrl = `https://${tokenUser}:${encodeURIComponent(plat.token)}@${host}/${repo.owner}/${repo.repo}.git`;
 
   // 先看远端有没有这个 tag
   let hasTag = false;

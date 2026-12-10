@@ -12,4 +12,4 @@ os_min_version=1.1.3100
 ctl_stop=true
 checkport=false
 micro_app=true
-changelog=初始版本：HA 接入、受控设备操作、2D 户型、规则建议与审计。
+changelog=0.1.5：前端接入 WebSocket 实时更新与断线重连，概览页展示完整命令记录，新增退出登录；实时通道需登录态，不可用时自动降级为定时刷新。安装改用已发布镜像 docker.io/kwink/homepivot（x86 与 ARM 双架构），不再在 NAS 上现场构建。初始版本：HA 接入、受控设备操作、2D 户型、规则建议与审计。
