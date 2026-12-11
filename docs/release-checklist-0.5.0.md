@@ -12,7 +12,10 @@
 | FPK 大小 | 372,139 B（约 363 KiB） |
 | FPK SHA256 | `6f7d8065cdb4762cc806ddb3562d7141424b39b100c58bc05c5137cd6216a2b8` |
 | 签名证书指纹 | `0429043f4885d12c…` |
-| 镜像 tag | `kwink/homepivot:0.5.0`（由 `build-fpk` 写入 manifest 与两份 compose） |
+| 镜像 tag | `kwink/homepivot:0.5.0` 与 `kwink/homepivot:latest`（由 `build-fpk` 写入 manifest 与两份 compose） |
+| 镜像清单 digest | `sha256:ca4fc24e167bd9ca629397c3c6a07bcb630d6b42fbac8f5a4dceebbb5de871f2` |
+| amd64 镜像 | `sha256:0d79b2945424d66390bc35abd873951ccfab360092fe297efd167f15f9dfeb6b`（165,716,476 B） |
+| arm64 镜像 | `sha256:07298cc9556d6f8006fde5a507086a7a4da783c166d9ee06e82da54a4f9924cf`（162,659,577 B） |
 
 本次只改 3D 渲染层与文档，命令、审计、标定、面积、布局数据格式全部复用，无需数据迁移。
 
@@ -36,7 +39,7 @@
 ## 3. 移动端性能预期
 
 - 低端判定：`deviceMemory ≤ 2`、`hardwareConcurrency ≤ 2` 或开启省流模式时自动走 SVG，不加载 600 kB 的 WebGL 块。
-- WebGL 路径限制：像素比上限 2；最多 4 盏点光源投射 512² 阴影，其余光源只发光；`shadowMap.autoUpdate=false`，仅在墙体/设备重建时刷新；亮色主题泛光强度降到 0.18。
+- WebGL 路径限制：像素比上限 2；最多 4 盏点光源投射 512² 阴影，其余光源只发光；`shadowMap.autoUpdate=false`，仅在墙体/设备重建时刷新；亮色主题泛光强度降到 0.1。
 - 预期：近三年中端手机 30–60 fps；老设备可能落在 25–40 fps，表现为旋转时轻微掉帧，但不影响把设备点开与调控；若着色器或浮点纹理初始化失败，渲染循环会捕获异常并自动回退 SVG。
 - 以上为基于实现约束的预期，尚未在真机量化；验收时以设备实测帧率为准。
 
@@ -54,37 +57,24 @@
 6. 亮/暗主题切换时地面、墙体、设备光源与泛光同步换色。
 7. 强制选择「SVG」以及禁用 WebGL 后，回退视图具备同样的剖切、开关与面板避让。
 
-## 5. 发布状态：镜像阻塞，暂不推送
+## 5. 发布状态
 
-本机 Docker Desktop 引擎无法启动（WSL NAT 下 localhost 代理报错，`dockerDesktopLinuxEngine` 命名管道不存在），且没有 podman/nerdctl 替代方案，因此：
+多架构镜像已推送并匿名读回：
 
-- 未推送 `kwink/homepivot:0.5.0` 多架构镜像；
-- 未创建 `v0.5.0` tag，未推送 GitHub / Gitee / GitCode，未发三平台发行版。
+- `kwink/homepivot:0.5.0` 与 `kwink/homepivot:latest` 指向同一清单 `sha256:ca4fc24e…`；
+- 清单内含 `linux/amd64` 与 `linux/arm64` 两个平台，FPK 内 compose 的 tag 与之一致；
+- 临时验证 tag `0.5.0-test` 已删除，避免留下多余公开 tag。
 
-**原因**：FPK 的 compose 指向 `kwink/homepivot:0.5.0`，镜像不存在时安装会在拉取阶段失败。为避免发布一个不可安装的版本，发布流程停在签名包本地校验通过这一步。
+镜像推送过程备注：Docker Desktop 的 docker-container builder 在解析 `auth.docker.io` 时优先走不可用的 IPv6，导致 buildx 直推失败；改用默认 `desktop-linux` builder（走 Docker Desktop 内置代理）完成双架构构建与推送，digest 与平台列表一致。
 
-待 Docker 引擎恢复后按以下顺序补齐：
+三平台 tag 与发行版发布执行后，在此补充：
 
-```powershell
-# 1. 构建并推送多架构镜像（构建上下文为仓库根目录）
-docker buildx build --platform linux/amd64,linux/arm64 `
-  -f infra/docker/Dockerfile `
-  -t kwink/homepivot:0.5.0 -t kwink/homepivot:latest --push .
-
-# 2. 记录镜像清单 digest，并与 FPK 内 compose 的 tag 核对
-docker buildx imagetools inspect kwink/homepivot:0.5.0
-
-# 3. 打 annotated tag、推三平台并发布发行版（代码已提交）
-node scripts/release.mjs --no-commit
-
-# 4. 匿名读回校验：三平台发行版附件下载后比对 sha256
-#    GitHub/GitCode 可匿名下载；Gitee 匿名下载返回 403 属平台限制，用已登录会话核对
-curl.exe -L -o %TEMP%\homepivot-0.5.0.fpk <发行版附件直链>
-certutil -hashfile %TEMP%\homepivot-0.5.0.fpk SHA256
-```
+- tag：`v0.5.0`
+- 发行版：GitHub / Gitee / GitCode（附件 `homepivot_0.5.0_all_20261211.fpk`）
+- 匿名读回：附件 SHA256 与本地 `6f7d8065…` 一致；Gitee 匿名下载受限时以已登录会话核对
 
 ## 6. 回滚
 
-- 应用回滚：重新安装 `releases/` 中保留的 0.4.0 签名包，数据目录与 schema 不变，可直接回退。
+- 应用回滚：重新安装三平台发行版或 `releases/` 中保留的 0.4.0 签名包，数据目录与 schema 不变，可直接回退。
 - 镜像回滚：将 compose 中的 tag 指回 `kwink/homepivot:0.4.0` 并重建容器。
 - 渲染回滚：无需降级版本，用户在 3D 视图切换条选择「SVG」即可即时停用 WebGL 路径。
