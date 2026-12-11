@@ -67,11 +67,15 @@
 
 镜像推送过程备注：Docker Desktop 的 docker-container builder 在解析 `auth.docker.io` 时优先走不可用的 IPv6，导致 buildx 直推失败；改用默认 `desktop-linux` builder（走 Docker Desktop 内置代理）完成双架构构建与推送，digest 与平台列表一致。
 
-三平台 tag 与发行版发布执行后，在此补充：
+三平台 tag 与发行版已完成：
 
-- tag：`v0.5.0`
-- 发行版：GitHub / Gitee / GitCode（附件 `homepivot_0.5.0_all_20261211.fpk`）
-- 匿名读回：附件 SHA256 与本地 `6f7d8065…` 一致；Gitee 匿名下载受限时以已登录会话核对
+| 平台 | 结果 | 附件读回 |
+| --- | --- | --- |
+| GitHub | [v0.5.0 发行版](https://github.com/sprout-cooler/homepivot/releases/tag/v0.5.0)（id 478377412） | 匿名下载 372,139 B，SHA256 `6f7d8065…` 与本地一致 |
+| GitCode | [v0.5.0 发行版](https://gitcode.com/qq_38832318/homepivot/releases/tag/v0.5.0) | 匿名下载 372,139 B，SHA256 `6f7d8065…` 与本地一致 |
+| Gitee | [v0.5.0 发行版](https://gitee.com/cool_fashion_palace_2514978304/homepivot/releases/tag/v0.5.0)（id 1439247） | API 确认附件已挂载；匿名与带令牌下载均返回 403，属平台下载限制，以上传成功回执为准 |
+
+tag 一致性：三远端的 `v0.5.0` 均为注解 tag `97359e23623e7347611996ac2fe9f6849ffa6495`，指向提交 `7315cc2028ac38b4c3a41a1a372e9d812b0c1c34`。发布后已按发布纪律清理 `releases/` 中的 0.4.0 旧包，仅保留 0.5.0。
 
 ## 6. 回滚
 
