@@ -136,14 +136,14 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.shadowMap.autoUpdate = false;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.15;
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(FOV, 1, 0.05, 400);
 
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.34, 0.85, 0.85);
+  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.26, 0.55, 0.85);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
@@ -152,12 +152,13 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   const lightGroup = new THREE.Group();
   scene.add(shellGroup, deviceGroup, lightGroup);
 
-  const hemisphere = new THREE.HemisphereLight(0xdfe8ff, 0x1a2420, 0.65);
-  const keyLight = new THREE.DirectionalLight(0xfff4e4, 1.15);
+  const hemisphere = new THREE.HemisphereLight(0xdfe8ff, 0x1a2420, 1.0);
+  const keyLight = new THREE.DirectionalLight(0xfff4e4, 2.2);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(1024, 1024);
   keyLight.shadow.bias = -0.0008;
-  scene.add(hemisphere, keyLight, keyLight.target);
+  const fillLight = new THREE.DirectionalLight(0x8fb6ff, 0.6);
+  scene.add(hemisphere, keyLight, keyLight.target, fillLight, fillLight.target);
 
   const groundMaterial = new THREE.MeshStandardMaterial({ color: model.palette.ground, roughness: 1, metalness: 0 });
   const ground = new THREE.Mesh(new THREE.CircleGeometry(1, 64), groundMaterial);
@@ -212,18 +213,20 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   function frameModel(reset: boolean): void {
     const bounds = model.bounds;
     const center = toWorld((bounds.minX + bounds.maxX) / 2, (bounds.minY + bounds.maxY) / 2);
-    focus.set(center.x, model.wallHeight * model.unitScale * 0.35, center.z);
+    focus.set(center.x, model.wallHeight * model.unitScale * 0.25, center.z);
     const radius = houseSpan() / 2;
     if (reset) {
-      distance = Math.min(120, Math.max(4.5, (radius / Math.tan((FOV / 2) * Math.PI / 180)) * 1.15));
+      distance = Math.min(120, Math.max(4.5, (radius / Math.tan((FOV / 2) * Math.PI / 180)) * 1.35));
       azimuth = Math.PI / 4;
-      pitch = 0.95;
+      pitch = 0.8;
     }
     const groundRadius = Math.max(radius * 2.4, 2);
     ground.scale.setScalar(groundRadius);
     ground.position.set(0, -0.02, 0);
     keyLight.position.set(radius * 1.6, Math.max(6, model.wallHeight * model.unitScale * 3.4), radius * 1.1);
     keyLight.target.position.set(0, 0, 0);
+    fillLight.position.set(-radius * 1.4, Math.max(3, model.wallHeight * model.unitScale * 1.6), -radius * 1.2);
+    fillLight.target.position.set(0, 0, 0);
     keyLight.shadow.camera.left = -radius * 1.6;
     keyLight.shadow.camera.right = radius * 1.6;
     keyLight.shadow.camera.top = radius * 1.6;
@@ -278,14 +281,14 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     }
   }
 
-  function addFloor(outline: ScenePoint[]): void {
+  function addFloor(outline: ScenePoint[], index: number): void {
     if (outline.length < 3) {
       return;
     }
     const shape = new THREE.Shape();
-    outline.forEach((point, index) => {
+    outline.forEach((point, pointIndex) => {
       const world = toWorld(point.x, point.y);
-      if (index === 0) {
+      if (pointIndex === 0) {
         shape.moveTo(world.x, world.z);
       } else {
         shape.lineTo(world.x, world.z);
@@ -294,10 +297,14 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     shape.closePath();
     const geometry = new THREE.ShapeGeometry(shape);
     geometry.rotateX(Math.PI / 2);
+    const color = new THREE.Color(model.palette.floor);
+    if (index % 2 === 1) {
+      color.multiplyScalar(0.86);
+    }
     const mesh = new THREE.Mesh(
       geometry,
       new THREE.MeshStandardMaterial({
-        color: model.palette.floor,
+        color,
         roughness: 0.95,
         metalness: 0,
         side: THREE.DoubleSide
@@ -306,6 +313,15 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     mesh.position.y = 0.012;
     mesh.receiveShadow = true;
     shellGroup.add(mesh);
+
+    // 房间边界单独描边，剖切后仍能一眼分清房间范围。
+    const outlineGeometry = new THREE.EdgesGeometry(geometry, 30);
+    const line = new THREE.LineSegments(
+      outlineGeometry,
+      new THREE.LineBasicMaterial({ color: model.palette.floorEdge, transparent: true, opacity: 0.55 })
+    );
+    line.position.y = 0.016;
+    shellGroup.add(line);
   }
 
   function addOpenings(wall: SceneWall, visibleHeight: number): void {
@@ -337,7 +353,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         new THREE.MeshPhysicalMaterial({
           color: model.palette.glass,
           transparent: true,
-          opacity: 0.34,
+          opacity: model.theme === "light" ? 0.46 : 0.34,
           roughness: 0.08,
           metalness: 0,
           side: THREE.DoubleSide
@@ -359,8 +375,8 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   function buildShell(): void {
     disposeObject(shellGroup);
     shellGroup.clear();
-    for (const room of model.rooms) {
-      addFloor(room.outline);
+    for (const [index, room] of model.rooms.entries()) {
+      addFloor(room.outline, index);
     }
     for (const wall of model.walls) {
       const visibleHeight = wallVisibleHeight(wall, model.cutaway);
@@ -379,7 +395,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     lights.length = 0;
     hitMeshes.length = 0;
 
-    const orbRadius = Math.max(0.1, model.wallThickness * model.unitScale * 1.3);
+    const orbRadius = Math.max(0.09, model.wallThickness * model.unitScale);
     const lightDistance = Math.max(4, model.wallHeight * model.unitScale * 2.6);
     for (const device of model.devices) {
       const world = toWorld(device.x, device.y);
@@ -421,7 +437,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         depthWrite: false
       }));
       label.position.set(world.x, stemHeight + orbRadius * 2.2, world.z);
-      label.scale.set(1.5, 0.375, 1);
+      label.scale.set(1.05, 0.26, 1);
       label.renderOrder = 10;
       deviceGroup.add(label);
 
@@ -481,12 +497,12 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         active.push(entry);
         object.material.color.set(model.palette.deviceActive);
         object.material.emissive.set(model.palette.deviceActive);
-        object.material.emissiveIntensity = 1.1;
+        object.material.emissiveIntensity = 0.65;
       } else {
         entry.targetIntensity = 0;
         object.material.color.set(model.palette.device);
         object.material.emissive.set(model.palette.device);
-        object.material.emissiveIntensity = 0.3;
+        object.material.emissiveIntensity = 0.22;
       }
     }
     // 阴影只给最亮的若干盏，其余光源仅发光，控制移动端阴影贴图开销。
@@ -526,7 +542,11 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     groundMaterial.color.set(palette.ground);
     hemisphere.color.set(model.theme === "light" ? 0xfdfbf6 : 0xdfe8ff);
     hemisphere.groundColor.set(palette.ground);
-    bloom.strength = model.theme === "light" ? 0.18 : 0.34;
+    hemisphere.intensity = model.theme === "light" ? 1.1 : 1.0;
+    keyLight.intensity = model.theme === "light" ? 1.55 : 2.2;
+    fillLight.intensity = model.theme === "light" ? 0.4 : 0.6;
+    renderer.toneMappingExposure = model.theme === "light" ? 1.0 : 1.15;
+    bloom.strength = model.theme === "light" ? 0.1 : 0.26;
   }
 
   function pickEntity(event: PointerEvent): string | null {

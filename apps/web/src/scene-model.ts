@@ -165,39 +165,39 @@ export interface SceneModel {
 }
 
 const DARK_PALETTE: ScenePalette = {
-  background: "#0a0f0e",
-  ground: "#0c1211",
-  floor: "#141f1c",
-  floorEdge: "#2b3b36",
-  wallExterior: "#25322e",
-  wallInterior: "#1b2724",
-  wallTop: "#33443e",
-  wallCurb: "#2a3733",
-  door: "#b8814a",
-  glass: "#9fc6f5",
-  frame: "#cfe4fb",
-  device: "#f2c184",
-  deviceActive: "#79e0bd",
-  label: "#edf1ec",
-  muted: "#83938c"
+  background: "#0b1110",
+  ground: "#0f1716",
+  floor: "#1b2925",
+  floorEdge: "#34524a",
+  wallExterior: "#41544c",
+  wallInterior: "#31423b",
+  wallTop: "#52675d",
+  wallCurb: "#3a4d46",
+  door: "#c98a4f",
+  glass: "#a9d1ff",
+  frame: "#d8ebff",
+  device: "#f4c98d",
+  deviceActive: "#86e8c6",
+  label: "#f2f6f1",
+  muted: "#8b9b94"
 };
 
 const LIGHT_PALETTE: ScenePalette = {
   background: "#f4f1e9",
-  ground: "#e6e0d2",
-  floor: "#e4ebe4",
+  ground: "#ddd6c8",
+  floor: "#dfe6de",
   floorEdge: "#1f8a6c",
-  wallExterior: "#f7f2e7",
-  wallInterior: "#efe9dd",
-  wallTop: "#d9d1c0",
-  wallCurb: "#efe9dd",
-  door: "#b3732d",
-  glass: "#2d6fa8",
-  frame: "#5d87a8",
-  device: "#b3732d",
+  wallExterior: "#ece4d4",
+  wallInterior: "#ded4c1",
+  wallTop: "#cec2aa",
+  wallCurb: "#e4dbca",
+  door: "#a9641f",
+  glass: "#2f6f9e",
+  frame: "#47799f",
+  device: "#a9641f",
   deviceActive: "#1f8a6c",
-  label: "#1f2a24",
-  muted: "#7c887f"
+  label: "#24302b",
+  muted: "#6f7b72"
 };
 
 export function scenePalette(theme: SceneTheme): ScenePalette {
