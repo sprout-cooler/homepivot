@@ -3,5 +3,8 @@
   "version": "0.2.7",
   "type": "module",
   "main": "src/index.ts",
-  "types": "src/index.ts"
+  "types": "src/index.ts",
+  "dependencies": {
+    "@homepivot/shared": "0.2.7"
+  }
 }

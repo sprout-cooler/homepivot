@@ -902,6 +902,22 @@ export interface PublicHaSettings {
   configured: boolean;
 }
 
+/** AI 模型服务设置。apiKey 只保存在服务端，不返回前端。 */
+export interface AiSettings {
+  /** 模型服务类型，例如 openai-compatible；用于选择 provider 实现。 */
+  provider: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface PublicAiSettings {
+  provider: string;
+  baseUrl: string;
+  model: string;
+  configured: boolean;
+}
+
 /** 备份文件中的本地账号（网关账号由 fnOS 维护，不导出）。 */
 export interface BackupUser {
   id: string;

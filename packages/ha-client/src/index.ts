@@ -26,6 +26,11 @@ export function actionDescriptor(action: string): { domain: string; service: str
   return ALLOWED_ACTIONS[action] ?? null;
 }
 
+/** 当前允许下发的动作服务列表，供规则草稿等能力校验。 */
+export function supportedServices(): string[] {
+  return Object.keys(ALLOWED_ACTIONS);
+}
+
 export class HaClient {
   private config: HaConfig;
   private listeners = new Set<StateListener>();
