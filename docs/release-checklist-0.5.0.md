@@ -25,6 +25,7 @@
 - `npm test`：22 个测试文件、170 条用例全部通过；新增 `scene-model`、`webgl-support`、`lighting` 三组纯函数单测。
 - `npm run gate`：通过。
 - `npm run build:fpk -- --rebuild`：通过；fnpack 逐项校验 19 个文件哈希一致，证书指纹匹配；回读校验确认 cmd 为 UTF-8 无 BOM + LF、manifest 版本正确。
+- 已发布镜像冒烟：`kwink/homepivot:0.5.0` 启动后 `GET /api/v1/health` 返回 `{"status":"ok","mode":"mock","schemaVersion":4}`。
 
 前端产物（`apps/web/dist`）：
 
