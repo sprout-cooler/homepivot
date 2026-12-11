@@ -6,7 +6,7 @@ const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
 
 /** 当前数据库 schema 版本。每次新增迁移时 +1，并同步导出到备份文件。 */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 interface Migration {
   version: number;
@@ -170,6 +170,15 @@ const MIGRATIONS: Migration[] = [
         CREATE UNIQUE INDEX IF NOT EXISTS idx_rule_runs_slot
         ON rule_runs(rule_id, slot) WHERE slot IS NOT NULL;
       `);
+    }
+  },
+  {
+    version: 5,
+    name: "layout-furniture",
+    up: () => {
+      // 家具保存在 layouts.data JSON 中，无需改表。
+      // 递增版本号作为备份门禁：只认识 v4 的旧版本会拒绝导入带家具的备份，
+      // 避免旧前端按「没有家具」渲染后保存丢数据。
     }
   }
 ];

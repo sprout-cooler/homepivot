@@ -3,15 +3,19 @@ import {
   DEFAULT_WALL_THICKNESS_M,
   FALLBACK_METERS_PER_PIXEL,
   buildLayoutWalls,
+  pointInRoom,
   resolveOpenings,
   roomAreaSquareMeters,
   roomLabelPoint,
   roomOutline,
+  type LayoutFurniture,
+  type LayoutFurnitureKind,
   type LayoutOpening,
   type LayoutPoint,
   type LayoutRoom,
   type LayoutRoomOverlap
 } from "../../../packages/shared/src/index";
+import { furnitureCatalogEntry, furnitureColor } from "./furniture-catalog";
 
 /**
  * 渲染无关的 3D 场景模型。
@@ -35,6 +39,7 @@ export interface SceneLayoutInput {
   rooms: LayoutRoom[];
   devices: SceneDeviceInput[];
   openings?: LayoutOpening[] | null;
+  furniture?: LayoutFurniture[] | null;
   wallHeightM?: number | null;
   wallThicknessM?: number | null;
   calibration?: { metersPerPixel: number } | null;
@@ -105,6 +110,22 @@ export interface SceneUnattachedOpening {
   anchor: ScenePoint;
 }
 
+/** 用户摆放的家具：米制尺寸 + 画布中心点，3D 里挤出为圆角体块。 */
+export interface SceneFurnitureItem {
+  id: string;
+  kind: LayoutFurnitureKind;
+  x: number;
+  y: number;
+  widthM: number;
+  depthM: number;
+  heightM: number;
+  /** 顺时针角度（度）。 */
+  rotationDeg: number;
+  color: string;
+  /** 家具中心所在的房间；没有落在房间里时为 null。 */
+  roomId: string | null;
+}
+
 export interface SceneBounds {
   minX: number;
   minY: number;
@@ -155,6 +176,7 @@ export interface SceneModel {
   rooms: SceneRoom[];
   walls: SceneWall[];
   devices: SceneDevice[];
+  furniture: SceneFurnitureItem[];
   unattached: SceneUnattachedOpening[];
   warnings: string[];
   overlaps: LayoutRoomOverlap[];
@@ -435,6 +457,25 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
     track(opening.anchor);
   }
 
+  const furniture: SceneFurnitureItem[] = (Array.isArray(layout.furniture) ? layout.furniture : [])
+    .filter((item) => Number.isFinite(item.x) && Number.isFinite(item.y))
+    .map((item) => {
+      const entry = furnitureCatalogEntry(item.kind);
+      const host = layout.rooms.find((room) => pointInRoom({ x: item.x, y: item.y }, room)) ?? null;
+      return {
+        id: item.id,
+        kind: item.kind,
+        x: item.x,
+        y: item.y,
+        widthM: item.widthM,
+        depthM: item.depthM,
+        heightM: entry.heightM,
+        rotationDeg: item.rotation,
+        color: furnitureColor(item),
+        roomId: host?.id ?? null
+      };
+    });
+
   if (!Number.isFinite(bounds.minX) || !Number.isFinite(bounds.minY)) {
     bounds.minX = 0;
     bounds.minY = 0;
@@ -460,6 +501,7 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
     rooms,
     walls,
     devices,
+    furniture,
     unattached: unattachedOpenings,
     warnings,
     overlaps: graph.overlaps,

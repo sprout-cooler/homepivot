@@ -63,7 +63,7 @@ describe("数据库版本化迁移", () => {
     dirs.push(dataDir);
     const store = new Store(dataDir);
     expect(store.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3, 4]);
+    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3, 4, 5]);
     store.close();
   });
 
@@ -86,7 +86,7 @@ describe("数据库版本化迁移", () => {
 
     const store = new Store(dataDir);
     expect(store.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3, 4]);
+    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3, 4, 5]);
     const columns = store.db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
     expect(columns.some((column) => column.name === "disabled")).toBe(true);
     const row = store.db.prepare("SELECT username, disabled FROM users WHERE id = 'u1'").get() as { username: string; disabled: number };

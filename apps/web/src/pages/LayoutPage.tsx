@@ -7,6 +7,9 @@ import { useLive } from "../live-context";
 import {
   buildLayoutWalls,
   createLayoutCalibration,
+  LAYOUT_FEATURE_FURNITURE,
+  LAYOUT_FEATURE_OPENINGS,
+  LAYOUT_FORMAT_FURNITURE,
   nearestLayoutWall,
   pointOnWall,
   resolveOpenings,
@@ -20,6 +23,8 @@ import {
   unionRoomsToPolygon,
   type Entity,
   type LayoutCalibration,
+  type LayoutFurniture,
+  type LayoutFurnitureKind,
   type LayoutOpening,
   type LayoutPoint,
   type LayoutRoom,
@@ -50,6 +55,31 @@ import {
   wallThicknessFor,
   windowGeometry
 } from "../plan-render";
+import {
+  createLayoutFurniture,
+  FURNITURE_CATALOG,
+  furnitureCatalogEntry,
+  furnitureColor,
+  furnitureGlyph,
+  furnitureLabel,
+  furniturePixels
+} from "../furniture-catalog";
+import {
+  collectSnapCandidates,
+  dragReadout,
+  snapPoint,
+  wallDimensionChain
+} from "../plan-snap";
+import {
+  canRedo,
+  canUndo,
+  createHistory,
+  recordSnapshot,
+  redoSnapshot,
+  undoSnapshot,
+  type LayoutHistory
+} from "../layout-history";
+import { Plan3DPreview } from "../components/Plan3DPreview";
 
 interface DevicePoint { entityId: string; x: number; y: number }
 interface Layout {
@@ -67,6 +97,7 @@ interface Layout {
   rooms: LayoutRoom[];
   devices: DevicePoint[];
   openings?: LayoutOpening[];
+  furniture?: LayoutFurniture[];
   wallHeightM?: number;
   wallThicknessM?: number;
   layoutFormat?: number;
@@ -77,6 +108,7 @@ interface Layout {
 type DragState =
   | { kind: "device"; entityId: string }
   | { kind: "opening-move"; openingId: string; wallId: string }
+  | { kind: "furniture-move"; furnitureId: string; startX: number; startY: number; originX: number; originY: number }
   | { kind: "image"; startX: number; startY: number; originX: number; originY: number }
   | {
     kind: "room-move";
@@ -116,10 +148,11 @@ function withDefaults(layout: Layout): Layout {
     imageScale: Number.isFinite(layout.imageScale) ? layout.imageScale : 1,
     calibration: layout.calibration ?? null,
     openings: Array.isArray(layout.openings) ? layout.openings : [],
+    furniture: Array.isArray(layout.furniture) ? layout.furniture : [],
     wallHeightM: Number.isFinite(layout.wallHeightM) ? layout.wallHeightM : 2.7,
     wallThicknessM: Number.isFinite(layout.wallThicknessM) ? layout.wallThicknessM : 0.12,
-    layoutFormat: Number.isFinite(layout.layoutFormat) ? layout.layoutFormat : 2,
-    features: Array.isArray(layout.features) ? layout.features : ["openings"]
+    layoutFormat: Number.isFinite(layout.layoutFormat) ? layout.layoutFormat : LAYOUT_FORMAT_FURNITURE,
+    features: Array.isArray(layout.features) ? layout.features : [LAYOUT_FEATURE_OPENINGS, LAYOUT_FEATURE_FURNITURE]
   };
 }
 
@@ -197,10 +230,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [detecting, setDetecting] = useState(false);
   const [openingTool, setOpeningTool] = useState<"none" | "door" | "window">("none");
   const [selectedOpeningId, setSelectedOpeningId] = useState<string | null>(null);
+  const [selectedFurnitureId, setSelectedFurnitureId] = useState<string | null>(null);
+  const [showDimensions, setShowDimensions] = useState(false);
+  const [snapHint, setSnapHint] = useState<string | null>(null);
+  const [pointerAt, setPointerAt] = useState<LayoutPoint | null>(null);
   const [areaSort, setAreaSort] = useState<"area" | "name">("area");
   const dragRef = useRef<DragState | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const historyRef = useRef<LayoutHistory<Layout>>(createHistory<Layout>());
+  const [historyVersion, setHistoryVersion] = useState(0);
   const { client } = useLive();
 
   const load = useCallback(async () => {
@@ -253,16 +292,82 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     });
   }
 
+  /** 在会改动几何数据的操作前记录一份布局快照。 */
+  function recordHistory(): void {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    historyRef.current = recordSnapshot(historyRef.current, layout);
+    setHistoryVersion((value) => value + 1);
+  }
+
+  function undo() {
+    if (!layout) {
+      return;
+    }
+    const result = undoSnapshot(historyRef.current, layout);
+    if (!result) {
+      return;
+    }
+    historyRef.current = result.history;
+    setLayout(withDefaults(result.snapshot));
+    setSelectedVertex(null);
+    setSelectedOpeningId(null);
+    setSelectedFurnitureId(null);
+    setSnapHint(null);
+    setHistoryVersion((value) => value + 1);
+    setMessage("已撤销上一步布局编辑");
+  }
+
+  function redo() {
+    if (!layout) {
+      return;
+    }
+    const result = redoSnapshot(historyRef.current, layout);
+    if (!result) {
+      return;
+    }
+    historyRef.current = result.history;
+    setLayout(withDefaults(result.snapshot));
+    setSelectedVertex(null);
+    setSelectedOpeningId(null);
+    setSelectedFurnitureId(null);
+    setSnapHint(null);
+    setHistoryVersion((value) => value + 1);
+    setMessage("已重做布局编辑");
+  }
+
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          redo();
+        } else {
+          undo();
+        }
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        redo();
+        return;
+      }
       if (event.key === "Escape") {
         setSelectedVertex(null);
         setSelectedOpeningId(null);
+        setSelectedFurnitureId(null);
         setOpeningTool("none");
+        setSnapHint(null);
+        return;
+      }
+      if (event.key.toLowerCase() === "r" && selectedFurnitureId) {
+        event.preventDefault();
+        rotateSelectedFurniture(15);
         return;
       }
       if ((event.key === "Delete" || event.key === "Backspace") && selectedVertex) {
@@ -273,10 +378,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         event.preventDefault();
         deleteSelectedOpening();
       }
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedFurnitureId) {
+        event.preventDefault();
+        deleteSelectedFurniture();
+      }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedVertex, selectedOpeningId, layout, isAdmin]);
+  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin]);
 
   function pointFromEvent(event: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current;
@@ -333,6 +442,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setSelectedRoomIds([room.id]);
     setSelectedVertex(null);
     const point = pointFromEvent(event);
+    recordHistory();
     dragRef.current = {
       kind: "room-move",
       roomId: room.id,
@@ -356,6 +466,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     event.stopPropagation();
     setSelectedRoomIds([room.id]);
+    recordHistory();
     const point = pointFromEvent(event);
     dragRef.current = {
       kind: "room-resize",
@@ -379,6 +490,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function applyRoomPoints(roomId: string, points: LayoutPoint[]): void {
+    recordHistory();
     setLayout((prev) => prev
       ? {
         ...prev,
@@ -400,6 +512,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     event.stopPropagation();
     setSelectedRoomIds([room.id]);
     setSelectedVertex({ roomId: room.id, index });
+    recordHistory();
     const point = pointFromEvent(event);
     dragRef.current = {
       kind: "vertex-move",
@@ -468,9 +581,144 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout || !isAdmin || !selectedOpeningId) {
       return;
     }
+    recordHistory();
     setLayout({ ...layout, openings: (layout.openings ?? []).filter((opening) => opening.id !== selectedOpeningId) });
     setSelectedOpeningId(null);
     setMessage("已删除门窗，保存布局后生效");
+  }
+
+  function updateFurniture(id: string, patch: Partial<Pick<LayoutFurniture, "widthM" | "depthM" | "rotation" | "color">>): void {
+    setLayout((prev) => prev
+      ? {
+        ...prev,
+        furniture: (prev.furniture ?? []).map((item) => item.id === id
+          ? { ...item, ...patch, updatedAt: new Date().toISOString() }
+          : item)
+      }
+      : prev);
+  }
+
+  function addFurnitureAt(kind: LayoutFurnitureKind, point: LayoutPoint): void {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    recordHistory();
+    const item = createLayoutFurniture(
+      kind,
+      Math.min(layout.width, Math.max(0, point.x)),
+      Math.min(layout.height, Math.max(0, point.y))
+    );
+    setLayout((prev) => prev ? { ...prev, furniture: [...(prev.furniture ?? []), item] } : prev);
+    setSelectedFurnitureId(item.id);
+    setSelectedRoomIds([]);
+    setSelectedVertex(null);
+    setSelectedOpeningId(null);
+    setMessage(`已添加${furnitureCatalogEntry(kind).label}：拖动移动，属性面板可改尺寸、朝向与颜色`);
+  }
+
+  function addFurnitureAtCenter(kind: LayoutFurnitureKind): void {
+    if (!layout) {
+      return;
+    }
+    const host = layout.rooms.find((room) => selectedRoomIds.includes(room.id));
+    const point = host ? roomLabelPoint(host) : { x: layout.width / 2, y: layout.height / 2 };
+    addFurnitureAt(kind, point);
+  }
+
+  function onPlanDrop(event: React.DragEvent<SVGSVGElement>): void {
+    if (!isAdmin || calibrating) {
+      return;
+    }
+    const kind = event.dataTransfer.getData("application/x-homepivot-furniture");
+    const entry = FURNITURE_CATALOG.find((item) => item.kind === kind);
+    if (!entry) {
+      return;
+    }
+    event.preventDefault();
+    addFurnitureAt(entry.kind, pointFromEvent(event));
+  }
+
+  function onFurniturePointerDown(event: React.PointerEvent<SVGGElement>, item: LayoutFurniture): void {
+    if (!isAdmin || calibrating) {
+      return;
+    }
+    event.stopPropagation();
+    setSelectedFurnitureId(item.id);
+    setSelectedRoomIds([]);
+    setSelectedVertex(null);
+    setSelectedOpeningId(null);
+    recordHistory();
+    const point = pointFromEvent(event);
+    dragRef.current = {
+      kind: "furniture-move",
+      furnitureId: item.id,
+      startX: point.x,
+      startY: point.y,
+      originX: item.x,
+      originY: item.y
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function rotateSelectedFurniture(delta: number): void {
+    if (!layout || !isAdmin || !selectedFurnitureId) {
+      return;
+    }
+    const item = (layout.furniture ?? []).find((entry) => entry.id === selectedFurnitureId);
+    if (!item) {
+      return;
+    }
+    recordHistory();
+    updateFurniture(item.id, { rotation: ((item.rotation + delta) % 360 + 360) % 360 });
+    setMessage(`家具朝向 ${Math.round(((item.rotation + delta) % 360 + 360) % 360)}°`);
+  }
+
+  function deleteSelectedFurniture(): void {
+    if (!layout || !isAdmin || !selectedFurnitureId) {
+      return;
+    }
+    recordHistory();
+    setLayout({
+      ...layout,
+      furniture: (layout.furniture ?? []).filter((item) => item.id !== selectedFurnitureId)
+    });
+    setSelectedFurnitureId(null);
+    setMessage("已删除家具，保存布局后生效");
+  }
+
+  function updateRoom(id: string, patch: Partial<Pick<LayoutRoom, "name" | "width" | "height">>): void {
+    setLayout((prev) => prev
+      ? { ...prev, rooms: prev.rooms.map((room) => (room.id === id ? { ...room, ...patch } : room)) }
+      : prev);
+  }
+
+  function updateOpening(id: string, patch: Partial<Pick<LayoutOpening, "widthM" | "heightM" | "sillM" | "hinge" | "swing" | "kind">>): void {
+    setLayout((prev) => prev
+      ? {
+        ...prev,
+        openings: (prev.openings ?? []).map((opening) => opening.id === id
+          ? { ...opening, ...patch, updatedAt: new Date().toISOString() }
+          : opening)
+      }
+      : prev);
+  }
+
+  function removeDevice(entityId: string): void {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    recordHistory();
+    setLayout({ ...layout, devices: layout.devices.filter((device) => device.entityId !== entityId) });
+    setMessage("已移除设备落点");
+  }
+
+  function updateDevice(entityId: string, patch: Partial<{ x: number; y: number }>): void {
+    setLayout((prev) => prev
+      ? {
+        ...prev,
+        devices: prev.devices.map((device) => (device.entityId === entityId ? { ...device, ...patch } : device))
+      }
+      : prev);
   }
 
   function addOpeningAt(wall: LayoutWall, t: number): void {
@@ -492,8 +740,10 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       swing: "in",
       updatedAt: new Date().toISOString()
     };
+    recordHistory();
     setLayout({ ...layout, openings: [...(layout.openings ?? []), opening] });
     setSelectedOpeningId(opening.id);
+    setSelectedFurnitureId(null);
     setMessage(kind === "door" ? "已添加门：沿墙拖动可调整位置，按 Delete 删除" : "已添加窗：沿墙拖动可调整位置，按 Delete 删除");
   }
 
@@ -578,8 +828,40 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         : prev);
       return;
     }
+    if (drag.kind === "furniture-move") {
+      if (!layout) {
+        return;
+      }
+      const mpp = metersPerPixel(layout);
+      const candidates = collectSnapCandidates(layout.rooms, buildLayoutWalls(layout.rooms).walls);
+      const raw = {
+        x: drag.originX + point.x - drag.startX,
+        y: drag.originY + point.y - drag.startY
+      };
+      const snapped = snapPoint(raw, candidates, { thresholdPx: 10, metersPerPixel: mpp });
+      const readout = dragReadout({ x: drag.originX, y: drag.originY }, raw, mpp);
+      setPointerAt(point);
+      setSnapHint(snapped.label ? `${snapped.label} · ${readout.label}` : readout.label);
+      setLayout((prev) => prev
+        ? {
+          ...prev,
+          furniture: (prev.furniture ?? []).map((item) => item.id === drag.furnitureId
+            ? {
+              ...item,
+              x: Math.min(prev.width, Math.max(0, Math.round(snapped.point.x))),
+              y: Math.min(prev.height, Math.max(0, Math.round(snapped.point.y)))
+            }
+            : item)
+        }
+        : prev);
+      return;
+    }
     const dx = point.x - drag.startX;
     const dy = point.y - drag.startY;
+    if (layout && (drag.kind === "room-move" || drag.kind === "room-resize")) {
+      setPointerAt(point);
+      setSnapHint(dragReadout({ x: drag.startX, y: drag.startY }, point, metersPerPixel(layout)).label);
+    }
     setLayout((prev) => {
       if (!prev) {
         return prev;
@@ -622,6 +904,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
 
   function onPointerUp() {
     dragRef.current = null;
+    setSnapHint(null);
+    setPointerAt(null);
   }
 
   function onPlanPointerDown(event: React.PointerEvent<SVGSVGElement>) {
@@ -632,6 +916,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       setSelectedRoomIds([]);
       setSelectedVertex(null);
       setSelectedOpeningId(null);
+      setSelectedFurnitureId(null);
       return;
     }
     const point = pointFromEvent(event);
@@ -683,6 +968,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       width: 220,
       height: 150
     };
+    recordHistory();
     setLayout({ ...layout, rooms: [...layout.rooms, room] });
     setSelectedRoomIds([room.id]);
     setSelectedVertex(null);
@@ -699,6 +985,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout || !isAdmin || selectedRoomIds.length === 0) {
       return;
     }
+    recordHistory();
     setLayout({ ...layout, rooms: layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)) });
     setSelectedRoomIds([]);
     setSelectedVertex(null);
@@ -717,6 +1004,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     try {
       const points = unionRoomsToPolygon(rooms);
       const bounds = roomBounds({ x: 0, y: 0, width: 0, height: 0, points });
+      recordHistory();
       const merged: LayoutRoom = {
         id: createRoomId(),
         name: "合并房间",
@@ -854,6 +1142,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         height: room.height,
         ...(room.points ? { points: room.points } : {})
       }));
+      recordHistory();
       setLayout({ ...layout, rooms });
       setSelectedRoomIds(rooms[0] ? [rooms[0].id] : []);
       setSelectedVertex(null);
@@ -882,6 +1171,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       setMessage("该设备已加入布局");
       return;
     }
+    recordHistory();
     setLayout({ ...layout, devices: [...layout.devices, { entityId: selected, x: 100, y: 100 }] });
   }
 
@@ -893,8 +1183,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       const payload = {
         ...layout,
         openings: layout.openings ?? [],
-        layoutFormat: 2,
-        features: [...new Set([...(layout.features ?? []), "openings"])]
+        furniture: layout.furniture ?? [],
+        layoutFormat: LAYOUT_FORMAT_FURNITURE,
+        features: [...new Set([
+          ...(layout.features ?? []),
+          LAYOUT_FEATURE_OPENINGS,
+          LAYOUT_FEATURE_FURNITURE
+        ])]
       };
       const saved = await api<Layout>("/layout", { method: "PUT", body: JSON.stringify(payload) });
       setLayout(withDefaults(saved));
@@ -984,6 +1279,12 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const areaSummary = summarizeRoomAreas(layout.rooms, mpp);
   const sortedAreas = sortRoomAreas(areaSummary.rooms, areaSort);
   const selectedOpening = (layout.openings ?? []).find((opening) => opening.id === selectedOpeningId) ?? null;
+  const selectedFurniture = (layout.furniture ?? []).find((item) => item.id === selectedFurnitureId) ?? null;
+  const selectedDevice = layout.devices.find((device) => device.entityId === selected) ?? null;
+  const dimensions = showDimensions ? wallDimensionChain(wallGraph.walls, mpp) : [];
+  const history = historyRef.current;
+  const roomUnitFactor = mpp ?? 1;
+  const roomUnitLabel = mpp ? "米" : "像素";
   const openingWarnings = [
     ...wallGraph.warnings,
     ...(openingSet.unattached.length > 0
@@ -1029,6 +1330,31 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           </button>
         </div>
         <span className="toolbar-sep" aria-hidden="true" />
+        <button
+          className="btn ghost small"
+          disabled={!canUndo(history)}
+          title="撤销上一步布局编辑（Ctrl+Z）"
+          onClick={undo}
+        >
+          撤销{history.past.length > 0 ? ` ${history.past.length}` : ""}
+        </button>
+        <button
+          className="btn ghost small"
+          disabled={!canRedo(history)}
+          title="重做布局编辑（Ctrl+Shift+Z）"
+          onClick={redo}
+        >
+          重做{history.future.length > 0 ? ` ${history.future.length}` : ""}
+        </button>
+        <button
+          className={showDimensions ? "btn ghost small active" : "btn ghost small"}
+          aria-pressed={showDimensions}
+          title="在平面图上显示墙体逐段尺寸"
+          onClick={() => setShowDimensions((value) => !value)}
+        >
+          尺寸链
+        </button>
+        <span className="toolbar-sep" aria-hidden="true" data-history={historyVersion} />
         {isAdmin ? (
           <>
             <button className="btn ghost small" onClick={addRoom}>
@@ -1306,11 +1632,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         </div>
       </section>
 
+      <div className="plan-workspace">
       <div className="plan-shell">
         <div className="plan-legend">
           <span><i className="legend-dot room" aria-hidden="true" />房间区域</span>
           <span><i className="legend-dot device" aria-hidden="true" />设备节点</span>
           {viewMode === "2d" && <span><i className="legend-dot opening" aria-hidden="true" />门窗洞口</span>}
+          {viewMode === "2d" && <span><i className="legend-dot furniture" aria-hidden="true" />程序化家具</span>}
           {viewMode === "2d" && layout.image && <span><i className="legend-dot image" aria-hidden="true" />导入底图</span>}
           {viewMode === "2d" && layout.calibration && <span><i className="legend-dot calibration" aria-hidden="true" />比例标定</span>}
           <span className="muted">
@@ -1319,7 +1647,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               : layout.image && isAdmin
                 ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、双击边线加点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
-                  ? "拖动房间改位置；按住 Ctrl / Shift 点击可多选并合并"
+                  ? "拖动房间改位置；按住 Ctrl / Shift 点击可多选并合并；拖入右侧家具库中的家具即可布置"
                   : "拖动设备节点调整位置"}
           </span>
         </div>
@@ -1327,6 +1655,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           <p className="plan-hint">
             拖动房间改位置，矩形选中后拖四角改尺寸，自由形状拖顶点、双击边线加点、选中顶点按 Delete 删除；
             按住 Ctrl / Shift 可多选合并。点「加门」「加窗」后在墙体附近点击挂载，沿墙拖动可调整位置或换墙。
+            家具从右侧家具库拖入平面图，拖动时显示吸附距离与角度，按 R 或用属性面板旋转。
           </p>
         )}
         {openingWarnings.length > 0 && (
@@ -1358,6 +1687,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
+          onDragOver={(event) => {
+            if (isAdmin && !calibrating) {
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "copy";
+            }
+          }}
+          onDrop={onPlanDrop}
         >
           <defs>
             <pattern id="plan-grid" width={grid.stepPx} height={grid.stepPx} patternUnits="userSpaceOnUse">
@@ -1514,6 +1850,77 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               );
             })}
           </g>
+          {(layout.furniture ?? []).map((item) => {
+            const px = furniturePixels(item, mpp);
+            const selectedItem = selectedFurnitureId === item.id;
+            return (
+              <g
+                key={item.id}
+                className={selectedItem ? "plan-furniture selected" : "plan-furniture"}
+                transform={`translate(${item.x} ${item.y}) rotate(${item.rotation})`}
+                onPointerDown={isAdmin && !calibrating
+                  ? (event) => onFurniturePointerDown(event, item)
+                  : undefined}
+              >
+                <title>{furnitureLabel(item)}</title>
+                <rect
+                  className="furniture-base"
+                  x={-px.width / 2}
+                  y={-px.depth / 2}
+                  width={px.width}
+                  height={px.depth}
+                  rx={Math.min(px.width, px.depth) * 0.12}
+                  fill={furnitureColor(item)}
+                />
+                {furnitureGlyph(item.kind, px.width, px.depth).map((glyph, index) => {
+                  if (glyph.type === "rect") {
+                    return (
+                      <rect
+                        key={`${item.id}-glyph-${index}`}
+                        className={glyph.className}
+                        x={glyph.x}
+                        y={glyph.y}
+                        width={glyph.width}
+                        height={glyph.height}
+                        rx={glyph.rx}
+                      />
+                    );
+                  }
+                  if (glyph.type === "circle") {
+                    return (
+                      <circle
+                        key={`${item.id}-glyph-${index}`}
+                        className={glyph.className}
+                        cx={glyph.cx}
+                        cy={glyph.cy}
+                        r={glyph.r}
+                      />
+                    );
+                  }
+                  return (
+                    <line
+                      key={`${item.id}-glyph-${index}`}
+                      className={glyph.className}
+                      x1={glyph.x1}
+                      y1={glyph.y1}
+                      x2={glyph.x2}
+                      y2={glyph.y2}
+                    />
+                  );
+                })}
+                {selectedItem && (
+                  <rect
+                    className="furniture-selection"
+                    x={-px.width / 2 - 4}
+                    y={-px.depth / 2 - 4}
+                    width={px.width + 8}
+                    height={px.depth + 8}
+                    rx={Math.min(px.width, px.depth) * 0.12 + 2}
+                  />
+                )}
+              </g>
+            );
+          })}
           {layout.devices.map((device) => (
             <g
               key={device.entityId}
@@ -1534,8 +1941,9 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               const area = roomAreaSquareMeters(room, mpp);
               const dims = roomDimensionLabel(room, mpp);
               const rows = [dims, area !== null ? `${area.toFixed(1)} m²` : null].filter(Boolean) as string[];
-              // 房间中心正好站着设备时把标注上移，避免名字压在设备节点上。
-              const crowded = layout.devices.some((device) => Math.hypot(device.x - label.x, device.y - label.y) < 34);
+              // 房间中心正好站着设备或家具时把标注上移，避免名字被压住。
+              const crowded = layout.devices.some((device) => Math.hypot(device.x - label.x, device.y - label.y) < 34)
+                || (layout.furniture ?? []).some((item) => Math.hypot(item.x - label.x, item.y - label.y) < 56);
               const labelY = crowded ? label.y - 24 : label.y;
               return (
                 <g key={room.id}>
@@ -1636,8 +2044,437 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <text x={scaleBar.px / 2} y={-9} textAnchor="middle">{scaleBar.label}</text>
             </g>
           )}
+          {dimensions.map((dimension, index) => {
+            const dx = dimension.to.x - dimension.from.x;
+            const dy = dimension.to.y - dimension.from.y;
+            const length = Math.hypot(dx, dy) || 1;
+            const nx = (-dy / length) * 7;
+            const ny = (dx / length) * 7;
+            const textAngle = dimension.angleDeg > 90 && dimension.angleDeg < 270
+              ? dimension.angleDeg - 180
+              : dimension.angleDeg;
+            const tx = dimension.mid.x + nx * 1.5;
+            const ty = dimension.mid.y + ny * 1.5;
+            return (
+              <g key={`dimension-${dimension.wallId}-${index}`} className="plan-dimension" pointerEvents="none">
+                <line
+                  className="plan-dimension-line"
+                  x1={dimension.from.x}
+                  y1={dimension.from.y}
+                  x2={dimension.to.x}
+                  y2={dimension.to.y}
+                />
+                <line
+                  className="plan-dimension-tick"
+                  x1={dimension.from.x - nx}
+                  y1={dimension.from.y - ny}
+                  x2={dimension.from.x + nx}
+                  y2={dimension.from.y + ny}
+                />
+                <line
+                  className="plan-dimension-tick"
+                  x1={dimension.to.x - nx}
+                  y1={dimension.to.y - ny}
+                  x2={dimension.to.x + nx}
+                  y2={dimension.to.y + ny}
+                />
+                <text
+                  className="plan-dimension-label"
+                  x={tx}
+                  y={ty}
+                  textAnchor="middle"
+                  transform={`rotate(${textAngle} ${tx} ${ty})`}
+                >
+                  {dimension.label}
+                </text>
+              </g>
+            );
+          })}
+          {snapHint && pointerAt && (
+            <g
+              className="plan-snap-readout"
+              pointerEvents="none"
+              transform={`translate(${pointerAt.x + 16} ${pointerAt.y - 18})`}
+            >
+              <rect x={0} y={-18} width={Math.max(120, snapHint.length * 8.5)} height={26} rx={8} />
+              <text x={10} y={0}>{snapHint}</text>
+            </g>
+          )}
         </svg>
         )}
+      </div>
+      <aside className="plan-rail">
+        {viewMode === "2d" && <Plan3DPreview layout={layout} />}
+        {viewMode === "2d" && isAdmin && (
+          <section className="plan-library" aria-label="家具库">
+            <header className="plan-rail-head">
+              <span className="panel-group-label">家具库</span>
+              <span className="muted small">拖入平面图 / 点击添加</span>
+            </header>
+            <div className="furniture-grid">
+              {FURNITURE_CATALOG.map((entry) => (
+                <button
+                  key={entry.kind}
+                  type="button"
+                  className="furniture-card"
+                  draggable
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData("application/x-homepivot-furniture", entry.kind);
+                    event.dataTransfer.effectAllowed = "copy";
+                  }}
+                  onClick={() => addFurnitureAtCenter(entry.kind)}
+                  title={`${entry.label} · 默认 ${entry.widthM}×${entry.depthM} 米，拖入平面图或点击添加到中心`}
+                >
+                  <span className="furniture-swatch" style={{ background: entry.color }} aria-hidden="true" />
+                  <span className="furniture-card-label">{entry.label}</span>
+                  <span className="furniture-card-size">{entry.widthM}×{entry.depthM} m</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+        <section className="plan-inspector" aria-label="属性检查器">
+          <header className="plan-rail-head">
+            <span className="panel-group-label">属性检查器</span>
+            <span className="muted small">
+              {selectedFurniture ? "家具" : selectedOpening ? "门窗" : selectedRoom ? "房间" : selectedDevice ? "设备" : "未选中"}
+            </span>
+          </header>
+
+          {selectedFurniture && (
+            <div className="inspector-body">
+              <div className="inspector-title">
+                <strong>{furnitureCatalogEntry(selectedFurniture.kind).label}</strong>
+                <span className="chip chip-muted">{furnitureLabel(selectedFurniture)}</span>
+              </div>
+              <div className="inspector-grid">
+                <label className="inspector-field">
+                  <span>宽度（米）</span>
+                  <input
+                    type="number"
+                    min="0.2"
+                    max="6"
+                    step="0.05"
+                    value={selectedFurniture.widthM}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateFurniture(selectedFurniture.id, {
+                      widthM: Math.min(6, Math.max(0.2, Number(event.target.value) || 0.2))
+                    })}
+                  />
+                </label>
+                <label className="inspector-field">
+                  <span>进深（米）</span>
+                  <input
+                    type="number"
+                    min="0.2"
+                    max="6"
+                    step="0.05"
+                    value={selectedFurniture.depthM}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateFurniture(selectedFurniture.id, {
+                      depthM: Math.min(6, Math.max(0.2, Number(event.target.value) || 0.2))
+                    })}
+                  />
+                </label>
+                <label className="inspector-field wide">
+                  <span>朝向</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="359"
+                    step="1"
+                    value={Math.round(selectedFurniture.rotation)}
+                    disabled={!isAdmin}
+                    onPointerDown={recordHistory}
+                    onChange={(event) => updateFurniture(selectedFurniture.id, { rotation: Number(event.target.value) })}
+                  />
+                  <em className="range-value">{Math.round(selectedFurniture.rotation)}°</em>
+                </label>
+                <label className="inspector-field">
+                  <span>颜色</span>
+                  <input
+                    type="color"
+                    value={furnitureColor(selectedFurniture)}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateFurniture(selectedFurniture.id, { color: event.target.value })}
+                  />
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      onClick={() => {
+                        recordHistory();
+                        updateFurniture(selectedFurniture.id, { color: null });
+                      }}
+                    >
+                      默认色
+                    </button>
+                  )}
+                </label>
+              </div>
+              <p className="inspector-meta">
+                落点 X {Math.round(selectedFurniture.x)} · Y {Math.round(selectedFurniture.y)} 像素
+                {mpp ? ` · 约 ${(selectedFurniture.widthM * selectedFurniture.depthM).toFixed(2)} m²` : ""}
+              </p>
+              {isAdmin && (
+                <div className="inspector-actions">
+                  <button type="button" className="btn ghost small" onClick={() => rotateSelectedFurniture(-15)}>左转 15°</button>
+                  <button type="button" className="btn ghost small" onClick={() => rotateSelectedFurniture(15)}>右转 15°</button>
+                  <button type="button" className="btn ghost small danger" onClick={deleteSelectedFurniture}>删除家具</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!selectedFurniture && selectedOpening && (
+            <div className="inspector-body">
+              <div className="inspector-title">
+                <strong>{selectedOpening.kind === "door" ? "门" : "窗"}</strong>
+                <span className="chip chip-muted">
+                  {selectedOpening.widthM.toFixed(2)} × {selectedOpening.heightM.toFixed(2)} m
+                </span>
+              </div>
+              <div className="inspector-grid">
+                <label className="inspector-field">
+                  <span>类型</span>
+                  <select
+                    value={selectedOpening.kind}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => {
+                      const kind = event.target.value === "door" ? "door" : "window";
+                      updateOpening(selectedOpening.id, kind === "door"
+                        ? { kind, sillM: 0, heightM: Math.max(1.6, selectedOpening.heightM) }
+                        : { kind, sillM: 0.9, heightM: Math.min(2.4, selectedOpening.heightM) });
+                    }}
+                  >
+                    <option value="door">门</option>
+                    <option value="window">窗</option>
+                  </select>
+                </label>
+                <label className="inspector-field">
+                  <span>宽（米）</span>
+                  <input
+                    type="number"
+                    min="0.3"
+                    max="6"
+                    step="0.05"
+                    value={selectedOpening.widthM}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateOpening(selectedOpening.id, {
+                      widthM: Math.min(6, Math.max(0.3, Number(event.target.value) || 0.3))
+                    })}
+                  />
+                </label>
+                <label className="inspector-field">
+                  <span>高（米）</span>
+                  <input
+                    type="number"
+                    min="0.3"
+                    max="4"
+                    step="0.05"
+                    value={selectedOpening.heightM}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateOpening(selectedOpening.id, {
+                      heightM: Math.min(4, Math.max(0.3, Number(event.target.value) || 0.3))
+                    })}
+                  />
+                </label>
+                {selectedOpening.kind === "window" && (
+                  <label className="inspector-field">
+                    <span>窗台高（米）</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="3"
+                      step="0.05"
+                      value={selectedOpening.sillM}
+                      disabled={!isAdmin}
+                      onFocus={recordHistory}
+                      onChange={(event) => updateOpening(selectedOpening.id, {
+                        sillM: Math.min(3, Math.max(0, Number(event.target.value) || 0))
+                      })}
+                    />
+                  </label>
+                )}
+                {selectedOpening.kind === "door" && (
+                  <>
+                    <label className="inspector-field">
+                      <span>铰链</span>
+                      <select
+                        value={selectedOpening.hinge === "end" ? "end" : "start"}
+                        disabled={!isAdmin}
+                        onFocus={recordHistory}
+                        onChange={(event) => updateOpening(selectedOpening.id, {
+                          hinge: event.target.value === "end" ? "end" : "start"
+                        })}
+                      >
+                        <option value="start">墙起点侧</option>
+                        <option value="end">墙终点侧</option>
+                      </select>
+                    </label>
+                    <label className="inspector-field">
+                      <span>开向</span>
+                      <select
+                        value={selectedOpening.swing === "out" ? "out" : "in"}
+                        disabled={!isAdmin}
+                        onFocus={recordHistory}
+                        onChange={(event) => updateOpening(selectedOpening.id, {
+                          swing: event.target.value === "out" ? "out" : "in"
+                        })}
+                      >
+                        <option value="in">内开</option>
+                        <option value="out">外开</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+              </div>
+              <p className="inspector-meta">
+                所属墙 {selectedOpening.wallId.slice(0, 24)}
+                {mpp ? ` · 沿墙 ${(selectedOpening.t * 100).toFixed(0)}%` : ""}
+              </p>
+              {isAdmin && (
+                <div className="inspector-actions">
+                  <button type="button" className="btn ghost small danger" onClick={deleteSelectedOpening}>删除门窗</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!selectedFurniture && !selectedOpening && selectedRoom && (
+            <div className="inspector-body">
+              <div className="inspector-title">
+                <strong>{selectedRoom.name}</strong>
+                <span className="chip chip-muted">
+                  {roomAreaSquareMeters(selectedRoom, mpp) !== null
+                    ? `${(roomAreaSquareMeters(selectedRoom, mpp) as number).toFixed(1)} m²`
+                    : "未标定"}
+                </span>
+              </div>
+              <div className="inspector-grid">
+                <label className="inspector-field wide">
+                  <span>房间名</span>
+                  <input
+                    className="room-name-input"
+                    value={selectedRoom.name}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateRoom(selectedRoom.id, { name: event.target.value })}
+                  />
+                </label>
+                {(!Array.isArray(selectedRoom.points) || selectedRoom.points.length === 0) ? (
+                  <>
+                    <label className="inspector-field">
+                      <span>宽（{roomUnitLabel}）</span>
+                      <input
+                        type="number"
+                        min="20"
+                        step={mpp ? 0.1 : 10}
+                        value={Math.round(selectedRoom.width * roomUnitFactor * 10) / 10}
+                        disabled={!isAdmin}
+                        onFocus={recordHistory}
+                        onChange={(event) => updateRoom(selectedRoom.id, {
+                          width: Math.min(layout.width, Math.max(20, (Number(event.target.value) || 0) / roomUnitFactor))
+                        })}
+                      />
+                    </label>
+                    <label className="inspector-field">
+                      <span>深（{roomUnitLabel}）</span>
+                      <input
+                        type="number"
+                        min="20"
+                        step={mpp ? 0.1 : 10}
+                        value={Math.round(selectedRoom.height * roomUnitFactor * 10) / 10}
+                        disabled={!isAdmin}
+                        onFocus={recordHistory}
+                        onChange={(event) => updateRoom(selectedRoom.id, {
+                          height: Math.min(layout.height, Math.max(20, (Number(event.target.value) || 0) / roomUnitFactor))
+                        })}
+                      />
+                    </label>
+                  </>
+                ) : (
+                  <p className="inspector-meta wide">自由形状 · {selectedRoom.points.length} 个顶点，拖动顶点调整形状</p>
+                )}
+                {mpp && (
+                  <p className="inspector-meta wide">
+                    {roomDimensionLabel(selectedRoom, mpp) ?? "多边形无统一宽深"}
+                  </p>
+                )}
+              </div>
+              {isAdmin && (
+                <div className="inspector-actions">
+                  {selectedRooms.length >= 2 && (
+                    <button type="button" className="btn ghost small" onClick={mergeSelectedRooms}>
+                      合并选中 {selectedRooms.length} 个
+                    </button>
+                  )}
+                  <button type="button" className="btn ghost small danger" onClick={removeSelectedRooms}>删除房间</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!selectedFurniture && !selectedOpening && !selectedRoom && selectedDevice && (
+            <div className="inspector-body">
+              <div className="inspector-title">
+                <strong>{entities.find((entity) => entity.id === selectedDevice.entityId)?.name ?? selectedDevice.entityId}</strong>
+                <span className="chip chip-muted">设备落点</span>
+              </div>
+              <div className="inspector-grid">
+                <label className="inspector-field">
+                  <span>X（像素）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max={layout.width}
+                    value={Math.round(selectedDevice.x)}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateDevice(selectedDevice.entityId, {
+                      x: Math.min(layout.width, Math.max(0, Number(event.target.value) || 0))
+                    })}
+                  />
+                </label>
+                <label className="inspector-field">
+                  <span>Y（像素）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max={layout.height}
+                    value={Math.round(selectedDevice.y)}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateDevice(selectedDevice.entityId, {
+                      y: Math.min(layout.height, Math.max(0, Number(event.target.value) || 0))
+                    })}
+                  />
+                </label>
+              </div>
+              <p className="inspector-meta">{selectedDevice.entityId}</p>
+              {isAdmin && (
+                <div className="inspector-actions">
+                  <button type="button" className="btn ghost small danger" onClick={() => removeDevice(selectedDevice.entityId)}>
+                    移除设备点
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!selectedFurniture && !selectedOpening && !selectedRoom && !selectedDevice && (
+            <p className="muted small">
+              在平面图或 3D 视图中选择房间、门窗、家具或设备，这里会显示可编辑属性。
+            </p>
+          )}
+        </section>
+      </aside>
       </div>
     </div>
   );

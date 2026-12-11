@@ -3368,3 +3368,333 @@ code {
     border-bottom: 1px solid var(--line);
   }
 }
+
+/* ==========================================================================
+   Plan workspace · 右侧预览 / 家具库 / 属性检查器
+   ========================================================================== */
+
+.plan-workspace {
+  order: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 296px;
+  gap: 14px;
+  align-items: start;
+}
+
+.plan-workspace .plan-shell {
+  order: 0;
+  min-width: 0;
+}
+
+.plan-rail {
+  display: grid;
+  gap: 12px;
+  position: sticky;
+  top: 16px;
+}
+
+.plan-rail-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.plan-preview,
+.plan-library,
+.plan-inspector {
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface-1);
+}
+
+.plan-preview-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--plan-canvas-bg);
+}
+
+.plan-preview-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.plan-preview-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  background: linear-gradient(160deg, rgba(var(--mint-rgb), 0.05), transparent 60%);
+}
+
+.plan-preview-glyph {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  background:
+    linear-gradient(135deg, transparent 46%, var(--line-strong) 46%, var(--line-strong) 54%, transparent 54%),
+    linear-gradient(45deg, transparent 46%, var(--line-strong) 46%, var(--line-strong) 54%, transparent 54%);
+}
+
+.plan-preview-note {
+  margin: 9px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.furniture-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.furniture-card {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  grid-template-areas:
+    "swatch label"
+    "swatch size";
+  gap: 2px 8px;
+  padding: 9px 10px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--input-bg);
+  color: var(--text-soft);
+  cursor: grab;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease;
+}
+
+.furniture-card:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+  transform: translateY(-1px);
+}
+
+.furniture-card:active {
+  cursor: grabbing;
+}
+
+.furniture-swatch {
+  grid-area: swatch;
+  align-self: stretch;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.furniture-card-label {
+  grid-area: label;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.furniture-card-size {
+  grid-area: size;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector-body {
+  display: grid;
+  gap: 10px;
+}
+
+.inspector-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.inspector-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.inspector-field {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.inspector-field.wide {
+  grid-column: 1 / -1;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.inspector-field input,
+.inspector-field select {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  font-size: 12.5px;
+}
+
+.inspector-field.wide input[type="range"] {
+  padding: 0;
+}
+
+.inspector-field input[type="color"] {
+  height: 32px;
+  padding: 2px 3px;
+  cursor: pointer;
+}
+
+.inspector-field .range-value {
+  font-style: normal;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.legend-dot.furniture {
+  background: rgba(var(--accent-rgb), 0.75);
+  border: 1px solid rgba(var(--accent-rgb), 0.95);
+}
+
+/* 2D 家具符号 */
+.plan-furniture {
+  cursor: grab;
+}
+
+.plan-furniture.selected {
+  cursor: grabbing;
+}
+
+.furniture-base {
+  stroke: rgba(0, 0, 0, 0.38);
+  stroke-width: 1.4;
+}
+
+.plan-furniture.selected .furniture-base {
+  stroke: var(--accent-bright);
+  stroke-width: 2;
+}
+
+.furniture-detail,
+.furniture-detail-strong,
+.furniture-screen {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.55);
+  stroke-width: 1;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.furniture-detail-strong {
+  stroke: rgba(255, 255, 255, 0.75);
+  stroke-width: 1.4;
+}
+
+.furniture-screen {
+  fill: rgba(10, 14, 18, 0.55);
+  stroke: rgba(255, 255, 255, 0.45);
+}
+
+.furniture-selection {
+  fill: none;
+  stroke: var(--accent-bright);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 4;
+  pointer-events: none;
+}
+
+/* 墙体尺寸链与吸附读数 */
+.plan-dimension-line {
+  stroke: rgba(var(--accent-rgb), 0.55);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.plan-dimension-tick {
+  stroke: rgba(var(--accent-rgb), 0.85);
+  stroke-width: 1.4;
+}
+
+.plan-dimension-label,
+.plan-snap-readout text {
+  fill: var(--accent-bright);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  paint-order: stroke;
+  stroke: var(--plan-label-halo);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.plan-dimension-label {
+  font-size: 10.5px;
+}
+
+.plan-snap-readout rect {
+  fill: rgba(8, 12, 11, 0.88);
+  stroke: rgba(var(--accent-rgb), 0.5);
+  stroke-width: 1;
+}
+
+.plan-snap-readout text {
+  fill: var(--text);
+  font-size: 11.5px;
+}
+
+/* SVG 轴测回退里的家具体块 */
+.room-3d-furniture-top {
+  fill: rgba(var(--accent-rgb), 0.4);
+  stroke: rgba(var(--accent-rgb), 0.7);
+  stroke-width: 0.8;
+}
+
+.room-3d-furniture-side {
+  fill: rgba(var(--accent-rgb), 0.2);
+  stroke: rgba(var(--accent-rgb), 0.4);
+  stroke-width: 0.6;
+}
+
+@media (max-width: 1180px) {
+  .plan-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .plan-rail {
+    position: static;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    align-items: start;
+  }
+}
+

@@ -79,10 +79,13 @@ export interface LayoutCalibration {
   updatedAt: string;
 }
 
-/** 布局数据格式：1 为矩形/多边形户型，2 起包含门窗洞口。 */
+/** 布局数据格式：1 为矩形/多边形户型，2 起包含门窗洞口，3 起包含家具。 */
 export const LAYOUT_FORMAT_OPENINGS = 2;
+export const LAYOUT_FORMAT_FURNITURE = 3;
 /** 布局能力标记：门窗洞口。旧前端保存时缺少该标记会被服务端拒绝，避免静默丢数据。 */
 export const LAYOUT_FEATURE_OPENINGS = "openings";
+/** 布局能力标记：程序化家具。旧前端保存时缺少该标记同样会被拒绝。 */
+export const LAYOUT_FEATURE_FURNITURE = "furniture";
 export const DEFAULT_WALL_HEIGHT_M = 2.7;
 export const DEFAULT_WALL_THICKNESS_M = 0.12;
 /** 未标定时门窗换算使用的名义比例，保证 3D 仍能画出洞口。 */
@@ -110,6 +113,38 @@ export interface LayoutOpening {
   updatedAt: string;
 }
 
+/** 程序化家具种类；2D 符号与 3D 体块共用这一份枚举。 */
+export type LayoutFurnitureKind =
+  | "bed"
+  | "sofa"
+  | "armchair"
+  | "coffee-table"
+  | "dining-table"
+  | "chair"
+  | "desk"
+  | "wardrobe"
+  | "cabinet"
+  | "fridge"
+  | "tv"
+  | "plant";
+
+export interface LayoutFurniture {
+  id: string;
+  kind: LayoutFurnitureKind;
+  /** 家具中心点画布坐标。 */
+  x: number;
+  y: number;
+  /** 沿家具朝向的宽度（米）。 */
+  widthM: number;
+  /** 进深（米）。 */
+  depthM: number;
+  /** 绕中心顺时针旋转角度（度，0–359）。 */
+  rotation: number;
+  /** 自定义颜色；null 表示使用种类默认色。 */
+  color?: string | null;
+  updatedAt: string;
+}
+
 export interface FloorLayout {
   id: string;
   name: string;
@@ -131,6 +166,8 @@ export interface FloorLayout {
   devices: LayoutDevice[];
   /** 门窗洞口；缺省视为空数组。 */
   openings?: LayoutOpening[];
+  /** 程序化家具；缺省视为空数组。 */
+  furniture?: LayoutFurniture[];
   /** 墙高（米）；缺省按短边推算。 */
   wallHeightM?: number;
   /** 墙厚（米）；缺省 0.12。 */

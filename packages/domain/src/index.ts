@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, LayoutCalibration, LayoutOpening, LayoutPoint, LayoutRoom, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, LayoutFurniture, LayoutFurnitureKind, LayoutOpening, LayoutPoint, LayoutRoom, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
 import {
   createLayoutCalibration,
   isSimplePolygon,
@@ -368,6 +368,21 @@ export function validateCalibration(input: unknown): LayoutCalibration | null {
 
 const MAX_ROOM_VERTICES = 256;
 const MAX_OPENINGS = 200;
+const MAX_FURNITURE = 200;
+const FURNITURE_KINDS: readonly LayoutFurnitureKind[] = [
+  "bed",
+  "sofa",
+  "armchair",
+  "coffee-table",
+  "dining-table",
+  "chair",
+  "desk",
+  "wardrobe",
+  "cabinet",
+  "fridge",
+  "tv",
+  "plant"
+];
 const BOUNDS_EPSILON = 1e-6;
 
 function ensureInsideCanvas(
@@ -483,6 +498,7 @@ export function validateLayout(input: unknown): FloorLayout {
   const calibration = validateCalibration(value.calibration);
   const legacyScale = Number.isFinite(value.scale) && (value.scale as number) > 0 ? (value.scale as number) : null;
   const openings = validateOpenings(value.openings);
+  const furniture = validateFurniture(value.furniture, value.width as number, value.height as number);
   const features = Array.isArray(value.features)
     ? [...new Set(value.features.filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => item.trim().slice(0, 40)))].slice(0, 20)
     : [];
@@ -501,6 +517,7 @@ export function validateLayout(input: unknown): FloorLayout {
     rooms,
     devices,
     openings,
+    furniture,
     wallHeightM: clampNumber(value.wallHeightM, 1.8, 4.5, 2.7),
     wallThicknessM: clampNumber(value.wallThicknessM, 0.04, 0.6, 0.12),
     layoutFormat: Number.isFinite(value.layoutFormat) ? Math.max(1, Math.min(99, Math.round(value.layoutFormat as number))) : 1,
@@ -570,5 +587,65 @@ function validateOpenings(input: unknown): LayoutOpening[] {
       swing,
       updatedAt: typeof opening.updatedAt === "string" && opening.updatedAt ? opening.updatedAt : new Date().toISOString()
     } satisfies LayoutOpening;
+  });
+}
+
+const FURNITURE_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+function normalizeRotation(value: unknown): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return ((Math.round(Number(value) * 10) / 10) % 360 + 360) % 360;
+}
+
+/** 家具校验：种类白名单、尺寸/朝向收敛到可用范围，颜色只接受 #RRGGBB。 */
+function validateFurniture(input: unknown, canvasWidth: number, canvasHeight: number): LayoutFurniture[] {
+  if (input === undefined || input === null) {
+    return [];
+  }
+  if (!Array.isArray(input)) {
+    throw new Error("家具数据必须是数组");
+  }
+  if (input.length > MAX_FURNITURE) {
+    throw new Error(`家具数量不能超过 ${MAX_FURNITURE} 件`);
+  }
+  const seen = new Set<string>();
+  return input.map((item) => {
+    if (typeof item !== "object" || item === null) {
+      throw new Error("家具数据无效");
+    }
+    const furniture = item as Record<string, unknown>;
+    const id = typeof furniture.id === "string" ? furniture.id.trim() : "";
+    if (!id || id.length > 64) {
+      throw new Error("家具缺少有效 ID");
+    }
+    if (seen.has(id)) {
+      throw new Error(`家具 ID 重复：${id}`);
+    }
+    seen.add(id);
+    const kind = FURNITURE_KINDS.find((candidate) => candidate === furniture.kind);
+    if (!kind) {
+      throw new Error("家具种类不在支持范围内");
+    }
+    const x = Number(furniture.x);
+    const y = Number(furniture.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > canvasWidth || y < 0 || y > canvasHeight) {
+      throw new Error("家具落点超出画布范围");
+    }
+    const color = typeof furniture.color === "string" && FURNITURE_COLOR.test(furniture.color)
+      ? furniture.color.toLowerCase()
+      : null;
+    return {
+      id,
+      kind,
+      x,
+      y,
+      widthM: clampNumber(furniture.widthM, 0.2, 6, 1),
+      depthM: clampNumber(furniture.depthM, 0.2, 6, 1),
+      rotation: normalizeRotation(furniture.rotation),
+      color,
+      updatedAt: typeof furniture.updatedAt === "string" && furniture.updatedAt ? furniture.updatedAt : new Date().toISOString()
+    } satisfies LayoutFurniture;
   });
 }

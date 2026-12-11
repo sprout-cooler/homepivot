@@ -84,10 +84,11 @@ function defaultLayout(): FloorLayout {
     rooms: [],
     devices: [],
     openings: [],
+    furniture: [],
     wallHeightM: 2.7,
     wallThicknessM: 0.12,
-    layoutFormat: 2,
-    features: ["openings"],
+    layoutFormat: 3,
+    features: ["openings", "furniture"],
     updatedAt: new Date().toISOString()
   };
 }
@@ -102,6 +103,7 @@ function normalizeLayout(raw: FloorLayout): FloorLayout {
     imageScale: Number.isFinite(raw.imageScale) ? raw.imageScale : 1,
     calibration: raw.calibration ?? null,
     openings: Array.isArray(raw.openings) ? raw.openings : [],
+    furniture: Array.isArray(raw.furniture) ? raw.furniture : [],
     wallHeightM: Number.isFinite(raw.wallHeightM) ? raw.wallHeightM : 2.7,
     wallThicknessM: Number.isFinite(raw.wallThicknessM) ? raw.wallThicknessM : 0.12,
     layoutFormat: Number.isFinite(raw.layoutFormat) ? raw.layoutFormat : 1,
@@ -489,12 +491,22 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
         { statusCode: 409, code: "LAYOUT_FEATURES_MISSING" }
       );
     }
+    const storedFurniture = Array.isArray(stored?.furniture) ? stored.furniture.length : 0;
+    if (storedFurniture > 0 && !incomingFeatures.includes("furniture")) {
+      // 同理：旧前端不认识家具，保存会丢家具。
+      throw Object.assign(
+        new Error("当前客户端不支持家具数据，保存会丢失已有家具，请升级页面后重试"),
+        { statusCode: 409, code: "LAYOUT_FEATURES_MISSING" }
+      );
+    }
+    const declaredFurniture = incomingFeatures.includes("furniture")
+      || (Array.isArray(payload.furniture) && payload.furniture.length > 0);
     const layout = (() => {
       try {
         return validateLayout({
           ...payload,
-          features: [...new Set([...incomingFeatures, "openings"])],
-          layoutFormat: Math.max(2, Number.isFinite(payload.layoutFormat) ? Number(payload.layoutFormat) : 0)
+          features: [...new Set([...incomingFeatures, "openings", ...(declaredFurniture ? ["furniture"] : [])])],
+          layoutFormat: Math.max(declaredFurniture ? 3 : 2, Number.isFinite(payload.layoutFormat) ? Number(payload.layoutFormat) : 0)
         });
       } catch (error) {
         throw badRequest("INVALID_LAYOUT", error instanceof Error ? error.message : "布局数据无效");

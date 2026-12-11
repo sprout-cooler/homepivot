@@ -88,6 +88,11 @@ export interface WebGLSceneOptions {
   model: SceneModel;
   entities: Entity[];
   callbacks: WebGLSceneCallbacks;
+  /**
+   * 缩略预览模式：关闭泛光/阴影/环境贴图与指针交互，只保留基础渲染，
+   * 让 2D 编辑页右侧的小窗可以随编辑实时刷新而不抢 GPU。
+   */
+  preview?: boolean;
 }
 
 export interface WebGLSceneHandle {
@@ -179,6 +184,7 @@ function makeHaloTexture(color: string): THREE.CanvasTexture {
 
 export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   const { canvas, callbacks } = options;
+  const preview = options.preview === true;
   let model = options.model;
   let entities = options.entities;
   let entityMap = new Map(entities.map((entity) => [entity.id, entity]));
@@ -191,8 +197,8 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     antialias: false,
     powerPreference: "high-performance"
   });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.shadowMap.enabled = true;
+  renderer.setPixelRatio(preview ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  renderer.shadowMap.enabled = !preview;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -202,25 +208,33 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   scene.background = new THREE.Color(model.palette.background);
   const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 400);
 
-  // HDR 渲染目标 + 4x MSAA：泛光需要浮点缓冲，抗锯齿由 composer 承担。
-  const composerTarget = new THREE.WebGLRenderTarget(1, 1, {
-    type: THREE.HalfFloatType,
-    samples: 4
-  });
-  const composer = new EffectComposer(renderer, composerTarget);
-  composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.34, 0.5, 1.0);
-  composer.addPass(bloom);
-  composer.addPass(new OutputPass());
+  // 预览模式不需要泛光与浮点缓冲，直接走默认帧缓冲，省掉一整套后处理开销。
+  let composer: EffectComposer | null = null;
+  let bloom: UnrealBloomPass | null = null;
+  if (!preview) {
+    // HDR 渲染目标 + 4x MSAA：泛光需要浮点缓冲，抗锯齿由 composer 承担。
+    const composerTarget = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType,
+      samples: 4
+    });
+    composer = new EffectComposer(renderer, composerTarget);
+    composer.addPass(new RenderPass(scene, camera));
+    bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.34, 0.5, 1.0);
+    composer.addPass(bloom);
+    composer.addPass(new OutputPass());
+  }
 
-  // 程序化环境贴图给金属/玻璃一点层次，强度压低，避免冲淡夜间氛围。
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const environment = new RoomEnvironment();
-  const environmentMap = pmrem.fromScene(environment, 0.04).texture;
-  scene.environment = environmentMap;
-  scene.environmentIntensity = 0.22;
-  environment.dispose();
-  pmrem.dispose();
+  let environmentMap: THREE.Texture | null = null;
+  if (!preview) {
+    // 程序化环境贴图给金属/玻璃一点层次，强度压低，避免冲淡夜间氛围。
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const environment = new RoomEnvironment();
+    environmentMap = pmrem.fromScene(environment, 0.04).texture;
+    scene.environment = environmentMap;
+    scene.environmentIntensity = 0.22;
+    environment.dispose();
+    pmrem.dispose();
+  }
 
   const shellGroup = new THREE.Group();
   const furnitureGroup = new THREE.Group();
@@ -512,11 +526,22 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     });
   }
 
-  function addFurniture(piece: FurniturePiece, materials: Map<FurnitureMaterial, THREE.MeshStandardMaterial>): void {
-    let material = materials.get(piece.material);
-    if (!material) {
-      material = furnitureMaterial(piece.material);
-      materials.set(piece.material, material);
+  function addFurniture(
+    piece: FurniturePiece,
+    materials: Map<FurnitureMaterial, THREE.MeshStandardMaterial>,
+    colorOverride?: string
+  ): void {
+    let material: THREE.MeshStandardMaterial;
+    if (colorOverride) {
+      material = new THREE.MeshStandardMaterial({ color: colorOverride, roughness: 0.78, metalness: 0.02 });
+    } else {
+      const cached = materials.get(piece.material);
+      if (cached) {
+        material = cached;
+      } else {
+        material = furnitureMaterial(piece.material);
+        materials.set(piece.material, material);
+      }
     }
     const width = Math.max(0.02, piece.widthM);
     const depth = Math.max(0.02, piece.depthM);
@@ -552,10 +577,34 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   function buildFurnitureGroup(): void {
     disposeObject(furnitureGroup);
     furnitureGroup.clear();
-    const pieces = buildFurniture(model.rooms, model.metersPerPixel);
     const materials = new Map<FurnitureMaterial, THREE.MeshStandardMaterial>();
+    // 手动摆过家具的房间不再自动生成成套家具，避免两套家具叠在一起。
+    const manualRooms = new Set(
+      model.furniture
+        .map((item) => item.roomId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    );
+    const pieces = buildFurniture(
+      model.rooms.filter((room) => !manualRooms.has(room.id)),
+      model.metersPerPixel
+    );
     for (const piece of pieces) {
       addFurniture(piece, materials);
+    }
+    for (const item of model.furniture) {
+      addFurniture({
+        key: item.id,
+        roomId: item.roomId ?? "",
+        material: "wood",
+        x: item.x,
+        y: item.y,
+        widthM: item.widthM,
+        depthM: item.depthM,
+        heightM: item.heightM,
+        liftM: 0,
+        rotation: (item.rotationDeg * Math.PI) / 180,
+        round: 0.16
+      }, materials, item.color);
     }
   }
 
@@ -749,9 +798,11 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     fillLight.intensity = light ? 0.2 : 0.16;
     renderer.toneMappingExposure = light ? 0.86 : 1.06;
     scene.environmentIntensity = light ? 0.22 : 0.2;
-    bloom.strength = light ? 0.06 : 0.46;
-    bloom.radius = light ? 0.4 : 0.56;
-    bloom.threshold = light ? 1.05 : 1.0;
+    if (bloom) {
+      bloom.strength = light ? 0.06 : 0.46;
+      bloom.radius = light ? 0.4 : 0.56;
+      bloom.threshold = light ? 1.05 : 1.0;
+    }
   }
 
   function pickEntity(event: PointerEvent): string | null {
@@ -907,19 +958,21 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     distance = Math.min(120, Math.max(2.5, distance * Math.exp(event.deltaY * 0.001)));
   }
 
-  canvas.addEventListener("pointerdown", onPointerDown);
-  canvas.addEventListener("pointermove", onPointerMove);
-  canvas.addEventListener("pointerup", onPointerUp);
-  canvas.addEventListener("pointercancel", onPointerCancel);
-  canvas.addEventListener("wheel", onWheel, { passive: false });
+  if (!preview) {
+    canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("pointercancel", onPointerCancel);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+  }
 
   const resizeObserver = new ResizeObserver(() => {
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     if (width > 0 && height > 0) {
       renderer.setSize(width, height, false);
-      composer.setSize(width, height);
-      bloom.setSize(width, height);
+      composer?.setSize(width, height);
+      bloom?.setSize(width, height);
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
     }
@@ -945,6 +998,9 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   }
 
   function updateAnchor(now: number): void {
+    if (preview) {
+      return;
+    }
     if (now - lastAnchorAt < ANCHOR_INTERVAL) {
       return;
     }
@@ -995,7 +1051,11 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     easeLights(dt);
     updateAnchor(now);
     try {
-      composer.render();
+      if (composer) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
     } catch (error) {
       // 着色器/浮点纹理在个别移动端 GPU 上可能初始化失败，交给上层回退 SVG。
       disposed = true;
@@ -1067,8 +1127,8 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       disposeObject(deviceGroup);
       disposeObject(lightGroup);
       haloTexture.dispose();
-      environmentMap.dispose();
-      composer.dispose();
+      environmentMap?.dispose();
+      composer?.dispose();
       renderer.dispose();
     }
   };

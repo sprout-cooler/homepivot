@@ -14,7 +14,7 @@ import {
 } from "./layout-image.js";
 
 const BACKUP_FORMAT = "homepivot-backup";
-const BACKUP_FEATURES = ["polygon-rooms", "openings", "rule-multi-condition", "rule-time-trigger", "rule-toggle"] as const;
+const BACKUP_FEATURES = ["polygon-rooms", "openings", "furniture", "rule-multi-condition", "rule-time-trigger", "rule-toggle"] as const;
 
 function badRequest(code: string, message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400, code });

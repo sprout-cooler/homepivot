@@ -210,6 +210,57 @@ function sortFaces(faces: Plan3DFace[]): Plan3DFace[] {
   return faces.sort((left, right) => left.depth - right.depth || left.id.localeCompare(right.id));
 }
 
+/**
+ * 用户摆放的家具：按米制尺寸挤出成长方体，输出顶面与四个侧面。
+ * 与 WebGL 版本共用 SceneModel.furniture，低端设备回退 SVG 时家具不会消失。
+ */
+function furnitureFaces(model: ReturnType<typeof buildSceneModel>): Plan3DFace[] {
+  const faces: Plan3DFace[] = [];
+  const scale = model.unitScale > 0 ? model.unitScale : 0.02;
+  for (const item of model.furniture) {
+    const halfW = (item.widthM / scale) / 2;
+    const halfD = (item.depthM / scale) / 2;
+    const height = Math.max(1, item.heightM / scale);
+    const angle = (item.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const corner = (dx: number, dy: number, z: number): ScenePointZ => ({
+      x: item.x + dx * cos - dy * sin,
+      y: item.y + dx * sin + dy * cos,
+      z
+    });
+    const bottom = [
+      corner(-halfW, -halfD, 0),
+      corner(halfW, -halfD, 0),
+      corner(halfW, halfD, 0),
+      corner(-halfW, halfD, 0)
+    ];
+    const top = [
+      corner(-halfW, -halfD, height),
+      corner(halfW, -halfD, height),
+      corner(halfW, halfD, height),
+      corner(-halfW, halfD, height)
+    ];
+    const depth = planDepth(bottom);
+    faces.push({
+      id: `${item.id}-top`,
+      points: quadrilateral(top[0], top[1], top[2], top[3]),
+      className: "room-3d-furniture-top",
+      depth: depth + 0.003
+    });
+    for (let index = 0; index < 4; index += 1) {
+      const next = (index + 1) % 4;
+      faces.push({
+        id: `${item.id}-side-${index}`,
+        points: quadrilateral(bottom[index], bottom[next], top[next], top[index]),
+        className: "room-3d-furniture-side",
+        depth: depth + 0.002
+      });
+    }
+  }
+  return faces;
+}
+
 interface Bounds {
   minX: number;
   minY: number;
@@ -338,8 +389,11 @@ export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = 
     }
   }
 
-  sortFaces(faces);
+  for (const face of furnitureFaces(model)) {
+    faces.push(face);
+  }
 
+  sortFaces(faces);
   const labelMetrics = {
     width: Math.max(56, shortSide * 0.16),
     height: Math.max(13, shortSide * 0.026),
