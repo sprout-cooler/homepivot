@@ -11,8 +11,12 @@ set -u
 #   5. compose 镜像默认 tag   新包已解压到 target，可作为最后兜底
 #   6. target/package.json   runtime 包版本
 #
-# 数据目录位于 ${TRIM_PKGVAR}/homepivot，由 fnOS 跨版本保留；
-# 本脚本只会删除同名容器（docker rm -f），绝不删除或清空 TRIM_PKGVAR 下的数据。
+# 安全约束：
+#   - 目标镜像可用性检查与拉取都在删除旧容器之前完成；
+#   - 只有目标镜像准备就绪后才移除旧容器；
+#   - 升级任一步失败都用旧镜像 tag 回滚，回滚失败也绝不删除数据；
+#   - 已在目标版本时幂等退出，不触碰容器与数据；
+#   - 数据目录 ${TRIM_PKGVAR}/homepivot 在任何路径上都不删除、不递归清理。
 
 APP_NAME="${TRIM_APPNAME:-homepivot}"
 CONTAINER_NAME="homepivot-api"
@@ -69,6 +73,20 @@ compose_version() {
 package_version() {
   [ -f "${APP_DIR}/package.json" ] || return 0
   sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${APP_DIR}/package.json" | head -n 1 | tr -d '[:space:]\r'
+}
+
+container_running() {
+  "$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true
+}
+
+wait_container_running() {
+  for _ in $(seq 1 30); do
+    if container_running; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 MANIFEST_CANDIDATES=(
@@ -143,40 +161,154 @@ fi
 [ -d "$DATA_DIR" ] || fail "数据目录不存在：${DATA_DIR}（升级已中止，未删除任何数据）"
 [ -f "$COMPOSE_FILE" ] || fail "缺少 compose 文件：${COMPOSE_FILE}"
 
-log "开始升级 ${TRIM_OLD_APPVER:-?} -> ${VERSION}（来源：${VERSION_SOURCE}）；数据目录 ${DATA_DIR} 保持不动"
-
-# compose 中的 ${TRIM_APPDEST} / ${TRIM_PKGVAR} / ${APP_VERSION} 依赖这些环境变量。
-export TRIM_APPDEST="$APP_DIR"
-export TRIM_PKGVAR="$VAR_DIR"
-export APP_VERSION="$VERSION"
-
-if ! "$DOCKER" pull "${IMAGE_NAME}:${VERSION}" >> "$LOG_FILE" 2>&1; then
-  fail "拉取镜像 ${IMAGE_NAME}:${VERSION} 失败；旧容器与数据保持不动。请检查 fnOS 的 Docker 服务、镜像加速与网络代理"
-fi
-
-# 只移除容器，不删除任何数据卷。新容器会重新挂载 ${TRIM_PKGVAR}/homepivot。
-"$DOCKER" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
-
 if "$DOCKER" compose version >/dev/null 2>&1; then
   COMPOSE=("$DOCKER" compose)
 elif command -v docker-compose >/dev/null 2>&1; then
   COMPOSE=(docker-compose)
 else
-  fail "未找到 docker compose 或 docker-compose"
+  fail "未找到 docker compose 或 docker-compose；升级已中止，旧容器未改动"
+fi
+
+TARGET_IMAGE="${IMAGE_NAME}:${VERSION}"
+export TRIM_APPDEST="$APP_DIR"
+export TRIM_PKGVAR="$VAR_DIR"
+export APP_VERSION="$VERSION"
+
+# 捕获升级前现场，供幂等判断与失败回滚使用。
+HAD_OLD_CONTAINER=0
+CURRENT_IMAGE=""
+CURRENT_RUNNING="false"
+if "$DOCKER" inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+  HAD_OLD_CONTAINER=1
+  CURRENT_IMAGE="$("$DOCKER" inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+  if container_running; then
+    CURRENT_RUNNING="true"
+  fi
+fi
+
+log "升级前现场：容器存在=${HAD_OLD_CONTAINER} 镜像=${CURRENT_IMAGE:-<none>} 运行中=${CURRENT_RUNNING}"
+
+# 幂等：已经在目标版本时不触碰容器与数据，直接成功退出。
+if [ -n "$CURRENT_IMAGE" ]; then
+  case "$CURRENT_IMAGE" in
+    "$TARGET_IMAGE"|*"/homepivot:${VERSION}")
+      log "容器 ${CONTAINER_NAME} 已是目标版本 ${TARGET_IMAGE}，幂等退出，未执行删除或拉取"
+      echo "HomePivot 已是 ${VERSION}，无需重复升级" >&2
+      exit 0
+      ;;
+  esac
+fi
+
+OLD_VERSION="${TRIM_OLD_APPVER:-}"
+[ -n "$OLD_VERSION" ] || OLD_VERSION="$(state_value TRIM_OLD_APPVER)"
+if [ -z "$OLD_VERSION" ] && [ -n "$CURRENT_IMAGE" ]; then
+  case "$CURRENT_IMAGE" in
+    *:*) OLD_VERSION="${CURRENT_IMAGE##*:}" ;;
+  esac
+fi
+if [ -n "$OLD_VERSION" ]; then
+  OLD_IMAGE="${IMAGE_NAME}:${OLD_VERSION}"
+else
+  OLD_IMAGE="$CURRENT_IMAGE"
+fi
+
+log "升级 ${OLD_VERSION:-?} -> ${VERSION}（来源：${VERSION_SOURCE}）；旧镜像 ${OLD_IMAGE:-<unknown>}；数据目录 ${DATA_DIR} 保持不动"
+
+# 拉取前先检查目标镜像可用性；任何检查/拉取失败都发生在删除旧容器之前。
+TARGET_IMAGE_LOCAL=0
+if "$DOCKER" image inspect "$TARGET_IMAGE" >/dev/null 2>&1; then
+  TARGET_IMAGE_LOCAL=1
+  log "目标镜像已在本地：${TARGET_IMAGE}，跳过远程拉取"
+else
+  log "检查远程镜像可用性：${TARGET_IMAGE}"
+  if ! "$DOCKER" manifest inspect "$TARGET_IMAGE" >> "$LOG_FILE" 2>&1; then
+    log "远程 manifest 检查未通过（可能为 Docker 版本或网络原因），继续尝试拉取；旧容器仍保持运行"
+  fi
+  if ! "$DOCKER" pull "$TARGET_IMAGE" >> "$LOG_FILE" 2>&1; then
+    fail "拉取镜像 ${TARGET_IMAGE} 失败；旧容器 ${CONTAINER_NAME} 保持运行，数据目录 ${DATA_DIR} 未受影响，未执行删除"
+  fi
+fi
+
+if [ "$TARGET_IMAGE_LOCAL" != "1" ] && ! "$DOCKER" image inspect "$TARGET_IMAGE" >/dev/null 2>&1; then
+  fail "拉取后仍未找到本地镜像 ${TARGET_IMAGE}；旧容器保持运行，未执行删除"
+fi
+
+UPGRADE_STARTED=0
+
+rollback() {
+  reason="$1"
+  log "升级失败，开始回滚：${reason}"
+
+  if [ "$HAD_OLD_CONTAINER" != "1" ]; then
+    log "回滚失败：升级前没有旧容器可恢复"
+    return 1
+  fi
+  if [ -z "$OLD_VERSION" ]; then
+    log "回滚失败：无法确定旧版本号"
+    return 1
+  fi
+  if ! "$DOCKER" image inspect "$OLD_IMAGE" >/dev/null 2>&1; then
+    log "回滚失败：旧镜像 ${OLD_IMAGE} 不在本地，无法重新拉起旧容器"
+    return 1
+  fi
+
+  # 只删除本次升级可能残留的容器，不删除任何镜像卷或数据目录。
+  "$DOCKER" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
+
+  if ! APP_VERSION="$OLD_VERSION" "${COMPOSE[@]}" -f "$COMPOSE_FILE" --project-name homepivot up -d --remove-orphans >> "$LOG_FILE" 2>&1; then
+    log "回滚失败：使用旧镜像 ${OLD_IMAGE} 重建容器失败"
+    return 1
+  fi
+
+  if wait_container_running; then
+    if [ -d "$DATA_DIR" ]; then
+      log "回滚成功：已恢复 ${OLD_IMAGE}，容器 ${CONTAINER_NAME} 运行中，数据目录 ${DATA_DIR} 未改动"
+      return 0
+    fi
+    log "回滚失败：容器已恢复但数据目录 ${DATA_DIR} 不存在"
+    return 1
+  fi
+
+  log "回滚失败：旧版本容器未在 30 秒内进入运行状态"
+  return 1
+}
+
+fail_upgrade() {
+  local reason="$1"
+  log "升级失败：${reason}"
+
+  if [ "$UPGRADE_STARTED" = "1" ]; then
+    if rollback "$reason"; then
+      echo "[homepivot][upgrade] 升级失败：${reason}；已回滚到 ${OLD_VERSION}，服务已恢复，数据目录 ${DATA_DIR} 未受影响" >&2
+      exit 1
+    fi
+    echo "[homepivot][upgrade] 升级失败：${reason}；回滚失败，请查看 ${LOG_FILE}。数据目录 ${DATA_DIR} 未被删除" >&2
+    exit 2
+  fi
+
+  echo "[homepivot][upgrade] 升级失败：${reason}；旧容器与数据目录 ${DATA_DIR} 未受影响" >&2
+  exit 1
+}
+
+# 从这里开始才可能改动容器；之前任何失败都保持旧容器运行。
+UPGRADE_STARTED=1
+
+if ! "$DOCKER" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1; then
+  fail_upgrade "移除旧容器 ${CONTAINER_NAME} 失败"
 fi
 
 if ! "${COMPOSE[@]}" -f "$COMPOSE_FILE" --project-name homepivot up -d --remove-orphans >> "$LOG_FILE" 2>&1; then
-  fail "重建容器失败；数据目录 ${DATA_DIR} 未受影响，可查看 ${LOG_FILE}"
+  fail_upgrade "使用 ${TARGET_IMAGE} 重建容器失败"
 fi
 
-for _ in $(seq 1 30); do
-  if "$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true; then
-    [ -d "$DATA_DIR" ] || fail "升级后数据目录消失：${DATA_DIR}"
-    log "升级完成：${IMAGE_NAME}:${VERSION}（${TRIM_OLD_APPVER:-?} -> ${VERSION}），容器 ${CONTAINER_NAME} 已运行"
-    echo "HomePivot 已升级到 ${VERSION}，数据目录 ${DATA_DIR} 已保留" >&2
-    exit 0
-  fi
-  sleep 1
-done
+if ! wait_container_running; then
+  fail_upgrade "新容器 ${CONTAINER_NAME} 未在 30 秒内进入运行状态"
+fi
 
-fail "容器 ${CONTAINER_NAME} 未在 30 秒内进入运行状态；数据目录 ${DATA_DIR} 未受影响"
+if [ ! -d "$DATA_DIR" ]; then
+  fail_upgrade "升级后数据目录消失：${DATA_DIR}"
+fi
+
+log "升级完成：${TARGET_IMAGE}（${OLD_VERSION:-?} -> ${VERSION}），容器 ${CONTAINER_NAME} 已运行，数据目录 ${DATA_DIR} 已保留"
+echo "HomePivot 已升级到 ${VERSION}，数据目录 ${DATA_DIR} 已保留" >&2
+exit 0
