@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, LayoutCalibration, LayoutOpening, LayoutPoint, LayoutRoom, RuleCondition } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, LayoutOpening, LayoutPoint, LayoutRoom, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
 import {
   createLayoutCalibration,
   isSimplePolygon,
@@ -48,6 +48,265 @@ export function conditionMatches(entity: Entity | null, condition: RuleCondition
     case "neq": return entity.state !== String(condition.value);
     default: return false;
   }
+}
+
+/** 规则实际参与评估的条件列表，兼容旧版单条件与新多条件。 */
+export function effectiveRuleConditions(
+  rule: Pick<RuleDefinition, "condition" | "conditions" | "conditionGroups">
+): RuleCondition[] {
+  if (Array.isArray(rule.conditions) && rule.conditions.length > 0) {
+    return rule.conditions;
+  }
+  if (Array.isArray(rule.conditionGroups) && rule.conditionGroups.length > 0) {
+    return rule.conditionGroups.flatMap((group) => (Array.isArray(group.conditions) ? group.conditions : []));
+  }
+  return rule.condition && rule.condition.entityId ? [rule.condition] : [];
+}
+
+export const DEFAULT_LOCATION: LocationSettings = {
+  latitude: 0,
+  longitude: 0,
+  timezone: "Asia/Shanghai"
+};
+
+export function isValidTimeZone(timeZone: string): boolean {
+  if (typeof timeZone !== "string" || !timeZone.trim()) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 校验位置设置；经纬度越界或时区无效时抛错。 */
+export function validateLocationSettings(input: unknown): LocationSettings {
+  const value = (input ?? {}) as Partial<LocationSettings>;
+  const latitude = Number(value.latitude);
+  const longitude = Number(value.longitude);
+  const timezone = typeof value.timezone === "string" ? value.timezone.trim() : "";
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw new Error("纬度必须是 -90 到 90 之间的数字");
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw new Error("经度必须是 -180 到 180 之间的数字");
+  }
+  if (!isValidTimeZone(timezone)) {
+    throw new Error("时区必须是有效的 IANA 时区名，例如 Asia/Shanghai");
+  }
+  return { latitude, longitude, timezone };
+}
+
+export interface ZonedDateParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+/** 按 IANA 时区读取一个时刻的年月日时分秒。 */
+export function getZonedParts(date: Date, timeZone: string): ZonedDateParts {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  }).formatToParts(date);
+  const read = (type: string): number => Number(parts.find((part) => part.type === type)?.value ?? 0);
+  // 某些运行时在午夜返回 24 时，统一归一到 0 时。
+  const hour = read("hour") === 24 ? 0 : read("hour");
+  return {
+    year: read("year"),
+    month: read("month"),
+    day: read("day"),
+    hour,
+    minute: read("minute"),
+    second: read("second")
+  };
+}
+
+function timeZoneOffsetMs(date: Date, timeZone: string): number {
+  const parts = getZonedParts(date, timeZone);
+  const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
+}
+
+/** 把指定时区的本地时间换算为 UTC 时刻。 */
+export function zonedDateTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): Date {
+  const guess = Date.UTC(year, month - 1, day, hour, minute, 0);
+  // 用两次偏移修正夏令时切换边界。
+  const firstOffset = timeZoneOffsetMs(new Date(guess), timeZone);
+  const first = guess - firstOffset;
+  const secondOffset = timeZoneOffsetMs(new Date(first), timeZone);
+  return new Date(guess - secondOffset);
+}
+
+export function localDateKey(date: Date, timeZone: string): string {
+  const parts = getZonedParts(date, timeZone);
+  return `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
+}
+
+export function parseClockTime(value: string): { hour: number; minute: number } | null {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(value ?? "").trim());
+  if (!match) {
+    return null;
+  }
+  return { hour: Number(match[1]), minute: Number(match[2]) };
+}
+
+/** NOAA 简化算法：返回指定本地日期的日出/日落 UTC 小时（0–24），极昼/极夜返回 null。 */
+function sunUtcHours(
+  year: number,
+  month: number,
+  day: number,
+  latitude: number,
+  longitude: number,
+  event: "sunrise" | "sunset"
+): number | null {
+  const rad = Math.PI / 180;
+  const deg = (value: number): number => value / rad;
+  const startOfYear = Date.UTC(year, 0, 1);
+  const startOfDay = Date.UTC(year, month - 1, day);
+  const dayOfYear = Math.floor((startOfDay - startOfYear) / 86_400_000) + 1;
+  const lngHour = longitude / 15;
+  // 日出用 6 时、日落用 18 时作为初始近似。
+  const t = dayOfYear + (((event === "sunrise" ? 6 : 18) - lngHour) / 24);
+  const meanAnomaly = 0.9856 * t - 3.289;
+  let trueLongitude = meanAnomaly
+    + 1.916 * Math.sin(meanAnomaly * rad)
+    + 0.020 * Math.sin(2 * meanAnomaly * rad)
+    + 282.634;
+  trueLongitude = ((trueLongitude % 360) + 360) % 360;
+
+  let rightAscension = deg(Math.atan(0.91764 * Math.tan(trueLongitude * rad)));
+  rightAscension = ((rightAscension % 360) + 360) % 360;
+  const longitudeQuadrant = Math.floor(trueLongitude / 90) * 90;
+  const rightAscensionQuadrant = Math.floor(rightAscension / 90) * 90;
+  rightAscension = (rightAscension + (longitudeQuadrant - rightAscensionQuadrant)) / 15;
+
+  const sinDeclination = 0.39782 * Math.sin(trueLongitude * rad);
+  const cosDeclination = Math.cos(Math.asin(sinDeclination));
+  const cosHourAngle = (
+    Math.cos(90.833 * rad) - sinDeclination * Math.sin(latitude * rad)
+  ) / (cosDeclination * Math.cos(latitude * rad));
+  if (cosHourAngle > 1 || cosHourAngle < -1) {
+    return null;
+  }
+  let hourAngle = event === "sunrise"
+    ? 360 - deg(Math.acos(cosHourAngle))
+    : deg(Math.acos(cosHourAngle));
+  hourAngle /= 15;
+  const localMeanTime = hourAngle + rightAscension - 0.06571 * t - 6.622;
+  const utc = localMeanTime - lngHour;
+  return ((utc % 24) + 24) % 24;
+}
+
+/** 计算某个本地日期在指定位置的日出/日落时刻（UTC）。 */
+export function computeSunInstant(
+  date: Date,
+  location: LocationSettings,
+  event: "sunrise" | "sunset"
+): Date | null {
+  if (!isValidTimeZone(location.timezone)) {
+    return null;
+  }
+  const parts = getZonedParts(date, location.timezone);
+  const utcHours = sunUtcHours(parts.year, parts.month, parts.day, location.latitude, location.longitude, event);
+  if (utcHours === null) {
+    return null;
+  }
+  const startOfDayUtc = Date.UTC(parts.year, parts.month - 1, parts.day);
+  // NOAA 结果对应 UTC 日期；跨时区时同一本地日期的日出可能落在 UTC 前一天。
+  // 在前后一天里找出本地日期与目标一致的那个时刻。
+  for (const dayOffset of [-1, 0, 1]) {
+    const candidate = new Date(startOfDayUtc + dayOffset * 86_400_000 + Math.round(utcHours * 3_600_000));
+    const local = getZonedParts(candidate, location.timezone);
+    if (local.year === parts.year && local.month === parts.month && local.day === parts.day) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/** 计算时间触发在 `now` 所属本地日期的目标时刻。 */
+export function computeTimeTriggerInstant(
+  trigger: RuleTimeTrigger,
+  now: Date,
+  location: LocationSettings
+): Date | null {
+  if (!trigger || !isValidTimeZone(location.timezone)) {
+    return null;
+  }
+  if (trigger.kind === "clock") {
+    const clock = parseClockTime(trigger.at);
+    if (!clock) {
+      return null;
+    }
+    const parts = getZonedParts(now, location.timezone);
+    return zonedDateTimeToUtc(parts.year, parts.month, parts.day, clock.hour, clock.minute, location.timezone);
+  }
+  if (trigger.kind === "sun") {
+    if (trigger.at !== "sunrise" && trigger.at !== "sunset") {
+      return null;
+    }
+    const base = computeSunInstant(now, location, trigger.at);
+    if (!base) {
+      return null;
+    }
+    const offset = Number.isFinite(trigger.offsetMinutes) ? Number(trigger.offsetMinutes) : 0;
+    return new Date(base.getTime() + offset * 60_000);
+  }
+  return null;
+}
+
+export const TIME_TRIGGER_FIRE_WINDOW_MS = 60 * 60 * 1000;
+
+/**
+ * 判断时间触发在当前时刻是否到期。
+ * 允许 60 分钟补触发窗口，避免调度器短暂停摆后漏掉当天任务；
+ * slot 由本地日期 + 触发配置组成，用于保证同一天只记录一次。
+ */
+export function timeTriggerDue(
+  trigger: RuleTimeTrigger,
+  now: Date,
+  location: LocationSettings,
+  windowMs = TIME_TRIGGER_FIRE_WINDOW_MS
+): { due: boolean; target: Date | null; slot: string | null } {
+  const target = computeTimeTriggerInstant(trigger, now, location);
+  if (!target) {
+    return { due: false, target: null, slot: null };
+  }
+  const slot = `${localDateKey(now, location.timezone)}|${trigger.kind}|${trigger.at}|${trigger.offsetMinutes ?? 0}`;
+  const delta = now.getTime() - target.getTime();
+  return { due: delta >= 0 && delta <= windowMs, target, slot };
+}
+
+/** 人类可读的时间触发描述，用于运行记录与界面。 */
+export function describeTimeTrigger(trigger: RuleTimeTrigger): string {
+  if (trigger.kind === "clock") {
+    return `每天 ${trigger.at}`;
+  }
+  const event = trigger.at === "sunset" ? "日落" : "日出";
+  const offset = Number(trigger.offsetMinutes ?? 0);
+  if (offset === 0) {
+    return event;
+  }
+  return `${event}${offset > 0 ? "后" : "前"} ${Math.abs(offset)} 分钟`;
 }
 
 function attributeMatches(actual: unknown, expected: unknown): boolean {

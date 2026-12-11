@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { roomAreaSquareMeters } from "@homepivot/shared";
-import { conditionMatches, hashPassword, validateCalibration, validateLayout, verifyPassword } from "../src/index";
+import {
+  computeSunInstant,
+  computeTimeTriggerInstant,
+  conditionMatches,
+  effectiveRuleConditions,
+  hashPassword,
+  localDateKey,
+  timeTriggerDue,
+  validateCalibration,
+  validateLayout,
+  validateLocationSettings,
+  verifyPassword
+} from "../src/index";
 
 describe("领域规则", () => {
   it("密码摘要可以验证原生密码", () => {
@@ -179,5 +191,71 @@ describe("领域规则", () => {
       rooms: [{ id: "room-1", name: "越界", x: 900, y: 0, width: 200, height: 100 }],
       devices: []
     })).toThrow("超出画布范围");
+  });
+});
+
+describe("规则多条件与时间触发", () => {
+  it("旧规则单条件自动视为一个条件，新规则优先使用 conditions", () => {
+    const legacy = {
+      condition: { entityId: "light.living", operator: "eq" as const, value: "on" }
+    };
+    expect(effectiveRuleConditions(legacy)).toHaveLength(1);
+    const multi = {
+      condition: { entityId: "light.living", operator: "eq" as const, value: "on" },
+      conditions: [
+        { entityId: "light.living", operator: "eq" as const, value: "on" },
+        { entityId: "fan.bedroom", operator: "eq" as const, value: "on" }
+      ]
+    };
+    expect(effectiveRuleConditions(multi)).toHaveLength(2);
+  });
+
+  it("固定时间按指定时区换算，不依赖运行进程时区", () => {
+    const newYork = validateLocationSettings({ latitude: 40.71, longitude: -74.01, timezone: "America/New_York" });
+    const now = new Date("2026-12-11T13:00:00.000Z"); // 纽约本地 08:00（EST）
+    const target = computeTimeTriggerInstant({ kind: "clock", at: "07:30" }, now, newYork);
+    expect(target?.toISOString()).toBe("2026-12-11T12:30:00.000Z");
+    expect(localDateKey(now, newYork.timezone)).toBe("2026-12-11");
+
+    const shanghai = validateLocationSettings({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" });
+    const targetShanghai = computeTimeTriggerInstant(
+      { kind: "clock", at: "07:30" },
+      new Date("2026-12-10T23:00:00.000Z"),
+      shanghai
+    );
+    expect(targetShanghai?.toISOString()).toBe("2026-12-10T23:30:00.000Z");
+  });
+
+  it("日出日落计算带偏移，并在到期窗口内只判定一次", () => {
+    const shanghai = validateLocationSettings({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" });
+    const sunrise = computeSunInstant(new Date("2026-12-11T12:00:00+08:00"), shanghai, "sunrise");
+    expect(sunrise).not.toBeNull();
+    const local = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).format(sunrise as Date);
+    expect(local.startsWith("2026-12-11")).toBe(true);
+
+    const trigger = { kind: "sun" as const, at: "sunrise", offsetMinutes: 30 };
+    const target = computeTimeTriggerInstant(trigger, new Date("2026-12-11T12:00:00+08:00"), shanghai);
+    expect(target).not.toBeNull();
+    const due = timeTriggerDue(trigger, new Date((target as Date).getTime() + 30_000), shanghai);
+    expect(due.due).toBe(true);
+    expect(due.slot).toContain("2026-12-11");
+    const tooLate = timeTriggerDue(trigger, new Date((target as Date).getTime() + 2 * 60 * 60 * 1000), shanghai);
+    expect(tooLate.due).toBe(false);
+  });
+
+  it("位置设置拒绝越界经纬度与无效时区", () => {
+    expect(() => validateLocationSettings({ latitude: 91, longitude: 0, timezone: "Asia/Shanghai" })).toThrow("纬度");
+    expect(() => validateLocationSettings({ latitude: 0, longitude: 181, timezone: "Asia/Shanghai" })).toThrow("经度");
+    expect(() => validateLocationSettings({ latitude: 0, longitude: 0, timezone: "Mars/Base" })).toThrow("时区");
+    expect(validateLocationSettings({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" }))
+      .toEqual({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" });
   });
 });

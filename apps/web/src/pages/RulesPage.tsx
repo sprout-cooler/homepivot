@@ -12,21 +12,35 @@ import {
 } from "../components/ui";
 
 interface Entity { id: string; name: string; domain: string }
+interface RuleCondition { entityId: string; operator: string; value: string | number }
+interface RuleTimeTrigger { kind: "clock" | "sun"; at: string; offsetMinutes?: number }
 interface Rule {
   id: string;
   name: string;
-  condition: { entityId: string; operator: string; value: string | number };
+  condition: RuleCondition;
+  conditions?: RuleCondition[];
+  triggerType?: "state" | "time";
+  timeTrigger?: RuleTimeTrigger | null;
   action: { entityId: string; service: string; params: Record<string, unknown> };
   mode: "suggest" | "auto";
   enabled: boolean;
   grantedBy: string | null;
 }
-interface RuleRun { id: string; ruleId: string; status: string; detail: string; createdAt?: string }
+interface RuleRun {
+  id: string;
+  ruleId: string;
+  status: string;
+  detail: string;
+  trigger?: "state" | "time";
+  matchedConditions?: RuleCondition[];
+  createdAt?: string;
+}
 interface DraftRule {
   name: string;
   condition: { entityId: string; operator: string; value: string | number };
   action: { entityId: string; service: string; params: Record<string, unknown> };
 }
+interface FormCondition { entityId: string; operator: string; value: string }
 
 const operatorLabels: Record<string, string> = {
   eq: "等于",
@@ -39,24 +53,52 @@ const runLabels: Record<string, string> = {
   suggested: "已建议",
   executed: "已执行",
   blocked: "已阻止",
-  error: "执行异常"
+  error: "执行异常",
+  skipped: "已跳过"
 };
 
 const runTones: Record<string, Tone> = {
   suggested: "accent",
   executed: "ok",
   blocked: "danger",
-  error: "danger"
+  error: "danger",
+  skipped: "muted"
 };
+
+function timeTriggerLabel(rule: Rule): string {
+  const trigger = rule.timeTrigger;
+  if (rule.triggerType !== "time" || !trigger) {
+    return "";
+  }
+  if (trigger.kind === "clock") {
+    return `每天 ${trigger.at}`;
+  }
+  const event = trigger.at === "sunset" ? "日落" : "日出";
+  const offset = Number(trigger.offsetMinutes ?? 0);
+  if (offset === 0) {
+    return event;
+  }
+  return `${event}${offset > 0 ? "后" : "前"} ${Math.abs(offset)} 分钟`;
+}
+
+function ruleConditionList(rule: Rule): RuleCondition[] {
+  if (rule.conditions && rule.conditions.length > 0) {
+    return rule.conditions;
+  }
+  return rule.condition?.entityId ? [rule.condition] : [];
+}
 
 export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const [entities, setEntities] = useState<Entity[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [runs, setRuns] = useState<RuleRun[]>([]);
   const [name, setName] = useState("");
-  const [conditionId, setConditionId] = useState("");
-  const [operator, setOperator] = useState("eq");
-  const [value, setValue] = useState("on");
+  const [conditions, setConditions] = useState<FormCondition[]>([{ entityId: "", operator: "eq", value: "on" }]);
+  const [triggerType, setTriggerType] = useState<"state" | "time">("state");
+  const [timeKind, setTimeKind] = useState<"clock" | "sun">("clock");
+  const [clockAt, setClockAt] = useState("07:30");
+  const [sunEvent, setSunEvent] = useState<"sunrise" | "sunset">("sunrise");
+  const [offsetMinutes, setOffsetMinutes] = useState("0");
   const [actionId, setActionId] = useState("");
   const [service, setService] = useState("light.turn_on");
   const [params, setParams] = useState("{}");
@@ -79,8 +121,10 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
       setEntities(e);
       setRules(r);
       setRuns(runList);
-      setConditionId(e[0]?.id ?? "");
-      setActionId(e[0]?.id ?? "");
+      setConditions((current) => current.map((row, index) => (
+        index === 0 && !row.entityId ? { ...row, entityId: e[0]?.id ?? "" } : row
+      )));
+      setActionId((current) => current || e[0]?.id || "");
       if (isAdmin) {
         try {
           const ai = await api<{ configured: boolean }>("/settings/ai");
@@ -108,6 +152,8 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
           ruleId: String(event.ruleId ?? ""),
           status: String(event.status ?? "suggested") as RuleRun["status"],
           detail: String(event.detail ?? ""),
+          trigger: event.trigger === "time" ? "time" : "state",
+          matchedConditions: Array.isArray(event.matchedConditions) ? event.matchedConditions as RuleCondition[] : [],
           createdAt: new Date().toISOString()
         };
         setRuns((current) => [run, ...current].slice(0, 100));
@@ -120,19 +166,59 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   }, [client, load]);
 
   async function create() {
+    const usable = conditions.filter((item) => item.entityId);
+    if (usable.length === 0) {
+      setMessage("请至少填写一个触发条件");
+      return;
+    }
+    const problem = usable.find((item) => !String(item.value).trim());
+    if (problem) {
+      setMessage("比较值不能为空");
+      return;
+    }
     try {
       await api("/rules", {
         method: "POST",
         body: JSON.stringify({
           name: name || "未命名规则",
-          condition: { entityId: conditionId, operator, value: Number.isNaN(Number(value)) ? value : Number(value) },
+          conditions: usable.map((item) => ({
+            entityId: item.entityId,
+            operator: item.operator,
+            value: Number.isNaN(Number(item.value)) ? item.value : Number(item.value)
+          })),
+          triggerType,
+          timeTrigger: triggerType === "time"
+            ? {
+              kind: timeKind,
+              at: timeKind === "clock" ? clockAt : sunEvent,
+              offsetMinutes: timeKind === "sun" ? Number(offsetMinutes) || 0 : 0
+            }
+            : null,
           action: { entityId: actionId, service, params: JSON.parse(params) }
         })
       });
-      setMessage("规则已创建，默认仅建议");
+      setMessage(triggerType === "time" ? "时间触发规则已创建，默认仅建议" : "规则已创建，默认仅建议");
       await load();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "创建失败");
+    }
+  }
+
+  function updateCondition(index: number, patch: Partial<FormCondition>) {
+    setConditions((current) => current.map((row, rowIndex) => (
+      rowIndex === index ? { ...row, ...patch } : row
+    )));
+  }
+
+  async function toggleEnabled(rule: Rule) {
+    try {
+      await api(`/rules/${rule.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: !rule.enabled })
+      });
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "切换规则状态失败");
     }
   }
 
@@ -399,28 +485,93 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                 <span>规则名称</span>
                 <input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：回家自动开灯" />
               </label>
-              <div className="field-row">
-                <label className="field">
-                  <span>触发实体</span>
-                  <select value={conditionId} onChange={(event) => setConditionId(event.target.value)}>
-                    {entities.length === 0 && <option value="">暂无实体</option>}
-                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
-                  </select>
-                </label>
-                <label className="field">
-                  <span>条件</span>
-                  <select value={operator} onChange={(event) => setOperator(event.target.value)}>
-                    <option value="eq">等于</option>
-                    <option value="neq">不等于</option>
-                    <option value="gt">大于</option>
-                    <option value="lt">小于</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>比较值</span>
-                  <input value={value} onChange={(event) => setValue(event.target.value)} />
-                </label>
+
+              <label className="field">
+                <span>触发方式</span>
+                <select value={triggerType} onChange={(event) => setTriggerType(event.target.value as "state" | "time")}>
+                  <option value="state">实体状态变化</option>
+                  <option value="time">定时 / 日出日落</option>
+                </select>
+              </label>
+
+              {triggerType === "time" && (
+                <div className="field-row">
+                  <label className="field">
+                    <span>时间类型</span>
+                    <select value={timeKind} onChange={(event) => setTimeKind(event.target.value as "clock" | "sun")}>
+                      <option value="clock">每天固定时间</option>
+                      <option value="sun">日出 / 日落</option>
+                    </select>
+                  </label>
+                  {timeKind === "clock" ? (
+                    <label className="field">
+                      <span>时间</span>
+                      <input type="time" value={clockAt} onChange={(event) => setClockAt(event.target.value)} />
+                    </label>
+                  ) : (
+                    <>
+                      <label className="field">
+                        <span>事件</span>
+                        <select value={sunEvent} onChange={(event) => setSunEvent(event.target.value as "sunrise" | "sunset")}>
+                          <option value="sunrise">日出</option>
+                          <option value="sunset">日落</option>
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>偏移（分钟）</span>
+                        <input value={offsetMinutes} onChange={(event) => setOffsetMinutes(event.target.value)} placeholder="0，负数表示提前" />
+                      </label>
+                    </>
+                  )}
+                </div>
+              )}
+
+              <div className="field">
+                <span>触发条件（全部满足）</span>
+                {conditions.map((condition, index) => (
+                  <div className="field-row" key={`condition-${index}`}>
+                    <label className="field">
+                      <span>实体</span>
+                      <select
+                        value={condition.entityId}
+                        onChange={(event) => updateCondition(index, { entityId: event.target.value })}
+                      >
+                        {entities.length === 0 && <option value="">暂无实体</option>}
+                        {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span>条件</span>
+                      <select value={condition.operator} onChange={(event) => updateCondition(index, { operator: event.target.value })}>
+                        <option value="eq">等于</option>
+                        <option value="neq">不等于</option>
+                        <option value="gt">大于</option>
+                        <option value="lt">小于</option>
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span>比较值</span>
+                      <input value={condition.value} onChange={(event) => updateCondition(index, { value: event.target.value })} />
+                    </label>
+                    <button
+                      className="btn ghost small"
+                      type="button"
+                      disabled={conditions.length <= 1}
+                      onClick={() => setConditions((current) => current.filter((_, rowIndex) => rowIndex !== index))}
+                    >
+                      删除
+                    </button>
+                  </div>
+                ))}
+                <button
+                  className="btn ghost small"
+                  type="button"
+                  onClick={() => setConditions((current) => [...current, { entityId: entities[0]?.id ?? "", operator: "eq", value: "on" }])}
+                >
+                  添加条件
+                </button>
               </div>
+
               <div className="field-row">
                 <label className="field">
                   <span>执行实体</span>
@@ -462,45 +613,57 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
             />
           ) : (
             <div className="rule-list">
-              {rules.map((rule) => (
-                <article className="rule-card" key={rule.id}>
-                  <div className="rule-head">
-                    <div className="rule-title">
-                      <h3>{rule.name}</h3>
-                      <StatusChip tone={rule.grantedBy ? "ok" : "muted"}>
-                        {rule.grantedBy ? `自动执行 · ${rule.grantedBy}` : "仅建议"}
-                      </StatusChip>
-                    </div>
-                    {isAdmin && (
-                      <div className="rule-actions">
-                        {!rule.grantedBy && (
-                          <button className="btn ghost small" onClick={() => void grant(rule.id)}>
-                            授权自动执行
-                          </button>
-                        )}
-                        <button className="btn danger small" onClick={() => void remove(rule.id)}>
-                          删除
-                        </button>
+              {rules.map((rule) => {
+                const list = ruleConditionList(rule);
+                const triggerText = timeTriggerLabel(rule);
+                return (
+                  <article className={rule.enabled ? "rule-card" : "rule-card disabled"} key={rule.id}>
+                    <div className="rule-head">
+                      <div className="rule-title">
+                        <h3>{rule.name}</h3>
+                        <StatusChip tone={rule.enabled ? (rule.grantedBy ? "ok" : "muted") : "warn"}>
+                          {rule.enabled ? (rule.grantedBy ? `自动执行 · ${rule.grantedBy}` : "仅建议") : "已停用"}
+                        </StatusChip>
+                        {triggerText && <StatusChip tone="accent">{triggerText}</StatusChip>}
                       </div>
-                    )}
-                  </div>
-                  <div className="rule-flow">
-                    <div className="flow-node">
-                      <span className="flow-label">当</span>
-                      <strong>{entityName(rule.condition.entityId)}</strong>
-                      <span className="flow-detail">
-                        {operatorLabels[rule.condition.operator] ?? rule.condition.operator} {String(rule.condition.value)}
-                      </span>
+                      {isAdmin && (
+                        <div className="rule-actions">
+                          <button className="btn ghost small" onClick={() => void toggleEnabled(rule)}>
+                            {rule.enabled ? "停用" : "启用"}
+                          </button>
+                          {rule.enabled && !rule.grantedBy && (
+                            <button className="btn ghost small" onClick={() => void grant(rule.id)}>
+                              授权自动执行
+                            </button>
+                          )}
+                          <button className="btn danger small" onClick={() => void remove(rule.id)}>
+                            删除
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <span className="flow-arrow" aria-hidden="true">→</span>
-                    <div className="flow-node accent">
-                      <span className="flow-label">则</span>
-                      <strong>{rule.action.service}</strong>
-                      <span className="flow-detail">作用于 {entityName(rule.action.entityId)}</span>
+                    <div className="rule-flow">
+                      <div className="flow-node">
+                        <span className="flow-label">{triggerText ? "定时" : "当"}</span>
+                        <strong>{triggerText || (list.length > 1 ? `${list.length} 个条件` : entityName(list[0]?.entityId ?? ""))}</strong>
+                        <span className="flow-detail">
+                          {list.length > 0
+                            ? list.map((condition) => (
+                              `${entityName(condition.entityId)} ${operatorLabels[condition.operator] ?? condition.operator} ${String(condition.value)}`
+                            )).join(" 且 ")
+                            : "未配置条件"}
+                        </span>
+                      </div>
+                      <span className="flow-arrow" aria-hidden="true">→</span>
+                      <div className="flow-node accent">
+                        <span className="flow-label">则</span>
+                        <strong>{rule.action.service}</strong>
+                        <span className="flow-detail">作用于 {entityName(rule.action.entityId)}</span>
+                      </div>
                     </div>
-                  </div>
-                </article>
-              ))}
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>
@@ -527,9 +690,17 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                     <div className="timeline-head">
                       <strong>{ruleName(run.ruleId)}</strong>
                       <StatusChip tone={tone}>{runLabels[run.status] ?? run.status}</StatusChip>
+                      {run.trigger === "time" && <StatusChip tone="accent">定时触发</StatusChip>}
                       {run.createdAt && <time className="muted small">{formatTime(run.createdAt)}</time>}
                     </div>
                     <p>{run.detail || "无详细信息"}</p>
+                    {run.matchedConditions && run.matchedConditions.length > 0 && (
+                      <p className="muted small">
+                        命中：{run.matchedConditions.map((condition) => (
+                          `${entityName(condition.entityId)} ${operatorLabels[condition.operator] ?? condition.operator} ${String(condition.value)}`
+                        )).join(" 且 ")}
+                      </p>
+                    )}
                   </div>
                 </li>
               );

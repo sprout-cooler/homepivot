@@ -6,7 +6,7 @@ const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
 
 /** 当前数据库 schema 版本。每次新增迁移时 +1，并同步导出到备份文件。 */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 interface Migration {
   version: number;
@@ -136,6 +136,40 @@ const MIGRATIONS: Migration[] = [
       // 布局几何保存在 layouts.data JSON 中，无需改表。
       // 这里递增版本号，作为备份格式门禁：0.2.7 之前的版本会拒绝导入 schemaVersion=3 的备份，
       // 避免旧前端把自由形状房间按外接矩形显示。
+    }
+  },
+  {
+    version: 4,
+    name: "rule-multi-condition-and-time-trigger",
+    up: (db) => {
+      // 旧库的 rules 只有 condition 单条件列；新列全部可空或有默认值，
+      // 读取端在缺失时回退到 condition，保证旧规则行为不变。
+      if (!columnExists(db, "rules", "conditions")) {
+        db.exec("ALTER TABLE rules ADD COLUMN conditions TEXT;");
+      }
+      if (!columnExists(db, "rules", "condition_groups")) {
+        db.exec("ALTER TABLE rules ADD COLUMN condition_groups TEXT;");
+      }
+      if (!columnExists(db, "rules", "trigger_type")) {
+        db.exec("ALTER TABLE rules ADD COLUMN trigger_type TEXT NOT NULL DEFAULT 'state';");
+      }
+      if (!columnExists(db, "rules", "time_trigger")) {
+        db.exec("ALTER TABLE rules ADD COLUMN time_trigger TEXT;");
+      }
+      if (!columnExists(db, "rule_runs", "trigger")) {
+        db.exec("ALTER TABLE rule_runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'state';");
+      }
+      if (!columnExists(db, "rule_runs", "matched_conditions")) {
+        db.exec("ALTER TABLE rule_runs ADD COLUMN matched_conditions TEXT;");
+      }
+      if (!columnExists(db, "rule_runs", "slot")) {
+        db.exec("ALTER TABLE rule_runs ADD COLUMN slot TEXT;");
+      }
+      // 同一规则同一天同一时间槽只允许一条记录，防止调度器重启后重复触发。
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_rule_runs_slot
+        ON rule_runs(rule_id, slot) WHERE slot IS NOT NULL;
+      `);
     }
   }
 ];

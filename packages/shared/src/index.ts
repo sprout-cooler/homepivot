@@ -1270,10 +1270,33 @@ export function resolveOpenings(
   return { resolved, unattached };
 }
 
+export type RuleOperator = "eq" | "neq" | "gt" | "lt";
+
 export interface RuleCondition {
   entityId: string;
-  operator: "eq" | "neq" | "gt" | "lt";
+  operator: RuleOperator;
   value: string | number;
+}
+
+/** 条件分组：当前只支持顶层 AND，logic 预留给后续 OR 组合。 */
+export interface RuleConditionGroup {
+  logic: "and" | "or";
+  conditions: RuleCondition[];
+}
+
+export type RuleTriggerType = "state" | "time";
+export type RuleTimeKind = "clock" | "sun";
+export type RuleSunEvent = "sunrise" | "sunset";
+
+/**
+ * 时间触发配置。
+ * clock：每天固定本地时间，at 为 HH:MM。
+ * sun：日出/日落，at 为 sunrise/sunset，offsetMinutes 为前后偏移（可为负）。
+ */
+export interface RuleTimeTrigger {
+  kind: RuleTimeKind;
+  at: string;
+  offsetMinutes?: number;
 }
 
 export interface RuleAction {
@@ -1285,7 +1308,18 @@ export interface RuleAction {
 export interface RuleDefinition {
   id: string;
   name: string;
+  /**
+   * 兼容字段：旧规则只有单条件，始终保存第一个条件。
+   * 新规则同时写入 conditions，评估顺序为 conditions > conditionGroups > condition。
+   */
   condition: RuleCondition;
+  /** 多条件（AND）；缺省时回退到 condition。 */
+  conditions?: RuleCondition[];
+  /** 预留的组合条件结构，供后续 OR 使用；当前评估按其中条件全部满足处理。 */
+  conditionGroups?: RuleConditionGroup[];
+  /** 触发方式：state 为实体状态变化，time 为定时/日出日落。 */
+  triggerType?: RuleTriggerType;
+  timeTrigger?: RuleTimeTrigger | null;
   action: RuleAction;
   mode: "suggest" | "auto";
   enabled: boolean;
@@ -1293,11 +1327,17 @@ export interface RuleDefinition {
   createdAt: string;
 }
 
+export type RuleRunStatus = "suggested" | "executed" | "blocked" | "error" | "skipped";
+
 export interface RuleRun {
   id: string;
   ruleId: string;
-  status: "suggested" | "executed" | "blocked" | "error";
+  status: RuleRunStatus;
   detail: string;
+  /** 本次评估由实体状态变化还是时间触发引起。 */
+  trigger?: RuleTriggerType;
+  /** 本次评估中实际命中的条件，便于追溯多条件规则。 */
+  matchedConditions?: RuleCondition[];
   createdAt: string;
 }
 
@@ -1321,6 +1361,17 @@ export interface PublicHaSettings {
   url: string;
   mode: "live" | "mock";
   allowedTargets: string[];
+  configured: boolean;
+}
+
+/** 日出日落触发所需的本地位置；timezone 为 IANA 时区名。 */
+export interface LocationSettings {
+  latitude: number;
+  longitude: number;
+  timezone: string;
+}
+
+export interface PublicLocationSettings extends LocationSettings {
   configured: boolean;
 }
 
@@ -1360,6 +1411,8 @@ export interface BackupBundle {
   createdAt: string;
   data: {
     settings: HaSettings;
+    /** 0.4.0 起导出；旧备份没有该字段时导入端按默认位置处理。 */
+    location?: LocationSettings;
     users: BackupUser[];
     layouts: FloorLayout[];
     rules: RuleDefinition[];

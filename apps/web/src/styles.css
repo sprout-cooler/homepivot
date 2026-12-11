@@ -1874,6 +1874,11 @@ code {
   background: var(--surface-2);
 }
 
+.rule-card.disabled {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
 .rule-head {
   display: flex;
   flex-wrap: wrap;

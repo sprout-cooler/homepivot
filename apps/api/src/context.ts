@@ -2,8 +2,28 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Store } from "@homepivot/storage";
 import { HaClient, actionDescriptor } from "@homepivot/ha-client";
-import { conditionMatches, newToken, readBackMatches } from "@homepivot/domain";
-import type { AiSettings, CommandTicket, Entity, HaSettings, RuleDefinition } from "@homepivot/shared";
+import {
+  conditionMatches,
+  DEFAULT_LOCATION,
+  describeTimeTrigger,
+  effectiveRuleConditions,
+  newToken,
+  readBackMatches,
+  timeTriggerDue,
+  validateLocationSettings
+} from "@homepivot/domain";
+import type {
+  AiSettings,
+  CommandTicket,
+  Entity,
+  HaSettings,
+  LocationSettings,
+  RuleCondition,
+  RuleDefinition,
+  RuleRunStatus,
+  RuleTriggerType
+} from "@homepivot/shared";
+import { ruleFromRow } from "./rules.js";
 
 export interface AppOptions {
   dataDir: string;
@@ -20,10 +40,13 @@ export interface AppContext {
   saveSettings(patch: Partial<HaSettings>): HaSettings;
   aiSettings(): AiSettings;
   saveAiSettings(patch: Partial<AiSettings>): AiSettings;
+  locationSettings(): LocationSettings;
+  saveLocationSettings(patch: Partial<LocationSettings>): LocationSettings;
   syncEntities(): Promise<Entity[]>;
   upsertEntity(entity: Entity, source: string): void;
   executeCommand(input: { entityId: string; action: string; params: Record<string, unknown>; actor: string }): Promise<CommandTicket>;
   evaluateRules(entity: Entity): Promise<void>;
+  evaluateTimeRules(now?: Date): Promise<void>;
   broadcast(payload: unknown): void;
   addSocket(socket: unknown): void;
   removeSocket(socket: unknown): void;
@@ -45,6 +68,100 @@ function parseJson<T>(value: unknown, fallback: T): T {
   }
 }
 
+function readEntity(store: Store, id: string): Entity | null {
+  const row = store.db.prepare("SELECT * FROM entities WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  if (!row) {
+    return null;
+  }
+  return {
+    id: String(row.id),
+    domain: String(row.domain),
+    name: String(row.name),
+    area: row.area ? String(row.area) : null,
+    state: String(row.state),
+    attributes: parseJson(row.attributes, {}),
+    updatedAt: String(row.updated_at)
+  };
+}
+
+const OPERATOR_LABELS: Record<RuleCondition["operator"], string> = {
+  eq: "等于",
+  neq: "不等于",
+  gt: "大于",
+  lt: "小于"
+};
+
+function describeCondition(condition: RuleCondition): string {
+  return `${condition.entityId} ${OPERATOR_LABELS[condition.operator] ?? condition.operator} ${String(condition.value)}`;
+}
+
+function describeMatched(matched: RuleCondition[]): string {
+  return matched.length > 0
+    ? `命中条件：${matched.map(describeCondition).join("；")}`
+    : "无实体条件";
+}
+
+async function recordRuleRun(
+  context: AppContext,
+  rule: RuleDefinition,
+  input: {
+    trigger: RuleTriggerType;
+    matched: RuleCondition[];
+    slot?: string | null;
+    note?: string;
+  }
+): Promise<void> {
+  if (input.slot) {
+    const existing = context.store.db.prepare("SELECT id FROM rule_runs WHERE rule_id = ? AND slot = ?")
+      .get(rule.id, input.slot);
+    if (existing) {
+      return;
+    }
+  }
+  const runId = randomUUID();
+  const createdAt = now();
+  let status: RuleRunStatus = "suggested";
+  let detail = `${input.note ? `${input.note}；` : ""}${describeMatched(input.matched)}；建议：${rule.name}`;
+  if (input.note?.includes("条件未全部满足")) {
+    status = "skipped";
+  } else if (rule.mode === "auto") {
+    if (!rule.grantedBy) {
+      status = "blocked";
+      detail = `${input.note ? `${input.note}；` : ""}${describeMatched(input.matched)}；自动执行未授权`;
+    } else {
+      const ticket = await context.executeCommand({
+        entityId: rule.action.entityId,
+        action: rule.action.service,
+        params: rule.action.params,
+        actor: `rule:${rule.id}`
+      });
+      status = ticket.status === "failed" ? "error" : "executed";
+      detail = `${input.note ? `${input.note}；` : ""}${describeMatched(input.matched)}；${ticket.status}：${ticket.detail}`;
+    }
+  }
+  context.store.db.prepare(`
+    INSERT INTO rule_runs(id, rule_id, status, detail, trigger, matched_conditions, slot, created_at)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    runId,
+    rule.id,
+    status,
+    detail,
+    input.trigger,
+    JSON.stringify(input.matched),
+    input.slot ?? null,
+    createdAt
+  );
+  context.broadcast({
+    type: "rule-run",
+    ruleId: rule.id,
+    status,
+    detail,
+    trigger: input.trigger,
+    matchedConditions: input.matched
+  });
+}
+
 export function createContext(options: AppOptions): AppContext {
   const store = new Store(options.dataDir);
   const initial = store.getSetting<HaSettings>("ha", {
@@ -60,6 +177,7 @@ export function createContext(options: AppOptions): AppContext {
     apiKey: "",
     model: ""
   };
+  const initialLocation = store.getSetting<LocationSettings>("location", DEFAULT_LOCATION);
 
   const sockets = new Set<{ send(data: string): void }>();
 
@@ -99,6 +217,19 @@ export function createContext(options: AppOptions): AppContext {
         model: patch.model ?? current.model
       };
       store.setSetting("ai", next);
+      return next;
+    },
+    locationSettings() {
+      return store.getSetting<LocationSettings>("location", initialLocation);
+    },
+    saveLocationSettings(patch) {
+      const current = context.locationSettings();
+      const next = validateLocationSettings({
+        latitude: patch.latitude ?? current.latitude,
+        longitude: patch.longitude ?? current.longitude,
+        timezone: patch.timezone ?? current.timezone
+      });
+      store.setSetting("location", next);
       return next;
     },
     async syncEntities() {
@@ -198,46 +329,65 @@ export function createContext(options: AppOptions): AppContext {
     async evaluateRules(entity) {
       const rows = store.db.prepare("SELECT * FROM rules WHERE enabled = 1").all() as Array<Record<string, unknown>>;
       for (const row of rows) {
-        const rule: RuleDefinition = {
-          id: String(row.id),
-          name: String(row.name),
-          condition: parseJson(row.condition, { entityId: "", operator: "eq", value: "" }),
-          action: parseJson(row.action, { entityId: "", service: "", params: {} }),
-          mode: String(row.mode) === "auto" ? "auto" : "suggest",
-          enabled: Number(row.enabled) === 1,
-          grantedBy: row.granted_by ? String(row.granted_by) : null,
-          createdAt: String(row.created_at)
-        };
-        // 只评估「条件实体就是本次变化实体」的规则，避免别的设备状态
-        // 恰好等于条件值时误触发。
-        if (entity.id !== rule.condition.entityId) {
+        const rule = ruleFromRow(row);
+        // 时间触发规则只由调度器评估，避免与实时状态变化互相干扰。
+        if ((rule.triggerType ?? "state") !== "state") {
           continue;
         }
-        if (!conditionMatches(entity, rule.condition)) {
+        const conditions = effectiveRuleConditions(rule);
+        // 只评估「至少有一个条件实体就是本次变化实体」的规则，
+        // 避免别的设备状态恰好等于条件值时误触发。
+        if (!conditions.some((condition) => condition.entityId === entity.id)) {
           continue;
         }
-        const runId = randomUUID();
-        let status = "suggested";
-        let detail = `建议：${rule.name}`;
-        if (rule.mode === "auto") {
-          if (!rule.grantedBy) {
-            status = "blocked";
-            detail = "自动执行未授权";
-          } else {
-            const ticket = await context.executeCommand({
-              entityId: rule.action.entityId,
-              action: rule.action.service,
-              params: rule.action.params,
-              actor: `rule:${rule.id}`
-            });
-            status = ticket.status === "failed" ? "error" : "executed";
-            detail = `${ticket.status}：${ticket.detail}`;
+        const states = new Map<string, Entity | null>();
+        for (const condition of conditions) {
+          if (!states.has(condition.entityId)) {
+            states.set(condition.entityId, readEntity(store, condition.entityId));
           }
         }
-        store.db.prepare(`
-          INSERT INTO rule_runs(id, rule_id, status, detail, created_at) VALUES(?, ?, ?, ?, ?)
-        `).run(runId, rule.id, status, detail, now());
-        context.broadcast({ type: "rule-run", ruleId: rule.id, status, detail });
+        const matched = conditions.filter((condition) => conditionMatches(states.get(condition.entityId) ?? null, condition));
+        if (matched.length !== conditions.length) {
+          continue;
+        }
+        await recordRuleRun(context, rule, { trigger: "state", matched });
+      }
+    },
+    async evaluateTimeRules(at = new Date()) {
+      const location = context.locationSettings();
+      const rows = store.db.prepare("SELECT * FROM rules WHERE enabled = 1").all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const rule = ruleFromRow(row);
+        if (rule.triggerType !== "time" || !rule.timeTrigger) {
+          continue;
+        }
+        const due = timeTriggerDue(rule.timeTrigger, at, location);
+        if (!due.due || !due.slot) {
+          continue;
+        }
+        const note = `定时触发（${describeTimeTrigger(rule.timeTrigger)}）`;
+        const conditions = effectiveRuleConditions(rule);
+        if (conditions.length > 0) {
+          const states = new Map<string, Entity | null>();
+          for (const condition of conditions) {
+            if (!states.has(condition.entityId)) {
+              states.set(condition.entityId, readEntity(store, condition.entityId));
+            }
+          }
+          const matched = conditions.filter((condition) => conditionMatches(states.get(condition.entityId) ?? null, condition));
+          if (matched.length !== conditions.length) {
+            await recordRuleRun(context, rule, {
+              trigger: "time",
+              matched,
+              slot: due.slot,
+              note: `${note}条件未全部满足`
+            });
+            continue;
+          }
+          await recordRuleRun(context, rule, { trigger: "time", matched, slot: due.slot, note });
+          continue;
+        }
+        await recordRuleRun(context, rule, { trigger: "time", matched: [], slot: due.slot, note });
       }
     },
     broadcast(payload) {
@@ -272,4 +422,22 @@ export function createContext(options: AppOptions): AppContext {
   }
 
   return context;
+}
+
+/**
+ * 启动时间触发调度器。
+ *
+ * 30 秒轮询一次，到期判断与去重都在 evaluateTimeRules 内完成；定时器 unref，
+ * 不阻止进程退出，测试也可以直接调用 evaluateTimeRules 注入固定时间。
+ */
+export function startRuleScheduler(context: AppContext, intervalMs = 30_000): () => void {
+  const tick = (): void => {
+    void context.evaluateTimeRules().catch((error) => {
+      console.error("[homepivot] 时间触发规则评估失败：", error instanceof Error ? error.message : error);
+    });
+  };
+  tick();
+  const timer = setInterval(tick, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }

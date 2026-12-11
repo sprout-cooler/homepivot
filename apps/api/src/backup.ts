@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { validateLayout } from "@homepivot/domain";
-import type { BackupBundle, BackupUser, FloorLayout, HaSettings, RuleDefinition } from "@homepivot/shared";
+import { DEFAULT_LOCATION, validateLocationSettings, validateLayout } from "@homepivot/domain";
+import type { BackupBundle, BackupUser, FloorLayout, HaSettings, LocationSettings, RuleDefinition } from "@homepivot/shared";
 import type { AppContext } from "./context.js";
+import { insertRuleRow, normalizeConditionGroupsInput, normalizeConditionsInput, normalizeTimeTriggerInput, ruleFromRow } from "./rules.js";
 import {
   LAYOUT_IMAGE_TYPES,
   readLayoutImageBytes,
@@ -13,7 +14,7 @@ import {
 } from "./layout-image.js";
 
 const BACKUP_FORMAT = "homepivot-backup";
-const BACKUP_FEATURES = ["polygon-rooms", "openings"] as const;
+const BACKUP_FEATURES = ["polygon-rooms", "openings", "rule-multi-condition", "rule-time-trigger", "rule-toggle"] as const;
 
 function badRequest(code: string, message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400, code });
@@ -66,16 +67,7 @@ export function buildBackup(context: AppContext): BackupBundle {
     .filter((layout): layout is FloorLayout => Boolean(layout && layout.id));
 
   const rules = (context.store.db.prepare("SELECT * FROM rules ORDER BY created_at").all() as Array<Record<string, unknown>>)
-    .map((row) => ({
-      id: String(row.id),
-      name: String(row.name),
-      condition: parseJson(row.condition, { entityId: "", operator: "eq", value: "" }),
-      action: parseJson(row.action, { entityId: "", service: "", params: {} }),
-      mode: String(row.mode) === "auto" ? "auto" : "suggest",
-      enabled: Number(row.enabled) === 1,
-      grantedBy: row.granted_by ? String(row.granted_by) : null,
-      createdAt: String(row.created_at)
-    } satisfies RuleDefinition));
+    .map(ruleFromRow);
 
   const meta = readLayoutImageMeta(context);
   const bytes = meta ? readLayoutImageBytes(context, meta) : null;
@@ -91,6 +83,7 @@ export function buildBackup(context: AppContext): BackupBundle {
     createdAt: new Date().toISOString(),
     data: {
       settings: context.settings(),
+      location: context.locationSettings(),
       users,
       layouts,
       rules,
@@ -101,6 +94,7 @@ export function buildBackup(context: AppContext): BackupBundle {
 
 interface ParsedBackup {
   settings: HaSettings;
+  location: LocationSettings;
   users: BackupUser[];
   layouts: FloorLayout[];
   rules: RuleDefinition[];
@@ -121,6 +115,18 @@ function parseSettings(value: unknown): HaSettings {
     ? value.allowedTargets.filter((item): item is string => typeof item === "string")
     : [];
   return { url: value.url, token: value.token, mode: value.mode, allowedTargets };
+}
+
+/** 旧备份没有位置字段时回退到默认位置，保证时间触发规则仍可导入。 */
+function parseLocation(value: unknown): LocationSettings {
+  if (value === undefined || value === null) {
+    return { ...DEFAULT_LOCATION };
+  }
+  try {
+    return validateLocationSettings(value);
+  } catch (error) {
+    throw badRequest("INVALID_BACKUP", `备份中的位置设置无效：${error instanceof Error ? error.message : "未知错误"}`);
+  }
 }
 
 function parseUsers(value: unknown): BackupUser[] {
@@ -184,28 +190,46 @@ function parseRules(value: unknown): RuleDefinition[] {
     throw badRequest("INVALID_BACKUP", "备份中的规则列表格式无效");
   }
   return value.map((item) => {
-    if (!isRecord(item) || !isRecord(item.condition) || !isRecord(item.action)) {
+    if (!isRecord(item) || !isRecord(item.action)) {
       throw badRequest("INVALID_BACKUP", "备份中的规则条目格式无效");
     }
-    const condition = item.condition;
     const action = item.action;
     if (
-      typeof condition.entityId !== "string" || !condition.entityId ||
       typeof action.entityId !== "string" || !action.entityId ||
       typeof action.service !== "string" || !action.service
     ) {
-      throw badRequest("INVALID_BACKUP", "备份中的规则缺少条件或动作");
+      throw badRequest("INVALID_BACKUP", "备份中的规则缺少动作");
+    }
+    let conditions;
+    let conditionGroups;
+    let timeTrigger;
+    try {
+      conditions = normalizeConditionsInput(item.conditions);
+      if (!conditions && item.condition !== undefined) {
+        conditions = normalizeConditionsInput([item.condition]);
+      }
+      conditionGroups = normalizeConditionGroupsInput(item.conditionGroups) ?? undefined;
+      timeTrigger = normalizeTimeTriggerInput(item.timeTrigger);
+    } catch (error) {
+      throw badRequest("INVALID_BACKUP", `备份中的规则条件无效：${error instanceof Error ? error.message : "未知错误"}`);
+    }
+    if (!conditions) {
+      throw badRequest("INVALID_BACKUP", "备份中的规则缺少条件");
+    }
+    const triggerType = item.triggerType === "time" || (item.triggerType === undefined && timeTrigger)
+      ? "time"
+      : "state";
+    if (triggerType === "time" && !timeTrigger) {
+      throw badRequest("INVALID_BACKUP", "备份中的时间触发规则缺少时间配置");
     }
     return {
       id: String(item.id ?? ""),
       name: String(item.name ?? "未命名规则"),
-      condition: {
-        entityId: condition.entityId,
-        operator: condition.operator === "neq" || condition.operator === "gt" || condition.operator === "lt"
-          ? condition.operator
-          : "eq",
-        value: typeof condition.value === "number" ? condition.value : String(condition.value ?? "")
-      },
+      condition: conditions[0],
+      conditions,
+      conditionGroups,
+      triggerType,
+      timeTrigger: triggerType === "time" ? timeTrigger : null,
       action: {
         entityId: action.entityId,
         service: action.service,
@@ -264,6 +288,7 @@ function parseBackup(input: unknown, currentSchemaVersion: number): ParsedBackup
   }
   return {
     settings: parseSettings(input.data.settings),
+    location: parseLocation(input.data.location),
     users: parseUsers(input.data.users),
     layouts: parseLayouts(input.data.layouts),
     rules: parseRules(input.data.rules),
@@ -320,24 +345,16 @@ export function importBackup(context: AppContext, input: unknown, actor: string)
 
     context.store.db.prepare("DELETE FROM rules").run();
     for (const rule of parsed.rules) {
-      context.store.db.prepare(`
-        INSERT INTO rules(id, name, condition, action, mode, enabled, granted_by, created_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        rule.id || `rule-${Math.random().toString(36).slice(2)}`,
-        rule.name,
-        JSON.stringify(rule.condition),
-        JSON.stringify(rule.action),
-        rule.mode,
-        rule.enabled ? 1 : 0,
-        rule.grantedBy,
-        rule.createdAt
-      );
+      insertRuleRow(context.store, {
+        ...rule,
+        id: rule.id || `rule-${Math.random().toString(36).slice(2)}`
+      });
     }
   });
 
-  // 事务提交后再更新运行时 HA 配置，确保 live 模式立即生效。
+  // 事务提交后再更新运行时 HA 配置与位置，确保 live 模式与日出日落立即生效。
   context.saveSettings(parsed.settings);
+  context.saveLocationSettings(parsed.location);
   context.store.audit(
     actor,
     "backup",

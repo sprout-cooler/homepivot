@@ -16,7 +16,8 @@ import {
   replaceLayoutImage,
   validateLayoutImagePayload
 } from "./layout-image.js";
-import type { AiSettings, AuditEvent, CommandTicket, Entity, FloorLayout, PublicAiSettings, Role, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
+import type { AiSettings, AuditEvent, CommandTicket, Entity, FloorLayout, LocationSettings, PublicAiSettings, Role, RuleCondition, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
+import { insertRuleRow, normalizeConditionGroupsInput, normalizeConditionsInput, normalizeTimeTriggerInput, ruleFromRow } from "./rules.js";
 
 function body(request: { body: unknown }): Record<string, unknown> {
   return (request.body ?? {}) as Record<string, unknown>;
@@ -350,6 +351,31 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     return { allowedTargets: targets };
   });
 
+  app.get("/api/v1/settings/location", async (request) => {
+    requireAdmin(context, request);
+    const stored = context.store.db.prepare("SELECT value FROM settings WHERE key = 'location'").get();
+    const location = context.locationSettings();
+    return { ...location, configured: Boolean(stored) };
+  });
+
+  app.put("/api/v1/settings/location", async (request) => {
+    const user = requireAdmin(context, request);
+    const payload = body(request) as Partial<LocationSettings>;
+    let saved: LocationSettings;
+    try {
+      saved = context.saveLocationSettings(payload);
+    } catch (error) {
+      throw badRequest("INVALID_LOCATION", error instanceof Error ? error.message : "位置设置无效");
+    }
+    context.store.audit(
+      user.username,
+      "settings",
+      "location",
+      `更新日出日落位置：${saved.latitude},${saved.longitude}（${saved.timezone}）`
+    );
+    return { ...saved, configured: true };
+  });
+
   app.get("/api/v1/settings/ai", async (request) => {
     requireAdmin(context, request);
     return publicAiSettings(context.aiSettings());
@@ -543,16 +569,7 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
   app.get("/api/v1/rules", async (request) => {
     requireUser(context, request);
     const rows = context.store.db.prepare("SELECT * FROM rules ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: String(row.id),
-      name: String(row.name),
-      condition: parseJson(row.condition, { entityId: "", operator: "eq", value: "" }),
-      action: parseJson(row.action, { entityId: "", service: "", params: {} }),
-      mode: String(row.mode) === "auto" ? "auto" : "suggest",
-      enabled: Number(row.enabled) === 1,
-      grantedBy: row.granted_by ? String(row.granted_by) : null,
-      createdAt: String(row.created_at)
-    } satisfies RuleDefinition));
+    return rows.map(ruleFromRow);
   });
 
   app.post("/api/v1/rules/draft", async (request) => {
@@ -586,27 +603,73 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
   app.post("/api/v1/rules", async (request) => {
     const user = requireAdmin(context, request);
     const payload = body(request);
-    const condition = (payload.condition ?? {}) as RuleDefinition["condition"];
+    let conditions: RuleCondition[] | null = null;
+    let conditionGroups: RuleDefinition["conditionGroups"] = undefined;
+    let timeTrigger: RuleDefinition["timeTrigger"] = null;
+    try {
+      conditions = normalizeConditionsInput(payload.conditions);
+      if (!conditions && payload.condition !== undefined) {
+        conditions = normalizeConditionsInput([payload.condition]);
+      }
+      conditionGroups = normalizeConditionGroupsInput(payload.conditionGroups) ?? undefined;
+      timeTrigger = normalizeTimeTriggerInput(payload.timeTrigger);
+    } catch (error) {
+      throw badRequest("INVALID_RULE", error instanceof Error ? error.message : "规则条件无效");
+    }
     const action = (payload.action ?? {}) as RuleDefinition["action"];
-    if (!condition.entityId || !action.entityId || !action.service) {
-      throw Object.assign(new Error("规则条件与动作不完整"), { statusCode: 400, code: "INVALID_INPUT" });
+    if (!conditions || !action.entityId || !action.service) {
+      throw badRequest("INVALID_INPUT", "规则条件与动作不完整");
+    }
+    const triggerType = payload.triggerType === "time" || (payload.triggerType === undefined && timeTrigger)
+      ? "time"
+      : "state";
+    if (triggerType === "time" && !timeTrigger) {
+      throw badRequest("INVALID_RULE", "时间触发规则需要配置固定时间或日出日落");
     }
     const rule: RuleDefinition = {
       id: randomUUID(),
       name: String(payload.name ?? "未命名规则"),
-      condition,
+      condition: conditions[0],
+      conditions,
+      conditionGroups,
+      triggerType,
+      timeTrigger: triggerType === "time" ? timeTrigger : null,
       action,
       mode: payload.mode === "auto" ? "auto" : "suggest",
       enabled: payload.enabled === false ? false : true,
       grantedBy: null,
       createdAt: new Date().toISOString()
     };
-    context.store.db.prepare(`
-      INSERT INTO rules(id, name, condition, action, mode, enabled, granted_by, created_at)
-      VALUES(?, ?, ?, ?, ?, ?, NULL, ?)
-    `).run(rule.id, rule.name, JSON.stringify(rule.condition), JSON.stringify(rule.action), rule.mode, rule.enabled ? 1 : 0, rule.createdAt);
-    context.store.audit(user.username, "rule", rule.id, "创建规则，默认仅建议");
+    insertRuleRow(context.store, rule);
+    context.store.audit(
+      user.username,
+      "rule",
+      rule.id,
+      triggerType === "time"
+        ? `创建时间触发规则（${conditions.length} 个条件），默认仅建议`
+        : `创建规则（${conditions.length} 个条件），默认仅建议`
+    );
     return rule;
+  });
+
+  app.patch("/api/v1/rules/:id", async (request) => {
+    const user = requireAdmin(context, request);
+    const id = (request.params as { id: string }).id;
+    const row = context.store.db.prepare("SELECT * FROM rules WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw Object.assign(new Error("规则不存在"), { statusCode: 404, code: "RULE_NOT_FOUND" });
+    }
+    const payload = body(request);
+    if (payload.enabled === undefined) {
+      throw badRequest("INVALID_INPUT", "请求体需要 enabled 布尔值");
+    }
+    if (typeof payload.enabled !== "boolean") {
+      throw badRequest("INVALID_INPUT", "enabled 必须是布尔值");
+    }
+    context.store.db.prepare("UPDATE rules SET enabled = ? WHERE id = ?").run(payload.enabled ? 1 : 0, id);
+    context.store.audit(user.username, "rule", id, payload.enabled ? "启用规则" : "停用规则");
+    const updated = context.store.db.prepare("SELECT * FROM rules WHERE id = ?").get(id) as Record<string, unknown>;
+    return ruleFromRow(updated);
   });
 
   app.post("/api/v1/rules/:id/grant", async (request) => {
@@ -633,6 +696,8 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
       ruleId: String(row.rule_id),
       status: String(row.status) as RuleRun["status"],
       detail: String(row.detail),
+      trigger: String(row.trigger ?? "state") === "time" ? "time" : "state",
+      matchedConditions: parseJson<RuleCondition[]>(row.matched_conditions, []),
       createdAt: String(row.created_at)
     } satisfies RuleRun));
   });

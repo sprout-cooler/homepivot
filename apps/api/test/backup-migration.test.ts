@@ -63,7 +63,7 @@ describe("数据库版本化迁移", () => {
     dirs.push(dataDir);
     const store = new Store(dataDir);
     expect(store.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3]);
+    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3, 4]);
     store.close();
   });
 
@@ -86,7 +86,7 @@ describe("数据库版本化迁移", () => {
 
     const store = new Store(dataDir);
     expect(store.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3]);
+    expect(store.appliedMigrations.map((item) => item.version)).toEqual([1, 2, 3, 4]);
     const columns = store.db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
     expect(columns.some((column) => column.name === "disabled")).toBe(true);
     const row = store.db.prepare("SELECT username, disabled FROM users WHERE id = 'u1'").get() as { username: string; disabled: number };
@@ -274,5 +274,90 @@ describe("配置、账号与户型备份迁移", () => {
       payload: bundle
     });
     expect(memberImport.statusCode).toBe(403);
+  });
+
+  it("导出导入多条件、时间触发规则与位置设置", async () => {
+    const first = await setup();
+    await first.app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/location",
+      headers: adminHeaders,
+      payload: { latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" }
+    });
+    await first.app.inject({
+      method: "POST",
+      url: "/api/v1/rules",
+      headers: adminHeaders,
+      payload: {
+        name: "日出后关灯",
+        triggerType: "time",
+        timeTrigger: { kind: "sun", at: "sunrise", offsetMinutes: 30 },
+        conditions: [
+          { entityId: "light.living", operator: "eq", value: "on" },
+          { entityId: "fan.bedroom", operator: "eq", value: "on" }
+        ],
+        action: { entityId: "light.living", service: "light.turn_off", params: {} }
+      }
+    });
+
+    const bundle = (await first.app.inject({ method: "GET", url: "/api/v1/backup", headers: adminHeaders })).json();
+    expect(bundle.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(bundle.features).toContain("rule-multi-condition");
+    expect(bundle.features).toContain("rule-time-trigger");
+    expect(bundle.data.location).toMatchObject({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" });
+    expect(bundle.data.rules[0].conditions).toHaveLength(2);
+    expect(bundle.data.rules[0].timeTrigger).toMatchObject({ kind: "sun", at: "sunrise", offsetMinutes: 30 });
+
+    const second = await setup();
+    const imported = await second.app.inject({
+      method: "POST",
+      url: "/api/v1/backup/import",
+      headers: adminHeaders,
+      payload: bundle
+    });
+    expect(imported.statusCode).toBe(200);
+
+    const rules = (await second.app.inject({ method: "GET", url: "/api/v1/rules", headers: adminHeaders })).json();
+    expect(rules[0].conditions).toHaveLength(2);
+    expect(rules[0].triggerType).toBe("time");
+    const location = (await second.app.inject({ method: "GET", url: "/api/v1/settings/location", headers: adminHeaders })).json();
+    expect(location).toMatchObject({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai", configured: true });
+  });
+
+  it("旧版 schema 3 单条件规则备份仍可导入并按旧行为运行", async () => {
+    const first = await setup();
+    const bundle = (await first.app.inject({ method: "GET", url: "/api/v1/backup", headers: adminHeaders })).json();
+    const legacy = {
+      ...bundle,
+      schemaVersion: 3,
+      features: ["polygon-rooms", "openings"],
+      data: {
+        ...bundle.data,
+        location: undefined,
+        rules: [{
+          id: "legacy-rule",
+          name: "旧规则",
+          condition: { entityId: "light.living", operator: "eq", value: "on" },
+          action: { entityId: "light.living", service: "light.turn_off", params: {} },
+          mode: "suggest",
+          enabled: true,
+          grantedBy: null,
+          createdAt: new Date().toISOString()
+        }]
+      }
+    };
+    const second = await setup();
+    const imported = await second.app.inject({
+      method: "POST",
+      url: "/api/v1/backup/import",
+      headers: adminHeaders,
+      payload: legacy
+    });
+    expect(imported.statusCode).toBe(200);
+
+    const rules = (await second.app.inject({ method: "GET", url: "/api/v1/rules", headers: adminHeaders })).json();
+    expect(rules[0].condition.entityId).toBe("light.living");
+    expect(rules[0].conditions).toHaveLength(1);
+    expect(rules[0].triggerType).toBe("state");
   });
 });

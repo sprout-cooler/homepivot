@@ -16,6 +16,13 @@ interface AiSettings {
   configured: boolean;
 }
 
+interface LocationSettings {
+  latitude: number;
+  longitude: number;
+  timezone: string;
+  configured: boolean;
+}
+
 interface Entity {
   id: string;
   name: string;
@@ -59,6 +66,11 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
   const [aiModel, setAiModel] = useState("");
   const [aiKey, setAiKey] = useState("");
   const [aiMessage, setAiMessage] = useState("");
+  const [location, setLocation] = useState<LocationSettings | null>(null);
+  const [latitude, setLatitude] = useState("");
+  const [longitude, setLongitude] = useState("");
+  const [timezone, setTimezone] = useState("Asia/Shanghai");
+  const [locationMessage, setLocationMessage] = useState("");
   const importRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -83,6 +95,12 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       setAiBaseUrl(value.baseUrl);
       setAiModel(value.model);
     }).catch((err) => setAiMessage(err instanceof Error ? err.message : "读取 AI 设置失败"));
+    api<LocationSettings>("/settings/location").then((value) => {
+      setLocation(value);
+      setLatitude(String(value.latitude));
+      setLongitude(String(value.longitude));
+      setTimezone(value.timezone);
+    }).catch((err) => setLocationMessage(err instanceof Error ? err.message : "读取位置设置失败"));
   }, [isAdmin]);
 
   const knownIds = useMemo(() => new Set(entities.map((entity) => entity.id)), [entities]);
@@ -163,6 +181,25 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       setAiMessage(saved.configured ? "AI 模型服务已保存" : "已保存，但服务地址与模型尚未填写完整");
     } catch (err) {
       setAiMessage(err instanceof Error ? err.message : "保存失败");
+    }
+  }
+
+  async function saveLocation() {
+    try {
+      const saved = await api<LocationSettings>("/settings/location", {
+        method: "PUT",
+        body: JSON.stringify({
+          latitude: Number(latitude),
+          longitude: Number(longitude),
+          timezone
+        })
+      });
+      setLocation(saved);
+      setLatitude(String(saved.latitude));
+      setLongitude(String(saved.longitude));
+      setLocationMessage("位置设置已保存，日出日落规则将按此时区计算");
+    } catch (err) {
+      setLocationMessage(err instanceof Error ? err.message : "保存失败");
     }
   }
 
@@ -445,6 +482,51 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
               )}
               {aiMessage && (
                 <span className={aiMessage.includes("已保存") ? "notice-inline ok" : "notice-inline error"}>{aiMessage}</span>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {isAdmin && (
+        <section className="panel form-panel">
+          <div className="panel-head">
+            <div>
+              <h2>位置与时区</h2>
+              <p>日出 / 日落规则需要本地经纬度；时区用于把「每天固定时间」换算到正确时刻。</p>
+            </div>
+            <span className="panel-icon">
+              <Icon name="sun" size={18} />
+            </span>
+          </div>
+          <div className="form-grid">
+            <div className="field-row">
+              <label className="field">
+                <span>纬度</span>
+                <input value={latitude} onChange={(event) => setLatitude(event.target.value)} placeholder="例如：31.23" />
+              </label>
+              <label className="field">
+                <span>经度</span>
+                <input value={longitude} onChange={(event) => setLongitude(event.target.value)} placeholder="例如：121.47" />
+              </label>
+              <label className="field">
+                <span>IANA 时区</span>
+                <input value={timezone} onChange={(event) => setTimezone(event.target.value)} placeholder="Asia/Shanghai" />
+              </label>
+            </div>
+            <small>纬度范围 -90 到 90，经度范围 -180 到 180；时区示例：Asia/Shanghai、America/New_York。</small>
+            <div className="form-actions">
+              <button className="btn" type="button" onClick={() => void saveLocation()}>
+                <Icon name="save" size={15} />
+                保存位置设置
+              </button>
+              {location && (
+                <StatusChip tone={location.configured ? "ok" : "warn"}>
+                  {location.configured ? "已配置" : "使用默认位置"}
+                </StatusChip>
+              )}
+              {locationMessage && (
+                <span className={locationMessage.includes("已保存") ? "notice-inline ok" : "notice-inline error"}>{locationMessage}</span>
               )}
             </div>
           </div>

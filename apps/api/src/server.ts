@@ -1,7 +1,7 @@
 import { rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildApp } from "./app.js";
-import { createContext } from "./context.js";
+import { createContext, startRuleScheduler } from "./context.js";
 
 const dataDir = process.env.HOMEPIVOT_DATA_DIR ?? resolve(process.cwd(), "data");
 const gatewayPrefix = process.env.HOMEPIVOT_GATEWAY_PREFIX ?? "";
@@ -9,6 +9,7 @@ const socketPath = process.env.SOCKET_PATH ?? "";
 const gatewayMode = Boolean(gatewayPrefix || socketPath || process.env.HOMEPIVOT_GATEWAY_MODE === "true");
 
 const context = createContext({ dataDir, gatewayPrefix, socketPath, gatewayMode });
+startRuleScheduler(context);
 const app = await buildApp(context);
 
 if (socketPath) {
