@@ -3,8 +3,8 @@
 | 项 | 结果 |
 |---|---|
 | 版本 | 0.5.3 |
-| 提交 | 发布后回填（见文末「发行版」） |
-| tag | 发布后回填注解 tag `v0.5.3` |
+| 提交 | `247e6d437248bb1ea3e72e39997e049eaeb82da8` |
+| tag | 注解 tag `v0.5.3` = `20b5bd52cf745eca50a4987bc5acd4127abb32a8`，指向上述提交 |
 | manifest | `infra/fnos/manifest` 中 `version=0.5.3`，changelog 已置顶本次说明 |
 | 布局格式 | 仍为 `layoutFormat` 3，`features` 不变；本版不改数据结构，旧布局与旧前端兼容 |
 | 备份 | `SCHEMA_VERSION` 仍为 5（无新增 migration），备份能力列表不变 |
@@ -61,6 +61,6 @@
 
 | 平台 | 发行版 | 读回 |
 |---|---|---|
-| GitHub | 发布后回填 | 发布后回填 |
-| Gitee | 发布后回填 | 发布后回填 |
-| GitCode（mirror） | 发布后回填 | 发布后回填 |
+| GitHub | [v0.5.3 发行版](https://github.com/sprout-cooler/homepivot/releases/tag/v0.5.3)（id 478738159） | 匿名下载 391,255 B，SHA256 `8A108BEB…FE4C` 与本地一致 |
+| Gitee | [v0.5.3 发行版](https://gitee.com/cool_fashion_palace_2514978304/homepivot/releases/tag/v0.5.3)（id 1439862） | 附件已上传；匿名 API 读回返回 `Not Found Project`（平台限制），以上传成功回执为准 |
+| GitCode（mirror） | [v0.5.3 发行版](https://gitcode.com/qq_38832318/homepivot/releases/tag/v0.5.3) | 附件已上传；匿名下载受平台限制返回 403，以上传成功回执为准 |
