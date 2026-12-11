@@ -19,6 +19,8 @@ import {
 } from "./layout-image.js";
 import type { AiSettings, AuditEvent, CommandTicket, Entity, FloorLayout, LocationSettings, PublicAiSettings, Role, RuleCondition, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
 import { insertRuleRow, normalizeConditionGroupsInput, normalizeConditionsInput, normalizeTimeTriggerInput, ruleFromRow } from "./rules.js";
+import { checkUpdate } from "./update-check.js";
+import { APP_VERSION } from "./version.js";
 
 function body(request: { body: unknown }): Record<string, unknown> {
   return (request.body ?? {}) as Record<string, unknown>;
@@ -141,10 +143,15 @@ function normalizeRole(value: unknown, fallback: Role = "member"): Role {
 export async function registerRoutes(app: FastifyInstance, context: AppContext): Promise<void> {
   app.get("/api/v1/health", async () => ({
     status: "ok",
+    version: APP_VERSION,
     mode: context.settings().mode,
     schemaVersion: context.store.schemaVersion,
     gatewayPrefix: context.options.gatewayPrefix || null
   }));
+
+  // 检查更新：服务端代取 Gitee releases/latest（前端不直连外部，避免 CORS / CSP 放宽）。
+  // 契约要求「永远 HTTP 200」——取不到更新源时回 ok:false，前端降级为「请到应用中心更新」。
+  app.get("/api/v1/update-check", async () => checkUpdate());
 
   app.post("/api/v1/auth/init", async (request, reply) => {
     const count = context.store.db.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };

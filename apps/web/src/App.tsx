@@ -122,7 +122,10 @@ export function App() {
               <Icon name="pivot" size={22} />
             </span>
             <span className="brand-copy">
-              <strong>家枢</strong>
+              <strong>
+                家枢
+                <span className="fn-ver-badge" data-fn-version="" />
+              </strong>
               <small>HomePivot</small>
             </span>
           </div>

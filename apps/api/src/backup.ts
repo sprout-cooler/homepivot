@@ -1,9 +1,8 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { DEFAULT_LOCATION, validateLocationSettings, validateLayout } from "@homepivot/domain";
 import type { BackupBundle, BackupUser, FloorLayout, HaSettings, LocationSettings, RuleDefinition } from "@homepivot/shared";
 import type { AppContext } from "./context.js";
 import { insertRuleRow, normalizeConditionGroupsInput, normalizeConditionsInput, normalizeTimeTriggerInput, ruleFromRow } from "./rules.js";
+import { APP_VERSION } from "./version.js";
 import {
   LAYOUT_IMAGE_TYPES,
   readLayoutImageBytes,
@@ -22,20 +21,6 @@ function badRequest(code: string, message: string): Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readAppVersion(): string {
-  for (const relative of ["../package.json", "../../../package.json"]) {
-    try {
-      const value = JSON.parse(readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8")) as { version?: unknown };
-      if (typeof value.version === "string" && value.version) {
-        return value.version;
-      }
-    } catch {
-      // 打包后的目录布局可能不同，继续尝试下一个候选。
-    }
-  }
-  return process.env.HOMEPIVOT_VERSION ?? "0.2.4";
 }
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -79,7 +64,7 @@ export function buildBackup(context: AppContext): BackupBundle {
     format: BACKUP_FORMAT,
     schemaVersion: context.store.schemaVersion,
     features: [...BACKUP_FEATURES],
-    appVersion: readAppVersion(),
+    appVersion: APP_VERSION,
     createdAt: new Date().toISOString(),
     data: {
       settings: context.settings(),

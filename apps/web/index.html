@@ -30,6 +30,18 @@
     </script>
     <base href="./" />
     <title>HomePivot 家枢</title>
+    <!-- 公共「源码 / 检查更新」胶囊与版本徽章配置：脚本本体由 main.tsx 引入
+         （src/external/fn-app-chrome.js，整份来自 _shared/fn-app-chrome.js）。
+         versionApi / updateApi 是相对「页面基址」的路径 —— 服务端会把 <base href> 改成
+         运行期网关前缀（如 /app/homepivot/），所以这里不能写死 /api/v1/...。 -->
+    <script type="application/json" id="fn-app-chrome-config">
+    {
+      "appName": "homepivot",
+      "repoUrl": "https://gitee.com/cool_fashion_palace_2514978304/homepivot",
+      "versionApi": "api/v1/health",
+      "updateApi": "api/v1/update-check"
+    }
+    </script>
   </head>
   <body>
     <div id="root"></div>
