@@ -19,12 +19,15 @@ const layout = {
   openings: [] as LayoutOpening[]
 };
 
-const sharedWall = buildLayoutWalls(rooms).walls.find((wall) => wall.kind === "shared");
+// 剖切后靠近相机的外墙与内墙会被削低，门窗洞口用背向相机的整高外墙验证。
+const farWall = buildLayoutWalls(rooms).walls.find(
+  (wall) => wall.kind === "exterior" && wall.normal.x + wall.normal.y < -0.9
+);
 
 function opening(kind: "door" | "window", id: string): LayoutOpening {
-  const wall = sharedWall;
+  const wall = farWall;
   if (!wall) {
-    throw new Error("缺少共享墙");
+    throw new Error("缺少背向相机的整高外墙");
   }
   return {
     id,

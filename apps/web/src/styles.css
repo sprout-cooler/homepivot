@@ -2642,6 +2642,30 @@ code {
   position: relative;
 }
 
+/* WebGL 启用时显示引擎切换条；默认自动选择，失败时回退 SVG */
+.plan-3d-engine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 6px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-1);
+}
+
+.plan-3d-webgl {
+  display: block;
+  width: 100%;
+  height: clamp(320px, 62vh, 720px);
+  border-radius: 18px;
+  background: var(--plan-canvas-bg);
+  touch-action: none;
+  cursor: grab;
+}
+
 .plan-3d-canvas {
   display: block;
   width: 100%;

@@ -1292,7 +1292,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           {viewMode === "2d" && layout.calibration && <span><i className="legend-dot calibration" aria-hidden="true" />比例标定</span>}
           <span className="muted">
             {viewMode === "3d"
-              ? "轴测视图：共享墙自动去重，墙厚与门窗洞口按标定换算；单击设备开关，双击或长按（450ms）打开面板；墙体与房间文字不参与点击，设备命中区重叠时更靠近视点的设备优先"
+              ? "WebGL 预览支持拖动旋转、滚轮或双指缩放，墙体按娃娃屋剖切、门窗真实开洞，设备光源随状态变化；单击设备开关，双击或长按（450ms）打开面板；没有 WebGL 或低端设备会自动回退到 SVG 轴测视图，交互完全一致"
               : layout.image && isAdmin
                 ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、双击边线加点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
