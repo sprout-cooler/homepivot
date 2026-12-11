@@ -9,8 +9,8 @@
 | 布局格式 | `layoutFormat` 仍为 2，`LAYOUT_FEATURE_OPENINGS` 未变 |
 | 数据库 schema | 仍为 4，本次无迁移 |
 | FPK | `releases/homepivot_0.5.0_all_20261211.fpk` |
-| FPK 大小 | 371,614 B（约 363 KiB） |
-| FPK SHA256 | `b672b00bda397896cf4808479b393103bc99b7c2d72398747af1ecb3f0de75ae` |
+| FPK 大小 | 372,139 B（约 363 KiB） |
+| FPK SHA256 | `6f7d8065cdb4762cc806ddb3562d7141424b39b100c58bc05c5137cd6216a2b8` |
 | 签名证书指纹 | `0429043f4885d12c…` |
 | 镜像 tag | `kwink/homepivot:0.5.0`（由 `build-fpk` 写入 manifest 与两份 compose） |
 
@@ -25,11 +25,11 @@
 
 前端产物（`apps/web/dist`）：
 
-| 文件 | 原始大小 | gzip | 说明 |
+| 文件 | 原始大小 | gzip（约） | 说明 |
 | --- | --- | --- | --- |
-| `assets/index-*.js` | 291.66 kB | 93.91 kB | 主包，较 0.3.2 的 282.87 kB 约 +9 kB（SceneModel、渲染容器与面板拆分） |
-| `assets/index-*.css` | 47.08 kB | 10.00 kB | 新增引擎切换条与 canvas 样式，约 +0.4 kB |
-| `assets/webgl-scene-*.js` | 600.53 kB | 151.68 kB | three.js 运行时，**仅启用 WebGL 时动态加载**；2D 页面与 SVG 回退不付这份体积 |
+| `assets/index-*.js` | 291.66 kB | 93.9 kB | 主包，较 0.3.2 的 282.87 kB 约 +9 kB（SceneModel、渲染容器与面板拆分） |
+| `assets/index-*.css` | 47.08 kB | 10.0 kB | 新增引擎切换条与 canvas 样式，约 +0.4 kB |
+| `assets/webgl-scene-*.js` | 601.04 kB | 151.8 kB | three.js 运行时，**仅启用 WebGL 时动态加载**；2D 页面与 SVG 回退不付这份体积 |
 
 包体积变化：FPK 因主包增长约 9 kB；WebGL 运行块不进入首屏请求，而是首帧 3D 预览时按需下载并缓存。
 
@@ -40,9 +40,11 @@
 - 预期：近三年中端手机 30–60 fps；老设备可能落在 25–40 fps，表现为旋转时轻微掉帧，但不影响把设备点开与调控；若着色器或浮点纹理初始化失败，渲染循环会捕获异常并自动回退 SVG。
 - 以上为基于实现约束的预期，尚未在真机量化；验收时以设备实测帧率为准。
 
-## 4. 真机验证矩阵（本环境无法自动化）
+## 4. 渲染验证
 
-WebGL 像素与手势无法用现有断言覆盖，以下项目必须在真实浏览器/手机完成：
+已完成的自动化验证：用 headless Chrome（SwiftShader 软件 WebGL）加载独立场景夹具，确认 three.js r187 场景创建成功、canvas 为 960×640、WebGL 上下文可用，并分别截取亮/暗主题画面核对取景、墙体剖切、门窗、设备光球、光源与泛光；据此修正了初始取景过近、暗色墙面过暗、亮色过曝与标签过大的问题。
+
+仍必须在真实浏览器/手机完成（软件渲染不能代表真机 GPU 与触摸手势）：
 
 1. 拖动旋转、滚轮/双指缩放，轨道相机不穿墙、不翻转。
 2. 近侧外墙削低到约 0.14 m、内墙限高约 1.25 m，旋转后剖切面跟随相机方位切换。
