@@ -41,19 +41,41 @@ describe("fnOS 升级回调", () => {
     expect(script).toContain("target 内容");
   });
 
-  it("拉取版本化镜像并重建容器，兼容 PATH 中缺少 docker 的现场", () => {
-    expect(script).toContain("\"$DOCKER\" pull \"${IMAGE_NAME}:${VERSION}\"");
-    expect(script).toContain("\"$DOCKER\" rm -f \"$CONTAINER_NAME\"");
-    expect(script).toContain("up -d --remove-orphans");
+  it("先做镜像可用性检查与拉取，再删除旧容器", () => {
+    const preflight = script.indexOf("\"$DOCKER\" manifest inspect");
+    const pull = script.indexOf("\"$DOCKER\" pull");
+    const remove = script.indexOf("\"$DOCKER\" rm -f \"$CONTAINER_NAME\"");
+    expect(preflight).toBeGreaterThan(0);
+    expect(pull).toBeGreaterThan(preflight);
+    expect(remove).toBeGreaterThan(pull);
+    expect(script).toContain("UPGRADE_STARTED=1");
+    expect(script).toContain("TARGET_IMAGE");
     expect(script).toContain("command -v docker");
     expect(script).toContain("/usr/bin/docker");
   });
 
-  it("始终保留 TRIM_PKGVAR 数据目录，不做递归删除", () => {
+  it("失败时用旧镜像 tag 回滚，回滚失败也明确报错", () => {
+    expect(script).toContain("rollback()");
+    expect(script).toContain("回滚成功");
+    expect(script).toContain("回滚失败");
+    expect(script).toContain("APP_VERSION=\"$OLD_VERSION\"");
+    expect(script).toContain("fail_upgrade");
+  });
+
+  it("已在目标版本时幂等退出，不触碰容器", () => {
+    expect(script).toContain("幂等退出");
+    expect(script).toContain("无需重复升级");
+    const idempotent = script.indexOf("幂等退出");
+    const remove = script.indexOf("\"$DOCKER\" rm -f \"$CONTAINER_NAME\"");
+    expect(idempotent).toBeLessThan(remove);
+  });
+
+  it("始终保留 TRIM_PKGVAR 数据目录，不做递归删除或卷删除", () => {
     expect(script).toContain("TRIM_PKGVAR");
     expect(script).toContain("DATA_DIR=\"${VAR_DIR}/homepivot\"");
     expect(script).toContain("[ -d \"$DATA_DIR\" ]");
     expect(script).not.toMatch(/rm\s+-rf/);
     expect(script).not.toMatch(/docker\s+volume\s+rm/);
+    expect(script).not.toMatch(/compose\s+down/);
   });
 });
