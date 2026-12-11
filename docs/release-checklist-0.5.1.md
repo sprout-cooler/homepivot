@@ -84,7 +84,15 @@
 
 推送过程：`docker buildx build --builder desktop-linux --platform linux/amd64,linux/arm64` 配合 `HTTPS_PROXY` 完成双架构构建与推送，digest 与平台列表一致。
 
-三平台 tag 与发行版：待执行。
+三平台 tag 与发行版已完成：
+
+| 平台 | 结果 | 附件读回 |
+| --- | --- | --- |
+| GitHub | [v0.5.1 发行版](https://github.com/sprout-cooler/homepivot/releases/tag/v0.5.1)（id 478508079） | 匿名下载 378,855 B，SHA256 `0734253c…` 与本地一致 |
+| GitCode | [v0.5.1 发行版](https://gitcode.com/qq_38832318/homepivot/releases/tag/v0.5.1) | 附件已上传；匿名下载受平台限制返回 403，以上传成功回执为准 |
+| Gitee | [v0.5.1 发行版](https://gitee.com/cool_fashion_palace_2514978304/homepivot/releases/tag/v0.5.1)（id 1439566） | 附件已上传；匿名下载返回 403，属平台下载限制，以上传成功回执为准 |
+
+tag 一致性：三远端的 `v0.5.1` 均为注解 tag `49be23e370d24fe49d0a7168ed1b099ae1f59f26`，指向提交 `a5c0be09a78db7abac473308bb7caa5d2a6b2400`。发布后已按发布纪律清理 `releases/` 中的 0.5.0 旧包，仅保留 0.5.1。
 
 ## 6. 回滚
 
