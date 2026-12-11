@@ -75,6 +75,15 @@
   --room-mint-stroke: rgba(121, 224, 189, 0.32);
   --room-amber-fill: rgba(216, 160, 94, 0.055);
   --room-amber-stroke: rgba(216, 160, 94, 0.28);
+  --plan-wall: #ddd7c8;
+  --plan-wall-shared: #cbc4b3;
+  --plan-wall-jamb: #8d8574;
+  --plan-door: #e6ac72;
+  --plan-window: #8cc6f2;
+  --plan-floor-wood: rgba(214, 180, 137, 0.1);
+  --plan-floor-tile: rgba(140, 176, 190, 0.1);
+  --plan-seam: rgba(0, 0, 0, 0.14);
+  --plan-label-halo: rgba(8, 12, 11, 0.85);
   --legend-room-bg: rgba(121, 224, 189, 0.55);
   --legend-room-border: rgba(121, 224, 189, 0.8);
   --pin-ring: #0b0f0e;
@@ -177,6 +186,15 @@ html[data-theme="light"] {
   --room-mint-stroke: rgba(31, 138, 108, 0.38);
   --room-amber-fill: rgba(179, 115, 45, 0.06);
   --room-amber-stroke: rgba(179, 115, 45, 0.34);
+  --plan-wall: #f0eade;
+  --plan-wall-shared: #e4ddcd;
+  --plan-wall-jamb: #a49a86;
+  --plan-door: #b4702a;
+  --plan-window: #2f6f9e;
+  --plan-floor-wood: rgba(196, 150, 96, 0.17);
+  --plan-floor-tile: rgba(90, 130, 140, 0.14);
+  --plan-seam: rgba(60, 50, 35, 0.09);
+  --plan-label-halo: rgba(251, 248, 241, 0.9);
   --legend-room-bg: rgba(31, 138, 108, 0.32);
   --legend-room-border: rgba(31, 138, 108, 0.7);
   --pin-ring: #fbf8f1;
@@ -1417,6 +1435,7 @@ code {
 }
 
 .plan-shell {
+  order: 3;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: 20px;
@@ -1520,14 +1539,103 @@ code {
   border: 0;
 }
 
-.room-shape.room-mint {
-  fill: var(--room-mint-fill);
-  stroke: var(--room-mint-stroke);
+.room-shape {
+  stroke: none;
+  transition: stroke-width 0.12s ease, fill 0.12s ease;
 }
 
-.room-shape.room-amber {
-  fill: var(--room-amber-fill);
-  stroke: var(--room-amber-stroke);
+.room-shape.room-wood {
+  fill: url(#plan-wood);
+}
+
+.room-shape.room-tile {
+  fill: url(#plan-tile);
+}
+
+.room-shape.selected {
+  stroke: var(--accent-bright);
+  stroke-width: 2.5;
+  stroke-dasharray: 7 5;
+}
+
+.plan-wood-base {
+  fill: var(--plan-floor-wood);
+}
+
+.plan-wood-seam {
+  stroke: var(--plan-seam);
+}
+
+.plan-tile-base {
+  fill: var(--plan-floor-tile);
+}
+
+.plan-tile-seam {
+  stroke: var(--plan-seam);
+}
+
+.plan-wall {
+  fill: var(--plan-wall);
+}
+
+.plan-wall-shared {
+  fill: var(--plan-wall-shared);
+}
+
+.plan-door-jamb,
+.plan-window-jamb {
+  stroke: var(--plan-wall-jamb);
+  stroke-width: 1.6;
+  stroke-linecap: butt;
+}
+
+.plan-door-arc {
+  fill: none;
+  stroke: var(--plan-door);
+  stroke-width: 1.1;
+  stroke-dasharray: 4 3;
+  opacity: 0.85;
+}
+
+.plan-door-leaf {
+  stroke: var(--plan-door);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+}
+
+.plan-window-glazing {
+  stroke: var(--plan-window);
+  stroke-width: 1.8;
+  stroke-linecap: butt;
+}
+
+.plan-door.selected .plan-door-leaf,
+.plan-window.selected .plan-window-glazing {
+  stroke: var(--accent-bright);
+  stroke-width: 3;
+}
+
+.plan-opening-hit {
+  stroke: transparent;
+  stroke-width: 26;
+  cursor: grab;
+}
+
+.plan-opening-hit:active {
+  cursor: grabbing;
+}
+
+.plan-scale line {
+  stroke: var(--muted);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.plan-scale text {
+  fill: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .room-group.editable {
@@ -1536,14 +1644,6 @@ code {
 
 .room-group.editable:active {
   cursor: grabbing;
-}
-
-.room-shape {
-  transition: stroke-width 0.12s ease, fill 0.12s ease;
-}
-
-.room-shape.selected {
-  stroke-width: 2.5;
 }
 
 .room-handle {
@@ -1592,9 +1692,13 @@ code {
 .room-label {
   fill: var(--text-soft);
   font-family: var(--font-ui);
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.02em;
+  paint-order: stroke;
+  stroke: var(--plan-label-halo);
+  stroke-width: 3.5;
+  stroke-linejoin: round;
 }
 
 .device-pin {
@@ -1626,8 +1730,15 @@ code {
 .device-label {
   fill: var(--text);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 600;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.device-pin:hover .device-label,
+.device-pin.active .device-label {
+  opacity: 0.9;
 }
 
 /* 视图切换与比例标定 */
@@ -1677,8 +1788,24 @@ code {
 .room-area {
   fill: var(--muted);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
+  paint-order: stroke;
+  stroke: var(--plan-label-halo);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+.room-dims {
+  fill: var(--text-soft);
+  opacity: 0.78;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  paint-order: stroke;
+  stroke: var(--plan-label-halo);
+  stroke-width: 3;
+  stroke-linejoin: round;
 }
 
 .legend-dot.calibration {
@@ -3112,6 +3239,7 @@ code {
 /* 全屋面积看板 */
 
 .area-board {
+  order: 4;
   display: grid;
   grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
   gap: 18px;

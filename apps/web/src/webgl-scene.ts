@@ -3,12 +3,18 @@ import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import type { Entity } from "../../../packages/shared/src/index";
+import { floorKindForRoom } from "./plan-render";
+import { buildFurniture, type FurnitureMaterial, type FurniturePiece } from "./scene-furniture";
+import { makeBackgroundTexture, makeContactShadowTexture, makeFloorTexture } from "./scene-textures";
 import {
   wallPanelsFor,
   wallPointAt,
   wallVisibleHeight,
   type SceneModel,
+  type SceneOpening,
   type ScenePoint,
   type SceneWall
 } from "./scene-model";
@@ -17,10 +23,11 @@ import { MAX_SHADOW_LIGHTS, deviceLightTarget, kelvinToRgb } from "./lighting";
 /**
  * WebGL 娃娃屋预览（three.js）。
  *
- * 几何全部来自 SceneModel，本模块只做三件事：
- * 1. 把墙板/地面/门窗挤出成网格，按相机方位做剖切；
+ * 几何全部来自 SceneModel 与 scene-furniture，本模块只做四件事：
+ * 1. 把底座、地面材质、墙体（带深色墙帽）、门窗与家具组装成场景；
  * 2. 每台可控设备挂一盏真实光源，亮度/色温随实体状态缓动，最多 4 盏投影；
- * 3. 轨道相机、raycast 拾取与设备锚点投影，交互语义与 SVG 回退视图一致。
+ * 3. 轨道相机、raycast 拾取与设备锚点投影，交互语义与 SVG 回退视图一致；
+ * 4. 曝光、泛光、环境光与阴影参数对齐参考实现的夜间娃娃屋观感。
  *
  * three.js 只在这个模块里静态引用，组件通过动态 import 加载，保证 2D 页面
  * 不会为首屏付出 WebGL 体积。
@@ -33,6 +40,32 @@ const MOVE_THRESHOLD = 6;
 const ANCHOR_INTERVAL = 50;
 const MAX_PITCH = 1.35;
 const MIN_PITCH = 0.32;
+/** 窗洞玻璃与窗框厚度（米），窗框比玻璃厚一点才有窗棂感。 */
+const GLASS_THICKNESS = 0.03;
+const FRAME_BAR = 0.07;
+
+const FURNITURE_COLORS: Record<"dark" | "light", Record<FurnitureMaterial, string>> = {
+  dark: {
+    wood: "#7c5c40",
+    linen: "#ddd6c8",
+    fabric: "#46565d",
+    ceramic: "#d7dfe4",
+    metal: "#8f9aa6",
+    rug: "#2f3c49",
+    dark: "#2b3342",
+    green: "#3f6b52"
+  },
+  light: {
+    wood: "#a9784c",
+    linen: "#efe6d6",
+    fabric: "#6f7b80",
+    ceramic: "#f1f3f3",
+    metal: "#a9b2bb",
+    rug: "#bfb4a2",
+    dark: "#5c4736",
+    green: "#5c845f"
+  }
+};
 
 export interface SceneAnchor {
   x: number;
@@ -69,6 +102,7 @@ export interface WebGLSceneHandle {
 interface DeviceObject {
   entityId: string;
   orb: THREE.Mesh;
+  halo: THREE.Sprite;
   hit: THREE.Mesh;
   label: THREE.Sprite;
   labelName: string;
@@ -91,7 +125,10 @@ function disposeObject(root: THREE.Object3D): void {
     const materials = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
     for (const material of materials) {
       const map = (material as THREE.MeshStandardMaterial).map;
-      map?.dispose();
+      // 地面贴图按主题缓存复用，重建场景时不能跟着材质一起销毁。
+      if (map && map.userData.persistent !== true) {
+        map.dispose();
+      }
       material.dispose();
     }
   });
@@ -104,16 +141,38 @@ function makeLabelTexture(text: string, color: string): THREE.CanvasTexture {
   const context = canvas.getContext("2d");
   if (context) {
     context.clearRect(0, 0, canvas.width, canvas.height);
-    context.font = "600 48px system-ui, -apple-system, 'Segoe UI', sans-serif";
+    context.font = "600 44px system-ui, -apple-system, 'Segoe UI', sans-serif";
     context.textAlign = "center";
     context.textBaseline = "middle";
     context.shadowColor = "rgba(0, 0, 0, 0.55)";
-    context.shadowBlur = 12;
+    context.shadowBlur = 14;
     context.fillStyle = color;
     context.fillText(text.length > 14 ? `${text.slice(0, 13)}…` : text, canvas.width / 2, canvas.height / 2);
   }
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+/** 设备光晕：一张径向渐变贴图，做成始终面向相机的 sprite。 */
+function makeHaloTexture(color: string): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext("2d");
+  if (context) {
+    const gradient = context.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    gradient.addColorStop(0, color);
+    gradient.addColorStop(0.35, `${color}66`);
+    gradient.addColorStop(1, `${color}00`);
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, size, size);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.userData.persistent = true;
   texture.needsUpdate = true;
   return texture;
 }
@@ -125,47 +184,62 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   let entityMap = new Map(entities.map((entity) => [entity.id, entity]));
   let selectedId: string | null = null;
   let anchorTargetId: string | null = null;
+  let hoverId: string | null = null;
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: true,
+    antialias: false,
     powerPreference: "high-performance"
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.15;
+  renderer.toneMappingExposure = 1.05;
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(FOV, 1, 0.05, 400);
+  scene.background = new THREE.Color(model.palette.background);
+  const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 400);
 
-  const composer = new EffectComposer(renderer);
+  // HDR 渲染目标 + 4x MSAA：泛光需要浮点缓冲，抗锯齿由 composer 承担。
+  const composerTarget = new THREE.WebGLRenderTarget(1, 1, {
+    type: THREE.HalfFloatType,
+    samples: 4
+  });
+  const composer = new EffectComposer(renderer, composerTarget);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.26, 0.55, 0.85);
+  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.34, 0.5, 1.0);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
+  // 程序化环境贴图给金属/玻璃一点层次，强度压低，避免冲淡夜间氛围。
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const environment = new RoomEnvironment();
+  const environmentMap = pmrem.fromScene(environment, 0.04).texture;
+  scene.environment = environmentMap;
+  scene.environmentIntensity = 0.22;
+  environment.dispose();
+  pmrem.dispose();
+
   const shellGroup = new THREE.Group();
+  const furnitureGroup = new THREE.Group();
   const deviceGroup = new THREE.Group();
   const lightGroup = new THREE.Group();
-  scene.add(shellGroup, deviceGroup, lightGroup);
+  scene.add(shellGroup, furnitureGroup, deviceGroup, lightGroup);
 
-  const hemisphere = new THREE.HemisphereLight(0xdfe8ff, 0x1a2420, 1.0);
-  const keyLight = new THREE.DirectionalLight(0xfff4e4, 2.2);
-  keyLight.castShadow = true;
-  keyLight.shadow.mapSize.set(1024, 1024);
-  keyLight.shadow.bias = -0.0008;
-  const fillLight = new THREE.DirectionalLight(0x8fb6ff, 0.6);
-  scene.add(hemisphere, keyLight, keyLight.target, fillLight, fillLight.target);
+  const hemisphere = new THREE.HemisphereLight(0x8ea6ff, 0x0b0e17, 0.42);
+  const moon = new THREE.DirectionalLight(0xa9c0ff, 0.6);
+  moon.castShadow = true;
+  moon.shadow.mapSize.set(2048, 2048);
+  moon.shadow.bias = -0.0006;
+  moon.shadow.normalBias = 0.04;
+  moon.shadow.radius = 4;
+  const fillLight = new THREE.DirectionalLight(0x6f86b8, 0.18);
+  scene.add(hemisphere, moon, moon.target, fillLight, fillLight.target);
 
-  const groundMaterial = new THREE.MeshStandardMaterial({ color: model.palette.ground, roughness: 1, metalness: 0 });
-  const ground = new THREE.Mesh(new THREE.CircleGeometry(1, 64), groundMaterial);
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.y = -0.02;
-  ground.receiveShadow = true;
-  scene.add(ground);
+  const haloTexture = makeHaloTexture("#ffd9a8");
+  const contactShadowTexture = makeContactShadowTexture();
 
   const deviceObjects = new Map<string, DeviceObject>();
   const lights: LightEntry[] = [];
@@ -210,6 +284,25 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     );
   }
 
+  function addPlinth(radius: number): void {
+    const bounds = model.bounds;
+    const width = Math.max(1.2, (bounds.maxX - bounds.minX) * model.unitScale + 0.7);
+    const depth = Math.max(1.2, (bounds.maxY - bounds.minY) * model.unitScale + 0.7);
+    const material = new THREE.MeshStandardMaterial({
+      color: model.palette.ground,
+      roughness: 0.92,
+      metalness: 0.04
+    });
+    const plinth = new THREE.Mesh(
+      new RoundedBoxGeometry(width, 0.3, depth, 3, Math.min(0.09, radius * 0.02)),
+      material
+    );
+    plinth.position.set(0, -0.152, 0);
+    plinth.receiveShadow = true;
+    plinth.name = "plinth";
+    shellGroup.add(plinth);
+  }
+
   function frameModel(reset: boolean): void {
     const bounds = model.bounds;
     const center = toWorld((bounds.minX + bounds.maxX) / 2, (bounds.minY + bounds.maxY) / 2);
@@ -220,20 +313,17 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       azimuth = Math.PI / 4;
       pitch = 0.8;
     }
-    const groundRadius = Math.max(radius * 2.4, 2);
-    ground.scale.setScalar(groundRadius);
-    ground.position.set(0, -0.02, 0);
-    keyLight.position.set(radius * 1.6, Math.max(6, model.wallHeight * model.unitScale * 3.4), radius * 1.1);
-    keyLight.target.position.set(0, 0, 0);
+    moon.position.set(radius * 1.6, Math.max(6, model.wallHeight * model.unitScale * 3.4), radius * 1.1);
+    moon.target.position.set(0, 0, 0);
     fillLight.position.set(-radius * 1.4, Math.max(3, model.wallHeight * model.unitScale * 1.6), -radius * 1.2);
     fillLight.target.position.set(0, 0, 0);
-    keyLight.shadow.camera.left = -radius * 1.6;
-    keyLight.shadow.camera.right = radius * 1.6;
-    keyLight.shadow.camera.top = radius * 1.6;
-    keyLight.shadow.camera.bottom = -radius * 1.6;
-    keyLight.shadow.camera.near = 0.5;
-    keyLight.shadow.camera.far = Math.max(20, radius * 8);
-    keyLight.shadow.camera.updateProjectionMatrix();
+    moon.shadow.camera.left = -radius * 1.7;
+    moon.shadow.camera.right = radius * 1.7;
+    moon.shadow.camera.top = radius * 1.7;
+    moon.shadow.camera.bottom = -radius * 1.7;
+    moon.shadow.camera.near = 0.5;
+    moon.shadow.camera.far = Math.max(20, radius * 8);
+    moon.shadow.camera.updateProjectionMatrix();
   }
 
   function applyCamera(): void {
@@ -247,32 +337,50 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     camera.updateMatrixWorld();
   }
 
-  function wallMaterial(wall: SceneWall, visibleHeight: number): THREE.MeshStandardMaterial {
+  function wallSideColor(wall: SceneWall, visibleHeight: number): string {
     const palette = model.palette;
-    const color = wall.kind === "shared"
-      ? palette.wallInterior
-      : visibleHeight < wall.height - 0.5
-        ? palette.wallCurb
-        : palette.wallExterior;
-    return new THREE.MeshStandardMaterial({
-      color,
-      roughness: 0.86,
-      metalness: 0.04,
-      side: THREE.DoubleSide
-    });
+    if (wall.kind === "shared") {
+      return palette.wallInterior;
+    }
+    return visibleHeight < wall.height - 0.5 ? palette.wallCurb : palette.wallExterior;
   }
 
+  /**
+   * 墙段挤出：盒子顶面换成深色墙帽，剖切后的墙体像被刀切开一样有厚度；
+   * 外墙两端各补半个墙厚，阳角才不会漏缝。
+   */
   function addWall(wall: SceneWall, visibleHeight: number): void {
-    const thickness = Math.max(0.02, model.wallThickness * model.unitScale);
+    const thicknessPx = Math.max(0.02, model.wallThickness);
+    const thickness = thicknessPx * model.unitScale;
     const panels = wallPanelsFor(wall, visibleHeight);
-    const material = wallMaterial(wall, visibleHeight);
     const rotation = -Math.atan2(wall.b.y - wall.a.y, wall.b.x - wall.a.x);
+    const side = new THREE.MeshStandardMaterial({
+      color: wallSideColor(wall, visibleHeight),
+      roughness: 0.95,
+      metalness: 0.02
+    });
+    const cap = new THREE.MeshStandardMaterial({
+      color: model.palette.wallTop,
+      roughness: 0.82,
+      metalness: 0.04
+    });
+    const materials = [side, side, cap, side, side, side];
     for (const panel of panels) {
-      const length = Math.max(0.01, (panel.u1 - panel.u0) * model.unitScale);
+      let u0 = panel.u0;
+      let u1 = panel.u1;
+      if (wall.kind === "exterior") {
+        if (u0 <= 0.5) {
+          u0 -= thicknessPx / 2;
+        }
+        if (u1 >= wall.length - 0.5) {
+          u1 += thicknessPx / 2;
+        }
+      }
+      const length = Math.max(0.01, (u1 - u0) * model.unitScale);
       const height = Math.max(0.01, (panel.z1 - panel.z0) * model.unitScale);
-      const center = wallPointAt(wall, (panel.u0 + panel.u1) / 2, 0);
+      const center = wallPointAt(wall, (u0 + u1) / 2, 0);
       const world = toWorld(center.x, center.y);
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(length, height, thickness), material);
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(length, height, thickness), materials);
       mesh.position.set(world.x, (panel.z0 + panel.z1) / 2 * model.unitScale, world.z);
       mesh.rotation.y = rotation;
       mesh.castShadow = true;
@@ -281,108 +389,189 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     }
   }
 
-  function addFloor(outline: ScenePoint[], index: number): void {
+  function addFloor(outline: ScenePoint[], index: number, kind: "wood" | "tile"): void {
     if (outline.length < 3) {
       return;
     }
     const shape = new THREE.Shape();
     outline.forEach((point, pointIndex) => {
       const world = toWorld(point.x, point.y);
+      // Shape 在 XY 平面构建，旋转 -90° 后 x→x、y→z，法线正好朝上。
       if (pointIndex === 0) {
-        shape.moveTo(world.x, world.z);
+        shape.moveTo(world.x, -world.z);
       } else {
-        shape.lineTo(world.x, world.z);
+        shape.lineTo(world.x, -world.z);
       }
     });
     shape.closePath();
     const geometry = new THREE.ShapeGeometry(shape);
-    geometry.rotateX(Math.PI / 2);
-    const color = new THREE.Color(model.palette.floor);
-    if (index % 2 === 1) {
-      color.multiplyScalar(0.86);
-    }
-    const mesh = new THREE.Mesh(
-      geometry,
-      new THREE.MeshStandardMaterial({
-        color,
-        roughness: 0.95,
-        metalness: 0,
-        side: THREE.DoubleSide
-      })
-    );
+    geometry.rotateX(-Math.PI / 2);
+    const texture = makeFloorTexture(kind, model.theme);
+    const material = new THREE.MeshStandardMaterial({
+      color: index % 2 === 1 ? "#ececec" : "#ffffff",
+      map: texture,
+      roughness: 0.88,
+      metalness: 0
+    });
+    const mesh = new THREE.Mesh(geometry, material);
     mesh.position.y = 0.012;
     mesh.receiveShadow = true;
     shellGroup.add(mesh);
+  }
 
-    // 房间边界单独描边，剖切后仍能一眼分清房间范围。
-    const outlineGeometry = new THREE.EdgesGeometry(geometry, 30);
-    const line = new THREE.LineSegments(
-      outlineGeometry,
-      new THREE.LineBasicMaterial({ color: model.palette.floorEdge, transparent: true, opacity: 0.55 })
+  function openingTransform(wall: SceneWall, opening: SceneOpening): {
+    group: THREE.Group;
+    width: number;
+    sill: number;
+    head: number;
+  } {
+    const rotation = -Math.atan2(wall.b.y - wall.a.y, wall.b.x - wall.a.x);
+    const center = wallPointAt(wall, (opening.u0 + opening.u1) / 2, 0);
+    const world = toWorld(center.x, center.y);
+    const group = new THREE.Group();
+    group.position.set(world.x, 0, world.z);
+    group.rotation.y = rotation;
+    return {
+      group,
+      width: Math.max(0.01, (opening.u1 - opening.u0) * model.unitScale),
+      sill: opening.sill * model.unitScale,
+      head: opening.head * model.unitScale
+    };
+  }
+
+  function addWindow(wall: SceneWall, opening: SceneOpening): void {
+    const { group, width, sill, head } = openingTransform(wall, opening);
+    const height = Math.max(0.01, head - sill);
+    const glass = new THREE.Mesh(
+      new THREE.BoxGeometry(width - 0.03, height - 0.03, GLASS_THICKNESS),
+      new THREE.MeshPhysicalMaterial({
+        color: model.palette.glass,
+        emissive: model.palette.glass,
+        emissiveIntensity: model.theme === "light" ? 0.08 : 0.26,
+        transparent: true,
+        opacity: model.theme === "light" ? 0.32 : 0.2,
+        roughness: 0.06,
+        metalness: 0.1
+      })
     );
-    line.position.y = 0.016;
-    shellGroup.add(line);
+    glass.position.y = sill + height / 2;
+    group.add(glass);
+
+    const frameMaterial = new THREE.MeshStandardMaterial({
+      color: model.palette.frame,
+      roughness: 0.45,
+      metalness: 0.18
+    });
+    const barDepth = Math.max(0.05, model.wallThickness * model.unitScale * 0.9);
+    const horizontal = new THREE.BoxGeometry(width, FRAME_BAR, barDepth);
+    const top = new THREE.Mesh(horizontal, frameMaterial);
+    top.position.set(0, head - FRAME_BAR / 2, 0);
+    const bottom = new THREE.Mesh(horizontal, frameMaterial);
+    bottom.position.set(0, sill + FRAME_BAR / 2, 0);
+    const vertical = new THREE.BoxGeometry(FRAME_BAR, height, barDepth);
+    const left = new THREE.Mesh(vertical, frameMaterial);
+    left.position.set(-width / 2 + FRAME_BAR / 2, sill + height / 2, 0);
+    const right = new THREE.Mesh(vertical, frameMaterial);
+    right.position.set(width / 2 - FRAME_BAR / 2, sill + height / 2, 0);
+    for (const bar of [top, bottom, left, right]) {
+      bar.castShadow = true;
+      group.add(bar);
+    }
+    shellGroup.add(group);
   }
 
   function addOpenings(wall: SceneWall, visibleHeight: number): void {
-    const rotation = -Math.atan2(wall.b.y - wall.a.y, wall.b.x - wall.a.x);
-    const thickness = Math.max(0.02, model.wallThickness * model.unitScale);
+    // 门洞只留墙上的缺口：剖切后门扇会挡住视线，参考实现也只在远侧保留门扇。
     for (const opening of wall.openings) {
-      const sill = Math.min(opening.sill, visibleHeight);
       const head = Math.min(opening.head, visibleHeight);
-      if (head - sill < 0.5 || sill >= visibleHeight - 0.5) {
+      if (head - opening.sill < 0.5 || opening.sill >= visibleHeight - 0.5) {
         continue;
       }
-      const width = Math.max(0.01, (opening.u1 - opening.u0) * model.unitScale);
-      const height = Math.max(0.01, (head - sill) * model.unitScale);
-      const center = wallPointAt(wall, (opening.u0 + opening.u1) / 2, 0);
-      const world = toWorld(center.x, center.y);
-      if (opening.kind === "door") {
-        const leaf = new THREE.Mesh(
-          new THREE.BoxGeometry(width * 0.94, height * 0.98, Math.max(0.02, thickness * 0.3)),
-          new THREE.MeshStandardMaterial({ color: model.palette.door, roughness: 0.6, metalness: 0.1 })
-        );
-        leaf.position.set(world.x, ((sill + head) / 2) * model.unitScale, world.z);
-        leaf.rotation.y = rotation;
-        leaf.castShadow = true;
-        shellGroup.add(leaf);
-        continue;
+      if (opening.kind === "window") {
+        addWindow(wall, opening);
       }
-      const glass = new THREE.Mesh(
-        new THREE.BoxGeometry(width, height, Math.max(0.012, thickness * 0.16)),
-        new THREE.MeshPhysicalMaterial({
-          color: model.palette.glass,
+    }
+  }
+
+  function furnitureMaterial(kind: FurnitureMaterial): THREE.MeshStandardMaterial {
+    const palette = FURNITURE_COLORS[model.theme];
+    const rough: Record<FurnitureMaterial, number> = {
+      wood: 0.72,
+      linen: 0.9,
+      fabric: 0.88,
+      ceramic: 0.35,
+      metal: 0.32,
+      rug: 1,
+      dark: 0.68,
+      green: 0.9
+    };
+    return new THREE.MeshStandardMaterial({
+      color: palette[kind],
+      roughness: rough[kind],
+      metalness: kind === "metal" ? 0.6 : 0.02
+    });
+  }
+
+  function addFurniture(piece: FurniturePiece, materials: Map<FurnitureMaterial, THREE.MeshStandardMaterial>): void {
+    let material = materials.get(piece.material);
+    if (!material) {
+      material = furnitureMaterial(piece.material);
+      materials.set(piece.material, material);
+    }
+    const width = Math.max(0.02, piece.widthM);
+    const depth = Math.max(0.02, piece.depthM);
+    const height = Math.max(0.01, piece.heightM);
+    const radius = Math.max(0.004, Math.min(width, depth, height) * piece.round);
+    const geometry = new RoundedBoxGeometry(width, height, depth, 2, radius);
+    const mesh = new THREE.Mesh(geometry, material);
+    const world = toWorld(piece.x, piece.y);
+    mesh.position.set(world.x, piece.liftM + height / 2, world.z);
+    mesh.rotation.y = piece.rotation;
+    mesh.castShadow = piece.material !== "rug";
+    mesh.receiveShadow = true;
+    furnitureGroup.add(mesh);
+
+    // 家具落点的软阴影：一张渐变贴图铺在地上，比逐件投影便宜也更柔和。
+    if (piece.material !== "rug" && piece.liftM < 0.05 && height > 0.2) {
+      const shadow = new THREE.Mesh(
+        new THREE.PlaneGeometry(width * 1.3, depth * 1.3),
+        new THREE.MeshBasicMaterial({
+          map: contactShadowTexture,
           transparent: true,
-          opacity: model.theme === "light" ? 0.46 : 0.34,
-          roughness: 0.08,
-          metalness: 0,
-          side: THREE.DoubleSide
+          opacity: 0.5,
+          depthWrite: false
         })
       );
-      glass.position.set(world.x, ((sill + head) / 2) * model.unitScale, world.z);
-      glass.rotation.y = rotation;
-      shellGroup.add(glass);
-      const frame = new THREE.LineSegments(
-        new THREE.EdgesGeometry(glass.geometry),
-        new THREE.LineBasicMaterial({ color: model.palette.frame, transparent: true, opacity: 0.7 })
-      );
-      frame.position.copy(glass.position);
-      frame.rotation.copy(glass.rotation);
-      shellGroup.add(frame);
+      shadow.rotation.x = -Math.PI / 2;
+      shadow.position.set(world.x, 0.02, world.z);
+      shadow.renderOrder = 1;
+      furnitureGroup.add(shadow);
+    }
+  }
+
+  function buildFurnitureGroup(): void {
+    disposeObject(furnitureGroup);
+    furnitureGroup.clear();
+    const pieces = buildFurniture(model.rooms, model.metersPerPixel);
+    const materials = new Map<FurnitureMaterial, THREE.MeshStandardMaterial>();
+    for (const piece of pieces) {
+      addFurniture(piece, materials);
     }
   }
 
   function buildShell(): void {
     disposeObject(shellGroup);
     shellGroup.clear();
+    addPlinth(houseSpan() / 2);
     for (const [index, room] of model.rooms.entries()) {
-      addFloor(room.outline, index);
+      addFloor(room.outline, index, floorKindForRoom(room.name));
     }
     for (const wall of model.walls) {
       const visibleHeight = wallVisibleHeight(wall, model.cutaway);
       addWall(wall, visibleHeight);
       addOpenings(wall, visibleHeight);
     }
+    buildFurnitureGroup();
     renderer.shadowMap.needsUpdate = true;
   }
 
@@ -395,7 +584,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     lights.length = 0;
     hitMeshes.length = 0;
 
-    const orbRadius = Math.max(0.09, model.wallThickness * model.unitScale);
+    const orbRadius = Math.max(0.11, model.wallThickness * model.unitScale * 1.3);
     const lightDistance = Math.max(4, model.wallHeight * model.unitScale * 2.6);
     for (const device of model.devices) {
       const world = toWorld(device.x, device.y);
@@ -403,24 +592,29 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       const name = entity?.name ?? device.entityId;
       const stemHeight = Math.max(0.2, device.height * model.unitScale);
 
-      const stem = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.012, 0.012, stemHeight, 8),
-        new THREE.MeshBasicMaterial({ color: model.palette.device, transparent: true, opacity: 0.35 })
-      );
-      stem.position.set(world.x, stemHeight / 2, world.z);
-      deviceGroup.add(stem);
-
       const material = new THREE.MeshStandardMaterial({
         color: model.palette.device,
         emissive: model.palette.device,
-        emissiveIntensity: 0.35,
-        roughness: 0.35,
-        metalness: 0.15
+        emissiveIntensity: 0.18,
+        roughness: 0.3,
+        metalness: 0.2
       });
-      const orb = new THREE.Mesh(new THREE.SphereGeometry(orbRadius, 20, 14), material);
+      const orb = new THREE.Mesh(new THREE.SphereGeometry(orbRadius, 24, 16), material);
       orb.position.set(world.x, stemHeight, world.z);
       orb.castShadow = false;
       deviceGroup.add(orb);
+
+      const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: haloTexture,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      }));
+      halo.position.copy(orb.position);
+      halo.scale.setScalar(orbRadius * 6);
+      halo.renderOrder = 9;
+      deviceGroup.add(halo);
 
       const hit = new THREE.Mesh(
         new THREE.SphereGeometry(Math.max(0.35, orbRadius * 2.6), 10, 8),
@@ -434,17 +628,20 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       const label = new THREE.Sprite(new THREE.SpriteMaterial({
         map: makeLabelTexture(name, model.palette.label),
         transparent: true,
-        depthWrite: false
+        depthWrite: false,
+        depthTest: false
       }));
-      label.position.set(world.x, stemHeight + orbRadius * 2.2, world.z);
-      label.scale.set(1.05, 0.26, 1);
+      label.position.set(world.x, stemHeight + orbRadius * 2.4, world.z);
+      label.scale.set(1.0, 0.25, 1);
       label.renderOrder = 10;
+      label.visible = false;
       deviceGroup.add(label);
 
       const solid = new THREE.Vector3(world.x, stemHeight, world.z);
       deviceObjects.set(device.entityId, {
         entityId: device.entityId,
         orb,
+        halo,
         hit,
         label,
         labelName: name,
@@ -491,18 +688,20 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       if (target.active) {
         const rgb = kelvinToRgb(target.kelvin);
         entry.targetColor.setRGB(rgb.r, rgb.g, rgb.b);
+        // 参考实现的亮度曲线：按亮度做 1.5 次幂压缩，低亮度时也不至于完全黑掉。
         entry.targetIntensity = entity.domain === "light"
-          ? 1.2 + target.intensity * 4.2
-          : 0.45 + target.intensity * 1.1;
+          ? 1.6 + 13 * Math.pow(target.intensity, 1.5)
+          : 0.6 + 2.2 * target.intensity;
         active.push(entry);
-        object.material.color.set(model.palette.deviceActive);
-        object.material.emissive.set(model.palette.deviceActive);
-        object.material.emissiveIntensity = 0.65;
+        object.material.color.setRGB(rgb.r, rgb.g, rgb.b);
+        object.material.emissive.setRGB(rgb.r, rgb.g, rgb.b);
+        object.material.emissiveIntensity = 0.8 + 1.7 * Math.pow(target.intensity, 0.7);
+        (object.halo.material as THREE.SpriteMaterial).color.setRGB(rgb.r, rgb.g, rgb.b);
       } else {
         entry.targetIntensity = 0;
         object.material.color.set(model.palette.device);
         object.material.emissive.set(model.palette.device);
-        object.material.emissiveIntensity = 0.22;
+        object.material.emissiveIntensity = 0.16;
       }
     }
     // 阴影只给最亮的若干盏，其余光源仅发光，控制移动端阴影贴图开销。
@@ -525,28 +724,34 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   function applySelection(): void {
     for (const [entityId, object] of deviceObjects) {
       const selected = entityId === selectedId;
-      object.orb.scale.setScalar(selected ? 1.45 : 1);
+      const focused = selected || entityId === hoverId;
+      object.orb.scale.setScalar(selected ? 1.4 : 1);
       object.hit.scale.setScalar(selected ? 1.2 : 1);
-      if (!entityMap.has(entityId)) {
-        continue;
+      object.label.visible = focused;
+      // 选中只放大与显示名称，灯本身的色温发光交给 applyEntities 决定。
+      if (selected && entityMap.has(entityId)) {
+        object.material.emissiveIntensity = Math.max(object.material.emissiveIntensity, 1.2);
       }
-      const active = object.material.emissiveIntensity > 0.7;
-      object.material.emissive.set(selected ? model.palette.deviceActive : (active ? model.palette.deviceActive : model.palette.device));
     }
   }
 
   function applyTheme(): void {
     const palette = model.palette;
-    scene.background = new THREE.Color(palette.background);
+    scene.background = makeBackgroundTexture(model.theme);
     renderer.setClearColor(palette.background, 1);
-    groundMaterial.color.set(palette.ground);
-    hemisphere.color.set(model.theme === "light" ? 0xfdfbf6 : 0xdfe8ff);
-    hemisphere.groundColor.set(palette.ground);
-    hemisphere.intensity = model.theme === "light" ? 1.1 : 1.0;
-    keyLight.intensity = model.theme === "light" ? 1.55 : 2.2;
-    fillLight.intensity = model.theme === "light" ? 0.4 : 0.6;
-    renderer.toneMappingExposure = model.theme === "light" ? 1.0 : 1.15;
-    bloom.strength = model.theme === "light" ? 0.1 : 0.26;
+    const light = model.theme === "light";
+    hemisphere.color.set(light ? 0xfdfbf6 : 0x8ea6ff);
+    hemisphere.groundColor.set(light ? 0xd9cfbe : 0x171008);
+    hemisphere.intensity = light ? 0.7 : 0.32;
+    moon.color.set(light ? 0xfff2dc : 0xa9c0ff);
+    moon.intensity = light ? 1.45 : 0.5;
+    fillLight.color.set(light ? 0xd7e2ff : 0x6f86b8);
+    fillLight.intensity = light ? 0.2 : 0.16;
+    renderer.toneMappingExposure = light ? 0.86 : 1.06;
+    scene.environmentIntensity = light ? 0.22 : 0.2;
+    bloom.strength = light ? 0.06 : 0.46;
+    bloom.radius = light ? 0.4 : 0.56;
+    bloom.threshold = light ? 1.05 : 1.0;
   }
 
   function pickEntity(event: PointerEvent): string | null {
@@ -632,7 +837,12 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     const previous = activePointers.get(event.pointerId);
     if (!previous) {
       if (event.pointerType === "mouse") {
-        canvas.style.cursor = pickEntity(event) ? "pointer" : "grab";
+        const hovered = pickEntity(event);
+        canvas.style.cursor = hovered ? "pointer" : "grab";
+        if (hovered !== hoverId) {
+          hoverId = hovered;
+          applySelection();
+        }
       }
       return;
     }
@@ -723,6 +933,14 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       entry.light.intensity = nextIntensity;
       entry.light.color.lerp(entry.targetColor, factor);
       entry.light.visible = nextIntensity > 0.01;
+      const object = deviceObjects.get(entry.entityId);
+      if (object) {
+        const material = object.halo.material as THREE.SpriteMaterial;
+        const targetOpacity = nextIntensity > 0.05
+          ? Math.min(0.55, 0.18 + nextIntensity * 0.06)
+          : 0;
+        material.opacity += (targetOpacity - material.opacity) * factor;
+      }
     }
   }
 
@@ -845,9 +1063,11 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       canvas.removeEventListener("pointercancel", onPointerCancel);
       canvas.removeEventListener("wheel", onWheel);
       disposeObject(shellGroup);
+      disposeObject(furnitureGroup);
       disposeObject(deviceGroup);
       disposeObject(lightGroup);
-      disposeObject(ground);
+      haloTexture.dispose();
+      environmentMap.dispose();
       composer.dispose();
       renderer.dispose();
     }

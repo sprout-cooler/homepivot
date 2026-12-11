@@ -164,36 +164,41 @@ export interface SceneModel {
   palette: ScenePalette;
 }
 
+/**
+ * 暗色主题按参考实现对齐：深夜蓝背景、深色底座、浅灰泥墙面配深色墙帽，
+ * 玻璃偏冷光，设备高亮用薄荷绿，暖色只留给灯。
+ */
 const DARK_PALETTE: ScenePalette = {
-  background: "#0b1110",
-  ground: "#0f1716",
-  floor: "#1b2925",
-  floorEdge: "#34524a",
-  wallExterior: "#41544c",
-  wallInterior: "#31423b",
-  wallTop: "#52675d",
-  wallCurb: "#3a4d46",
-  door: "#c98a4f",
-  glass: "#a9d1ff",
-  frame: "#d8ebff",
+  background: "#0a0e1a",
+  ground: "#141927",
+  floor: "#2a3345",
+  floorEdge: "#3f5a7a",
+  wallExterior: "#ddd6c7",
+  wallInterior: "#cfc8b9",
+  wallTop: "#262b3a",
+  wallCurb: "#dcd6c9",
+  door: "#b9793f",
+  glass: "#8fc3ff",
+  frame: "#e6eef7",
   device: "#f4c98d",
-  deviceActive: "#86e8c6",
+  deviceActive: "#8ef0cf",
   label: "#f2f6f1",
   muted: "#8b9b94"
 };
 
+/** 亮色主题是日照模型：暖米色底、浅木色与乳白墙面，墙帽压成暖灰。 */
 const LIGHT_PALETTE: ScenePalette = {
-  background: "#f4f1e9",
-  ground: "#ddd6c8",
-  floor: "#dfe6de",
-  floorEdge: "#1f8a6c",
-  wallExterior: "#ece4d4",
-  wallInterior: "#ded4c1",
-  wallTop: "#cec2aa",
-  wallCurb: "#e4dbca",
+  background: "#efe9db",
+  ground: "#cabca2",
+  floor: "#e6ddcc",
+  floorEdge: "#c9bfa9",
+  wallExterior: "#e3d5bd",
+  wallInterior: "#d6c8b0",
+  wallTop: "#a8977b",
+  wallCurb: "#ddd0b8",
   door: "#a9641f",
   glass: "#2f6f9e",
-  frame: "#47799f",
+  frame: "#fbf7ef",
   device: "#a9641f",
   deviceActive: "#1f8a6c",
   label: "#24302b",

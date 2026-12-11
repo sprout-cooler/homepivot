@@ -38,6 +38,18 @@ import {
   type VertexEditOptions
 } from "../room-editor";
 import { detectEnclosedRegionGroups, mapPixelRegionToCanvas, rgbaToWallMask } from "../floorplan-detect";
+import {
+  doorGeometry,
+  floorKindForRoom,
+  gridPlan,
+  roomDimensionLabel,
+  scaleBarPlan,
+  solidSpans,
+  wallPoint,
+  wallQuad,
+  wallThicknessFor,
+  windowGeometry
+} from "../plan-render";
 
 interface DevicePoint { entityId: string; x: number; y: number }
 interface Layout {
@@ -283,6 +295,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       return;
     }
     event.stopPropagation();
+    setSelected(entityId);
     dragRef.current = { kind: "device", entityId };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -958,6 +971,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const selectedRoom = selectedRooms.length === 1 ? selectedRooms[0] : null;
   const wallGraph = buildLayoutWalls(layout.rooms);
   const openingSet = resolveOpenings(layout.openings ?? [], wallGraph.walls, mpp);
+  const grid = gridPlan(mpp);
+  const scaleBar = scaleBarPlan(mpp);
+  const exteriorWallPx = mpp ? Math.max(3, (layout.wallThicknessM ?? 0.12) / mpp) : 10;
+  // 每面墙上的洞口区间，墙带按它切出真实缺口。
+  const openingsByWall = new Map<string, Array<{ id: string; kind: "door" | "window"; centerU: number; width: number; opening: LayoutOpening }>>();
+  for (const item of openingSet.resolved) {
+    const list = openingsByWall.get(item.wall.id) ?? [];
+    list.push({ id: item.opening.id, kind: item.opening.kind, centerU: item.distance, width: item.width, opening: item.opening });
+    openingsByWall.set(item.wall.id, list);
+  }
   const areaSummary = summarizeRoomAreas(layout.rooms, mpp);
   const sortedAreas = sortRoomAreas(areaSummary.rooms, areaSort);
   const selectedOpening = (layout.openings ?? []).find((opening) => opening.id === selectedOpeningId) ?? null;
@@ -1302,12 +1325,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         </div>
         {viewMode === "2d" && isAdmin && (
           <p className="plan-hint">
-            多选合并会按房间轮廓求并集，内部拼块不会保留；自由形状房间选中后拖动顶点改形状，双击边线加点，选中顶点按 Delete 或点「删除顶点」移除，拖动会自动吸附网格并与相邻顶点对齐。
-          </p>
-        )}
-        {viewMode === "2d" && isAdmin && (
-          <p className="plan-hint">
-            点「加门」或「加窗」后在墙体附近点击即可挂载，沿墙拖动可调整位置，拖到另一面墙会自动重新附着；门窗宽度、高度与窗台高度使用米制参数，按比例标定换算到画布。未附着的门窗会在画布与 3D 中明确提示。
+            拖动房间改位置，矩形选中后拖四角改尺寸，自由形状拖顶点、双击边线加点、选中顶点按 Delete 删除；
+            按住 Ctrl / Shift 可多选合并。点「加门」「加窗」后在墙体附近点击挂载，沿墙拖动可调整位置或换墙。
           </p>
         )}
         {openingWarnings.length > 0 && (
@@ -1341,8 +1360,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           onPointerCancel={onPointerUp}
         >
           <defs>
-            <pattern id="plan-grid" width="40" height="40" patternUnits="userSpaceOnUse">
-              <path className="plan-grid-line" d="M40 0H0v40" fill="none" strokeWidth="1" />
+            <pattern id="plan-grid" width={grid.stepPx} height={grid.stepPx} patternUnits="userSpaceOnUse">
+              <path className="plan-grid-line" d={`M${grid.stepPx} 0H0v${grid.stepPx}`} fill="none" strokeWidth="1" />
+            </pattern>
+            <pattern id="plan-wood" width="46" height="13" patternUnits="userSpaceOnUse">
+              <rect className="plan-wood-base" width="46" height="13" />
+              <path className="plan-wood-seam" d="M0 12.5H46M22 0v12.5" fill="none" strokeWidth="0.8" />
+            </pattern>
+            <pattern id="plan-tile" width="26" height="26" patternUnits="userSpaceOnUse">
+              <rect className="plan-tile-base" width="26" height="26" />
+              <path className="plan-tile-seam" d="M25.5 0v26M0 25.5h26" fill="none" strokeWidth="0.9" />
             </pattern>
           </defs>
           <rect width={layout.width} height={layout.height} fill="url(#plan-grid)" />
@@ -1359,10 +1386,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               onPointerDown={onImagePointerDown}
             />
           )}
-          {layout.rooms.map((room, index) => {
-            const area = roomAreaSquareMeters(room, mpp);
+          {layout.rooms.map((room) => {
             const outline = roomOutline(room);
-            const label = roomLabelPoint(room);
             const editable = isAdmin && !calibrating;
             const selected = selectedRoomIds.includes(room.id);
             const rectangle = !Array.isArray(room.points) || room.points.length === 0;
@@ -1375,34 +1400,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                 <polygon
                   className={[
                     "room-shape",
-                    index % 2 === 0 ? "room-mint" : "room-amber",
+                    floorKindForRoom(room.name) === "tile" ? "room-tile" : "room-wood",
                     selected ? "selected" : ""
                   ].filter(Boolean).join(" ")}
                   points={outline.map((point) => `${point.x},${point.y}`).join(" ")}
                   strokeWidth={1.5}
                   onDoubleClick={editable ? (event) => onRoomDoubleClick(event, room) : undefined}
                 />
-                <text
-                  x={label.x}
-                  y={label.y}
-                  className="room-label"
-                  textAnchor="middle"
-                  dominantBaseline="middle"
-                  pointerEvents="none"
-                >
-                  {room.name}
-                </text>
-                {area !== null && (
-                  <text
-                    x={label.x}
-                    y={label.y + 19}
-                    className="room-area"
-                    textAnchor="middle"
-                    pointerEvents="none"
-                  >
-                    {area.toFixed(1)} m²
-                  </text>
-                )}
                 {editable && selected && rectangle && (["nw", "ne", "sw", "se"] as const).map((handle) => {
                   const x = handle.includes("w") ? room.x : room.x + room.width;
                   const y = handle.includes("n") ? room.y : room.y + room.height;
@@ -1410,21 +1414,21 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                     <g key={handle}>
                       <rect
                         className="room-handle-hit"
-                        x={x - 15}
-                        y={y - 15}
-                        width={30}
-                        height={30}
+                        x={x - 13}
+                        y={y - 13}
+                        width={26}
+                        height={26}
                         rx={6}
                         style={{ cursor: handle === "nw" || handle === "se" ? "nwse-resize" : "nesw-resize" }}
                         onPointerDown={(event) => onRoomHandlePointerDown(event, room, handle)}
                       />
                       <rect
                         className="room-handle"
-                        x={x - 7}
-                        y={y - 7}
-                        width={14}
-                        height={14}
-                        rx={3}
+                        x={x - 5}
+                        y={y - 5}
+                        width={10}
+                        height={10}
+                        rx={2.5}
                         pointerEvents="none"
                       />
                     </g>
@@ -1445,7 +1449,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                         className={active ? "room-vertex selected" : "room-vertex"}
                         cx={vertex.x}
                         cy={vertex.y}
-                        r={active ? 7 : 6}
+                        r={active ? 6 : 5}
                         pointerEvents="none"
                       />
                     </g>
@@ -1454,19 +1458,105 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               </g>
             );
           })}
+          <g className="plan-walls" pointerEvents="none">
+            {wallGraph.walls.map((wall) => {
+              const thickness = wallThicknessFor(wall.kind, exteriorWallPx);
+              const spans = (openingsByWall.get(wall.id) ?? []).map((item) => ({
+                u0: item.centerU - item.width / 2,
+                u1: item.centerU + item.width / 2
+              }));
+              const className = wall.kind === "shared" ? "plan-wall plan-wall-shared" : "plan-wall";
+              return (
+                <g key={wall.id}>
+                  {solidSpans(wall.length, spans).map((span, index) => (
+                    <polygon
+                      key={`${wall.id}-${index}`}
+                      className={className}
+                      points={wallQuad(wall, thickness, span, wall.kind === "exterior").map((point) => `${point.x},${point.y}`).join(" ")}
+                    />
+                  ))}
+                  {(openingsByWall.get(wall.id) ?? []).map((item) => {
+                    if (item.kind === "door") {
+                      const glyph = doorGeometry(
+                        wall,
+                        item.centerU,
+                        item.width,
+                        thickness,
+                        item.opening.hinge === "end" ? "end" : "start",
+                        item.opening.swing === "out" ? "out" : "in"
+                      );
+                      return (
+                        <g
+                          key={item.id}
+                          className={`plan-door${selectedOpeningId === item.id ? " selected" : ""}`}
+                        >
+                          {glyph.jambs.map((line, index) => (
+                            <line key={`jamb-${index}`} className="plan-door-jamb" x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />
+                          ))}
+                          <path className="plan-door-arc" d={glyph.arc} />
+                          <line className="plan-door-leaf" x1={glyph.leaf.x1} y1={glyph.leaf.y1} x2={glyph.leaf.x2} y2={glyph.leaf.y2} />
+                        </g>
+                      );
+                    }
+                    const glyph = windowGeometry(wall, item.centerU, item.width, thickness);
+                    return (
+                      <g key={item.id} className={`plan-window${selectedOpeningId === item.id ? " selected" : ""}`}>
+                        {glyph.glazing.map((line, index) => (
+                          <line key={`glass-${index}`} className="plan-window-glazing" x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />
+                        ))}
+                        {glyph.jambs.map((line, index) => (
+                          <line key={`frame-${index}`} className="plan-window-jamb" x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />
+                        ))}
+                      </g>
+                    );
+                  })}
+                </g>
+              );
+            })}
+          </g>
           {layout.devices.map((device) => (
             <g
               key={device.entityId}
-              className="device-pin"
+              className={selected === device.entityId ? "device-pin active" : "device-pin"}
               onPointerDown={(event) => onDevicePointerDown(event, device.entityId)}
             >
-              <circle className="device-halo" cx={device.x} cy={device.y} r="22" />
-              <circle className="device-core" cx={device.x} cy={device.y} r="10" />
-              <text className="device-label" x={device.x + 18} y={device.y + 5}>
+              <title>{entities.find((entity) => entity.id === device.entityId)?.name ?? device.entityId}</title>
+              <circle className="device-halo" cx={device.x} cy={device.y} r="15" />
+              <circle className="device-core" cx={device.x} cy={device.y} r="7" />
+              <text className="device-label" x={device.x + 12} y={device.y + 4}>
                 {entities.find((entity) => entity.id === device.entityId)?.name ?? device.entityId}
               </text>
             </g>
           ))}
+          <g className="plan-labels" pointerEvents="none">
+            {layout.rooms.map((room) => {
+              const label = roomLabelPoint(room);
+              const area = roomAreaSquareMeters(room, mpp);
+              const dims = roomDimensionLabel(room, mpp);
+              const rows = [dims, area !== null ? `${area.toFixed(1)} m²` : null].filter(Boolean) as string[];
+              // 房间中心正好站着设备时把标注上移，避免名字压在设备节点上。
+              const crowded = layout.devices.some((device) => Math.hypot(device.x - label.x, device.y - label.y) < 34);
+              const labelY = crowded ? label.y - 24 : label.y;
+              return (
+                <g key={room.id}>
+                  <text x={label.x} y={labelY} className="room-label" textAnchor="middle" dominantBaseline="middle">
+                    {room.name}
+                  </text>
+                  {rows.map((text, row) => (
+                    <text
+                      key={text}
+                      x={label.x}
+                      y={labelY + 18 + row * 15}
+                      className={row === 0 && dims ? "room-dims" : "room-area"}
+                      textAnchor="middle"
+                    >
+                      {text}
+                    </text>
+                  ))}
+                </g>
+              );
+            })}
+          </g>
           {isAdmin && openingTool !== "none" && wallGraph.walls.map((wall) => (
             <line
               key={`hit-${wall.id}`}
@@ -1480,23 +1570,18 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           ))}
           {openingSet.resolved.map(({ opening, wall, distance, width }) => {
             const half = Math.min(width, wall.length) / 2;
-            const startT = Math.max(0, distance - half) / wall.length;
-            const endT = Math.min(wall.length, distance + half) / wall.length;
-            const start = pointOnWall(wall, startT);
-            const end = pointOnWall(wall, endT);
-            const mid = pointOnWall(wall, (startT + endT) / 2);
+            const start = wallPoint(wall, Math.max(0, distance - half));
+            const end = wallPoint(wall, Math.min(wall.length, distance + half));
             return (
-              <g
-                key={opening.id}
-                className={`opening-pin ${opening.kind}${selectedOpeningId === opening.id ? " selected" : ""}`}
+              <line
+                key={`opening-hit-${opening.id}`}
+                className="plan-opening-hit"
+                x1={start.x}
+                y1={start.y}
+                x2={end.x}
+                y2={end.y}
                 onPointerDown={(event) => onOpeningPointerDown(event, opening, wall)}
-              >
-                <line className="opening-mark" x1={start.x} y1={start.y} x2={end.x} y2={end.y} />
-                <circle className="opening-handle" cx={mid.x} cy={mid.y} r={9} />
-                <text className="opening-label" x={mid.x} y={mid.y - 14} textAnchor="middle">
-                  {opening.kind === "door" ? "门" : "窗"}
-                </text>
-              </g>
+              />
             );
           })}
           {openingSet.unattached.map((opening) => (
@@ -1542,6 +1627,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               r="8"
               pointerEvents="none"
             />
+          )}
+          {scaleBar && (
+            <g className="plan-scale" pointerEvents="none" transform={`translate(30 ${layout.height - 24})`}>
+              <line x1={0} y1={0} x2={scaleBar.px} y2={0} />
+              <line x1={0} y1={-5} x2={0} y2={5} />
+              <line x1={scaleBar.px} y1={-5} x2={scaleBar.px} y2={5} />
+              <text x={scaleBar.px / 2} y={-9} textAnchor="middle">{scaleBar.label}</text>
+            </g>
           )}
         </svg>
         )}
