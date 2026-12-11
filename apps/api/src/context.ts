@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { Store } from "@homepivot/storage";
 import { HaClient, actionDescriptor } from "@homepivot/ha-client";
 import { conditionMatches, newToken, readBackMatches } from "@homepivot/domain";
-import type { CommandTicket, Entity, HaSettings, RuleDefinition } from "@homepivot/shared";
+import type { AiSettings, CommandTicket, Entity, HaSettings, RuleDefinition } from "@homepivot/shared";
 
 export interface AppOptions {
   dataDir: string;
@@ -18,6 +18,8 @@ export interface AppContext {
   options: AppOptions;
   settings(): HaSettings;
   saveSettings(patch: Partial<HaSettings>): HaSettings;
+  aiSettings(): AiSettings;
+  saveAiSettings(patch: Partial<AiSettings>): AiSettings;
   syncEntities(): Promise<Entity[]>;
   upsertEntity(entity: Entity, source: string): void;
   executeCommand(input: { entityId: string; action: string; params: Record<string, unknown>; actor: string }): Promise<CommandTicket>;
@@ -52,6 +54,12 @@ export function createContext(options: AppOptions): AppContext {
     allowedTargets: []
   });
   let ha = new HaClient(initial);
+  const defaultAiSettings: AiSettings = {
+    provider: "openai-compatible",
+    baseUrl: "",
+    apiKey: "",
+    model: ""
+  };
 
   const sockets = new Set<{ send(data: string): void }>();
 
@@ -77,6 +85,20 @@ export function createContext(options: AppOptions): AppContext {
       if (next.mode === "live") {
         ha.startWebSocket();
       }
+      return next;
+    },
+    aiSettings() {
+      return store.getSetting<AiSettings>("ai", defaultAiSettings);
+    },
+    saveAiSettings(patch) {
+      const current = context.aiSettings();
+      const next: AiSettings = {
+        provider: patch.provider ?? current.provider,
+        baseUrl: patch.baseUrl ?? current.baseUrl,
+        apiKey: patch.apiKey ?? current.apiKey,
+        model: patch.model ?? current.model
+      };
+      store.setSetting("ai", next);
       return next;
     },
     async syncEntities() {

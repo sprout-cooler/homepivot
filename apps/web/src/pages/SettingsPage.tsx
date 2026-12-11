@@ -9,6 +9,13 @@ interface Settings {
   configured: boolean;
 }
 
+interface AiSettings {
+  provider: string;
+  baseUrl: string;
+  model: string;
+  configured: boolean;
+}
+
 interface Entity {
   id: string;
   name: string;
@@ -46,6 +53,12 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
   const [message, setMessage] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState("");
+  const [ai, setAi] = useState<AiSettings | null>(null);
+  const [aiProvider, setAiProvider] = useState("openai-compatible");
+  const [aiBaseUrl, setAiBaseUrl] = useState("");
+  const [aiModel, setAiModel] = useState("");
+  const [aiKey, setAiKey] = useState("");
+  const [aiMessage, setAiMessage] = useState("");
   const importRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -59,6 +72,18 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       // 实体列表拉取失败不影响已保存白名单的展示与保存。
     });
   }, []);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      return;
+    }
+    api<AiSettings>("/settings/ai").then((value) => {
+      setAi(value);
+      setAiProvider(value.provider);
+      setAiBaseUrl(value.baseUrl);
+      setAiModel(value.model);
+    }).catch((err) => setAiMessage(err instanceof Error ? err.message : "读取 AI 设置失败"));
+  }, [isAdmin]);
 
   const knownIds = useMemo(() => new Set(entities.map((entity) => entity.id)), [entities]);
   const unknownTargets = useMemo(
@@ -119,6 +144,25 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       setToken("");
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "保存失败");
+    }
+  }
+
+  async function saveAi() {
+    try {
+      const saved = await api<AiSettings>("/settings/ai", {
+        method: "PUT",
+        body: JSON.stringify({
+          provider: aiProvider,
+          baseUrl: aiBaseUrl,
+          model: aiModel,
+          apiKey: aiKey
+        })
+      });
+      setAi(saved);
+      setAiKey("");
+      setAiMessage(saved.configured ? "AI 模型服务已保存" : "已保存，但服务地址与模型尚未填写完整");
+    } catch (err) {
+      setAiMessage(err instanceof Error ? err.message : "保存失败");
     }
   }
 
@@ -341,6 +385,71 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
           </small>
         </section>
       </div>
+
+      {isAdmin && (
+        <section className="panel form-panel">
+          <div className="panel-head">
+            <div>
+              <h2>AI 模型服务</h2>
+              <p>用于「规则」页按自然语言生成规则草稿；密钥只保存在服务端，不返回前端。</p>
+            </div>
+            <span className="panel-icon">
+              <Icon name="bolt" size={18} />
+            </span>
+          </div>
+          <div className="form-grid">
+            <div className="field-row">
+              <label className="field">
+                <span>服务类型</span>
+                <select value={aiProvider} onChange={(event) => setAiProvider(event.target.value)}>
+                  <option value="openai-compatible">OpenAI 兼容</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>模型</span>
+                <input
+                  value={aiModel}
+                  onChange={(event) => setAiModel(event.target.value)}
+                  placeholder="例如：gpt-4o-mini"
+                />
+              </label>
+            </div>
+            <label className="field">
+              <span>服务地址</span>
+              <input
+                value={aiBaseUrl}
+                onChange={(event) => setAiBaseUrl(event.target.value)}
+                placeholder="https://api.openai.com/v1"
+              />
+              <small>填写兼容 /chat/completions 的 API 根地址，不要带末尾斜杠。</small>
+            </label>
+            <label className="field">
+              <span>API Key</span>
+              <input
+                type="password"
+                value={aiKey}
+                onChange={(event) => setAiKey(event.target.value)}
+                placeholder={ai?.configured ? "留空表示保持原密钥" : "粘贴密钥（本地无鉴权服务可留空）"}
+              />
+              <small>留空表示保持现有密钥；密钥不会返回前端。</small>
+            </label>
+            <div className="form-actions">
+              <button className="btn" type="button" onClick={() => void saveAi()}>
+                <Icon name="save" size={15} />
+                保存 AI 设置
+              </button>
+              {ai && (
+                <StatusChip tone={ai.configured ? "ok" : "warn"}>
+                  {ai.configured ? "已配置" : "待配置"}
+                </StatusChip>
+              )}
+              {aiMessage && (
+                <span className={aiMessage.includes("已保存") ? "notice-inline ok" : "notice-inline error"}>{aiMessage}</span>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       {isAdmin && (
         <section className="panel form-panel">

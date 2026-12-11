@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
+import { AiGateway, AiGatewayError, createAiProvider, isAiConfigured, listAiProviders, type AiGatewayErrorCode } from "@homepivot/ai-gateway";
+import { supportedServices } from "@homepivot/ha-client";
 import { hashPassword, verifyPassword } from "@homepivot/domain";
 import { validateLayout } from "@homepivot/domain";
 import type { AppContext } from "./context.js";
@@ -14,7 +16,7 @@ import {
   replaceLayoutImage,
   validateLayoutImagePayload
 } from "./layout-image.js";
-import type { AuditEvent, CommandTicket, Entity, FloorLayout, Role, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
+import type { AiSettings, AuditEvent, CommandTicket, Entity, FloorLayout, PublicAiSettings, Role, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
 
 function body(request: { body: unknown }): Record<string, unknown> {
   return (request.body ?? {}) as Record<string, unknown>;
@@ -33,6 +35,36 @@ function parseJson<T>(value: unknown, fallback: T): T {
 
 function badRequest(code: string, message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400, code });
+}
+
+const AI_DRAFT_ERROR_STATUS: Record<AiGatewayErrorCode, number> = {
+  AI_NOT_CONFIGURED: 409,
+  AI_UNKNOWN_PROVIDER: 400,
+  AI_EMPTY_DESCRIPTION: 400,
+  AI_REQUEST_FAILED: 502,
+  AI_INVALID_RESPONSE: 502,
+  AI_INVALID_DRAFT: 400,
+  AI_UNKNOWN_ENTITY: 400,
+  AI_UNSUPPORTED_SERVICE: 400
+};
+
+function publicAiSettings(settings: AiSettings): PublicAiSettings {
+  return {
+    provider: settings.provider,
+    baseUrl: settings.baseUrl,
+    model: settings.model,
+    configured: isAiConfigured(settings)
+  };
+}
+
+function aiDraftError(error: unknown): Error {
+  if (error instanceof AiGatewayError) {
+    return Object.assign(error, {
+      statusCode: AI_DRAFT_ERROR_STATUS[error.code],
+      code: error.code
+    });
+  }
+  return error instanceof Error ? error : new Error(String(error));
 }
 
 function defaultLayout(): FloorLayout {
@@ -308,6 +340,32 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     return { allowedTargets: targets };
   });
 
+  app.get("/api/v1/settings/ai", async (request) => {
+    requireAdmin(context, request);
+    return publicAiSettings(context.aiSettings());
+  });
+
+  app.put("/api/v1/settings/ai", async (request) => {
+    const user = requireAdmin(context, request);
+    const payload = body(request);
+    const current = context.aiSettings();
+    const provider = payload.provider === undefined ? current.provider : String(payload.provider).trim();
+    if (!provider || !listAiProviders().includes(provider)) {
+      throw badRequest("INVALID_INPUT", `不支持的模型服务类型：${provider || "（空）"}`);
+    }
+    const baseUrl = payload.baseUrl === undefined
+      ? current.baseUrl
+      : String(payload.baseUrl).trim().replace(/\/+$/, "");
+    const model = payload.model === undefined ? current.model : String(payload.model).trim();
+    // 与 HA 令牌一致：留空表示保持原密钥，密钥只保存在服务端。
+    const apiKey = typeof payload.apiKey === "string" && payload.apiKey.trim()
+      ? payload.apiKey.trim()
+      : current.apiKey;
+    const saved = context.saveAiSettings({ provider, baseUrl, model, apiKey });
+    context.store.audit(user.username, "settings", "ai", `更新 AI 模型服务：${provider} / ${model || "未填模型"}`);
+    return publicAiSettings(saved);
+  });
+
   app.get("/api/v1/entities", async (request) => {
     requireUser(context, request);
     const rows = context.store.db.prepare("SELECT * FROM entities ORDER BY id").all() as Array<Record<string, unknown>>;
@@ -461,6 +519,34 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
       grantedBy: row.granted_by ? String(row.granted_by) : null,
       createdAt: String(row.created_at)
     } satisfies RuleDefinition));
+  });
+
+  app.post("/api/v1/rules/draft", async (request) => {
+    const user = requireAdmin(context, request);
+    const payload = body(request);
+    const text = typeof payload.text === "string" ? payload.text : "";
+    if (!text.trim()) {
+      throw badRequest("AI_EMPTY_DESCRIPTION", "请先填写规则描述");
+    }
+    try {
+      // 实体上下文以服务端已同步数据为准，不信任前端传入的实体列表。
+      const provider = createAiProvider(context.aiSettings());
+      const rows = context.store.db.prepare("SELECT id, domain, name, state FROM entities ORDER BY id").all() as Array<Record<string, unknown>>;
+      const gateway = new AiGateway(provider);
+      const draft = await gateway.draftRule({ text }, {
+        entities: rows.map((row) => ({
+          id: String(row.id),
+          name: String(row.name),
+          domain: String(row.domain),
+          state: String(row.state)
+        })),
+        services: supportedServices()
+      });
+      context.store.audit(user.username, "rule", "draft", `生成规则草稿：${draft.name}`);
+      return draft;
+    } catch (error) {
+      throw aiDraftError(error);
+    }
   });
 
   app.post("/api/v1/rules", async (request) => {

@@ -24,6 +24,8 @@
 - `GET /api/v1/settings/ha`：读取脱敏后的 HA 配置。
 - `PUT /api/v1/settings/ha`：保存 HA 地址、令牌与模式，并执行连通性测试。
 - `PUT /api/v1/settings/security`：设置允许目标白名单。
+- `GET /api/v1/settings/ai`：读取脱敏后的 AI 模型服务配置（不返回 `apiKey`）。
+- `PUT /api/v1/settings/ai`：保存 AI 模型服务配置，请求体可含 `{ provider, baseUrl, model, apiKey }`；`apiKey` 留空表示保持原密钥。
 - `GET /api/v1/entities`：读取实体列表。
 - `POST /api/v1/entities/sync`：手动同步 HA 状态。
 - `POST /api/v1/commands`：下发设备命令。
@@ -37,6 +39,7 @@
 ## 规则
 
 - `GET /api/v1/rules`：读取规则。
+- `POST /api/v1/rules/draft`：按自然语言描述生成规则草稿，请求体为 `{ text }`；实体上下文由服务端已同步实体提供，返回 `{ name, condition, action }`。未配置模型服务返回 `AI_NOT_CONFIGURED`，草稿结构非法或引用不存在实体时分别返回 `AI_INVALID_DRAFT`、`AI_UNKNOWN_ENTITY`，不会落库。
 - `POST /api/v1/rules`：创建规则，默认仅建议。
 - `POST /api/v1/rules/:id/grant`：管理员授权自动执行。
 - `DELETE /api/v1/rules/:id`：删除规则。

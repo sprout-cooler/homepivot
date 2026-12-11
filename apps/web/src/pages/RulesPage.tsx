@@ -22,6 +22,11 @@ interface Rule {
   grantedBy: string | null;
 }
 interface RuleRun { id: string; ruleId: string; status: string; detail: string; createdAt?: string }
+interface DraftRule {
+  name: string;
+  condition: { entityId: string; operator: string; value: string | number };
+  action: { entityId: string; service: string; params: Record<string, unknown> };
+}
 
 const operatorLabels: Record<string, string> = {
   eq: "等于",
@@ -56,6 +61,12 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const [service, setService] = useState("light.turn_on");
   const [params, setParams] = useState("{}");
   const [message, setMessage] = useState("");
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
+  const [description, setDescription] = useState("");
+  const [draft, setDraft] = useState<DraftRule | null>(null);
+  const [draftParams, setDraftParams] = useState("{}");
+  const [draftMessage, setDraftMessage] = useState("");
+  const [draftBusy, setDraftBusy] = useState(false);
   const { client } = useLive();
 
   const load = useCallback(async () => {
@@ -70,10 +81,19 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
       setRuns(runList);
       setConditionId(e[0]?.id ?? "");
       setActionId(e[0]?.id ?? "");
+      if (isAdmin) {
+        try {
+          const ai = await api<{ configured: boolean }>("/settings/ai");
+          setAiConfigured(ai.configured);
+        } catch {
+          // 状态未知时仍允许尝试生成，由接口返回明确原因。
+          setAiConfigured(null);
+        }
+      }
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "读取失败");
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -116,6 +136,80 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
     }
   }
 
+  async function generateDraft() {
+    setDraftBusy(true);
+    setDraftMessage("");
+    try {
+      const result = await api<DraftRule>("/rules/draft", {
+        method: "POST",
+        body: JSON.stringify({ text: description })
+      });
+      setDraft(result);
+      setDraftParams(JSON.stringify(result.action.params ?? {}, null, 2));
+      setDraftMessage("草稿已生成，请确认或修改后保存");
+    } catch (err) {
+      setDraft(null);
+      setDraftMessage(err instanceof Error ? err.message : "生成草稿失败");
+    } finally {
+      setDraftBusy(false);
+    }
+  }
+
+  async function saveDraft() {
+    if (!draft) {
+      return;
+    }
+    const name = draft.name.trim();
+    const rawValue = String(draft.condition.value).trim();
+    if (!name) {
+      setDraftMessage("规则名称不能为空");
+      return;
+    }
+    if (!draft.condition.entityId || !draft.action.entityId || !draft.action.service.trim()) {
+      setDraftMessage("草稿缺少触发实体、执行实体或服务");
+      return;
+    }
+    if (!rawValue) {
+      setDraftMessage("比较值不能为空");
+      return;
+    }
+    let parsedParams: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(draftParams) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("params");
+      }
+      parsedParams = parsed as Record<string, unknown>;
+    } catch {
+      setDraftMessage("参数必须是 JSON 对象");
+      return;
+    }
+    try {
+      await api("/rules", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          condition: {
+            entityId: draft.condition.entityId,
+            operator: draft.condition.operator,
+            value: Number.isNaN(Number(rawValue)) ? rawValue : Number(rawValue)
+          },
+          action: {
+            entityId: draft.action.entityId,
+            service: draft.action.service.trim(),
+            params: parsedParams
+          }
+        })
+      });
+      setDraft(null);
+      setDescription("");
+      setDraftMessage("规则已保存，默认仅建议");
+      await load();
+    } catch (err) {
+      setDraftMessage(err instanceof Error ? err.message : "保存失败");
+    }
+  }
+
   async function grant(id: string) {
     await api(`/rules/${id}/grant`, { method: "POST", body: "{}" });
     await load();
@@ -138,6 +232,152 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
         actions={<LiveBadge />}
       />
       {message && <p className={message.includes("已创建") ? "notice ok" : "notice"}>{message}</p>}
+
+      {isAdmin && (
+        <section className="panel form-panel">
+          <div className="panel-head">
+            <div>
+              <h2>AI 生成规则草稿</h2>
+              <p>用自然语言描述规则，结合当前已同步实体生成草稿；确认前不会写入规则。</p>
+            </div>
+            <span className="panel-icon">
+              <Icon name="bolt" size={18} />
+            </span>
+          </div>
+          {aiConfigured === false && (
+            <p className="notice error">
+              尚未配置 AI 模型服务。请前往「连接设置 → AI 模型服务」填写服务地址与模型后再使用。
+            </p>
+          )}
+          <div className="form-grid">
+            <label className="field">
+              <span>规则描述</span>
+              <textarea
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+                placeholder="例如：卧室温度高于 28 度时，把卧室风扇打开"
+              />
+            </label>
+            <div className="form-actions">
+              <button
+                className="btn"
+                type="button"
+                disabled={draftBusy || !description.trim() || aiConfigured === false}
+                onClick={() => void generateDraft()}
+              >
+                <Icon name="bolt" size={15} />
+                {draftBusy ? "生成中…" : "生成草稿"}
+              </button>
+              {draft && <span className="muted small">草稿不会自动保存</span>}
+            </div>
+            {draftMessage && (
+              <p className={draftMessage.includes("已生成") || draftMessage.includes("已保存") ? "notice ok" : "notice error"}>
+                {draftMessage}
+              </p>
+            )}
+          </div>
+
+          {draft && (
+            <div className="form-grid">
+              <label className="field">
+                <span>规则名称</span>
+                <input
+                  value={draft.name}
+                  onChange={(event) => setDraft({ ...draft, name: event.target.value })}
+                />
+              </label>
+              <div className="field-row">
+                <label className="field">
+                  <span>触发实体</span>
+                  <select
+                    value={draft.condition.entityId}
+                    onChange={(event) => setDraft({
+                      ...draft,
+                      condition: { ...draft.condition, entityId: event.target.value }
+                    })}
+                  >
+                    {!entities.some((entity) => entity.id === draft.condition.entityId) && (
+                      <option value={draft.condition.entityId}>{draft.condition.entityId}</option>
+                    )}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>条件</span>
+                  <select
+                    value={draft.condition.operator}
+                    onChange={(event) => setDraft({
+                      ...draft,
+                      condition: { ...draft.condition, operator: event.target.value }
+                    })}
+                  >
+                    <option value="eq">等于</option>
+                    <option value="neq">不等于</option>
+                    <option value="gt">大于</option>
+                    <option value="lt">小于</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>比较值</span>
+                  <input
+                    value={String(draft.condition.value)}
+                    onChange={(event) => setDraft({
+                      ...draft,
+                      condition: { ...draft.condition, value: event.target.value }
+                    })}
+                  />
+                </label>
+              </div>
+              <div className="field-row">
+                <label className="field">
+                  <span>执行实体</span>
+                  <select
+                    value={draft.action.entityId}
+                    onChange={(event) => setDraft({
+                      ...draft,
+                      action: { ...draft.action, entityId: event.target.value }
+                    })}
+                  >
+                    {!entities.some((entity) => entity.id === draft.action.entityId) && (
+                      <option value={draft.action.entityId}>{draft.action.entityId}</option>
+                    )}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>服务</span>
+                  <input
+                    value={draft.action.service}
+                    onChange={(event) => setDraft({
+                      ...draft,
+                      action: { ...draft.action, service: event.target.value }
+                    })}
+                  />
+                </label>
+                <label className="field">
+                  <span>参数 JSON</span>
+                  <textarea value={draftParams} onChange={(event) => setDraftParams(event.target.value)} />
+                </label>
+              </div>
+              <div className="form-actions">
+                <button className="btn" type="button" onClick={() => void saveDraft()}>
+                  确认保存
+                </button>
+                <button
+                  className="btn ghost"
+                  type="button"
+                  onClick={() => {
+                    setDraft(null);
+                    setDraftMessage("");
+                  }}
+                >
+                  放弃草稿
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       <div className={isAdmin ? "rules-layout with-form" : "rules-layout"}>
         {isAdmin && (
