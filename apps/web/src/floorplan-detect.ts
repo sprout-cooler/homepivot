@@ -3,9 +3,9 @@
  *
  * 处理流程：
  *   1. RGBA 像素 → 灰度 → Otsu 自动阈值，深色像素视为墙体；
- *   2. 对墙体做一次 3×3 膨胀，封住抗锯齿或细线造成的 1 像素断口；
+ *   2. 沿水平/垂直扫描线封闭短门洞断口，再做 3×3 膨胀封住抗锯齿断口；
  *   3. 对空白像素做四连通标记，丢弃触碰图片边缘的区域（那是房间外部）；
- *   4. 按面积过滤后，用外接矩形近似每个房间。
+ *   4. 每个连通区域按「每行连续区间」合并成一组矩形，作为组合房间，而不是外接矩形。
  *
  * 这是线稿底图上的轮廓近似，不会识别家具、文字或精确多边形。
  * 拍照、低对比扫描件、门洞断口较大的图识别率有限，结果需要人工拖动/缩放/删除修正。
@@ -19,6 +19,12 @@ export interface PixelRect {
   areaPixels: number;
 }
 
+/** 一个连通区域的组合矩形；外接框字段用于过滤和兼容旧调用。 */
+export interface PixelRegion extends PixelRect {
+  rects: PixelRect[];
+  warnings: string[];
+}
+
 export interface DetectRegionsOptions {
   /** 区域最小面积占整图比例，默认 0.4%。 */
   minAreaRatio?: number;
@@ -28,8 +34,10 @@ export interface DetectRegionsOptions {
   minSide?: number;
   /** 最多返回多少个房间，默认 24。 */
   maxRooms?: number;
-  /** 是否先做一次 3×3 膨胀封口，默认 true。 */
+  /** 是否先做门洞断口封口与膨胀，默认 true。 */
   seal?: boolean;
+  /** 门洞断口最大像素宽度；默认按短边 1.5% 计算，设为 0 关闭。 */
+  sealGap?: number;
 }
 
 const DEFAULT_MIN_AREA_RATIO = 0.004;
@@ -102,8 +110,16 @@ export function otsuThreshold(gray: ArrayLike<number>): number {
   return bestThreshold;
 }
 
-/** 3×3 膨胀，用于封住 1 像素断口；图片边缘外按空白处理。 */
-export function dilateWallMask(mask: Uint8Array, width: number, height: number): Uint8Array {
+/** 方形核膨胀，默认 3×3；图片边缘外按空白处理。 */
+export function dilateWallMask(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  radius = 1
+): Uint8Array {
+  if (radius <= 0) {
+    return mask.slice();
+  }
   const output = new Uint8Array(mask.length);
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
@@ -113,11 +129,11 @@ export function dilateWallMask(mask: Uint8Array, width: number, height: number):
         continue;
       }
       let wall = false;
-      for (let ny = y - 1; ny <= y + 1 && !wall; ny += 1) {
+      for (let ny = y - radius; ny <= y + radius && !wall; ny += 1) {
         if (ny < 0 || ny >= height) {
           continue;
         }
-        for (let nx = x - 1; nx <= x + 1; nx += 1) {
+        for (let nx = x - radius; nx <= x + radius; nx += 1) {
           if (nx < 0 || nx >= width) {
             continue;
           }
@@ -133,20 +149,177 @@ export function dilateWallMask(mask: Uint8Array, width: number, height: number):
   return output;
 }
 
-/** 识别闭合空白区域，返回按面积从大到小排序的外接矩形。 */
-export function detectEnclosedRegions(
+/**
+ * 封闭墙线上的短断口：同一行/列中两个墙体像素之间、距离不超过 maxGap 的空白填成墙体。
+ * 只处理轴对齐短断口，不会像大核膨胀那样整体压缩房间。
+ */
+export function sealWallGaps(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  maxGap: number
+): Uint8Array {
+  if (maxGap <= 0) {
+    return mask.slice();
+  }
+  const output = mask.slice();
+
+  for (let y = 0; y < height; y += 1) {
+    let lastWall = -1;
+    for (let x = 0; x < width; x += 1) {
+      if (mask[y * width + x] !== 1) {
+        continue;
+      }
+      if (lastWall >= 0 && x - lastWall - 1 > 0 && x - lastWall - 1 <= maxGap) {
+        for (let fill = lastWall + 1; fill < x; fill += 1) {
+          output[y * width + fill] = 1;
+        }
+      }
+      lastWall = x;
+    }
+  }
+
+  for (let x = 0; x < width; x += 1) {
+    let lastWall = -1;
+    for (let y = 0; y < height; y += 1) {
+      if (output[y * width + x] !== 1) {
+        continue;
+      }
+      if (lastWall >= 0 && y - lastWall - 1 > 0 && y - lastWall - 1 <= maxGap) {
+        for (let fill = lastWall + 1; fill < y; fill += 1) {
+          output[fill * width + x] = 1;
+        }
+      }
+      lastWall = y;
+    }
+  }
+
+  return output;
+}
+
+function mergeAdjacentRectangles(input: PixelRect[]): PixelRect[] {
+  const rects = input.slice();
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (let first = 0; first < rects.length && !merged; first += 1) {
+      for (let second = first + 1; second < rects.length; second += 1) {
+        const a = rects[first];
+        const b = rects[second];
+        let combined: PixelRect | null = null;
+        if (a.x === b.x && a.width === b.width && a.y + a.height === b.y) {
+          combined = { ...a, height: a.height + b.height };
+        } else if (a.x === b.x && a.width === b.width && b.y + b.height === a.y) {
+          combined = { ...b, height: a.height + b.height };
+        } else if (a.y === b.y && a.height === b.height && a.x + a.width === b.x) {
+          combined = { ...a, width: a.width + b.width };
+        } else if (a.y === b.y && a.height === b.height && b.x + b.width === a.x) {
+          combined = { ...b, width: a.width + b.width };
+        }
+        if (combined) {
+          combined.areaPixels = combined.width * combined.height;
+          rects[first] = combined;
+          rects.splice(second, 1);
+          merged = true;
+          break;
+        }
+      }
+    }
+  }
+  return rects.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+}
+
+function buildRowRectangles(
+  rowXs: Map<number, number[]>,
+  minY: number,
+  maxY: number
+): PixelRect[] {
+  interface OpenRect {
+    x: number;
+    width: number;
+    startY: number;
+    lastY: number;
+  }
+  let active = new Map<string, OpenRect>();
+  const completed: PixelRect[] = [];
+  const finalize = (rect: OpenRect): void => {
+    const height = rect.lastY - rect.startY + 1;
+    completed.push({
+      x: rect.x,
+      y: rect.startY,
+      width: rect.width,
+      height,
+      areaPixels: rect.width * height
+    });
+  };
+
+  for (let y = minY; y <= maxY; y += 1) {
+    const xs = (rowXs.get(y) ?? []).slice().sort((a, b) => a - b);
+    const runs: Array<{ x: number; width: number }> = [];
+    let runStart = -1;
+    let runEnd = -1;
+    for (const x of xs) {
+      if (runStart < 0) {
+        runStart = x;
+        runEnd = x;
+      } else if (x === runEnd + 1) {
+        runEnd = x;
+      } else {
+        runs.push({ x: runStart, width: runEnd - runStart + 1 });
+        runStart = x;
+        runEnd = x;
+      }
+    }
+    if (runStart >= 0) {
+      runs.push({ x: runStart, width: runEnd - runStart + 1 });
+    }
+
+    const current = new Map<string, OpenRect>();
+    for (const run of runs) {
+      const key = `${run.x}:${run.width}`;
+      const existing = active.get(key);
+      if (existing && existing.lastY === y - 1) {
+        existing.lastY = y;
+        current.set(key, existing);
+      } else {
+        if (existing) {
+          finalize(existing);
+        }
+        current.set(key, { x: run.x, width: run.width, startY: y, lastY: y });
+      }
+    }
+    for (const [key, rect] of active) {
+      if (!current.has(key)) {
+        finalize(rect);
+      }
+    }
+    active = current;
+  }
+  for (const rect of active.values()) {
+    finalize(rect);
+  }
+  return mergeAdjacentRectangles(completed);
+}
+
+/** 识别闭合空白区域，返回每个连通区域的组合矩形与外接框。 */
+export function detectEnclosedRegionGroups(
   wallMask: Uint8Array,
   width: number,
   height: number,
   options: DetectRegionsOptions = {}
-): PixelRect[] {
+): PixelRegion[] {
   if (width <= 0 || height <= 0 || wallMask.length !== width * height) {
     return [];
   }
-  const mask = options.seal === false ? wallMask : dilateWallMask(wallMask, width, height);
+  const shortSide = Math.min(width, height);
+  const maxGap = options.sealGap ?? Math.max(2, Math.round(shortSide * 0.015));
+  let mask = wallMask;
+  if (options.seal !== false) {
+    mask = sealWallGaps(wallMask, width, height, maxGap);
+    mask = dilateWallMask(mask, width, height, 1);
+  }
   const minAreaRatio = options.minAreaRatio ?? DEFAULT_MIN_AREA_RATIO;
   const maxAreaRatio = options.maxAreaRatio ?? DEFAULT_MAX_AREA_RATIO;
-  const shortSide = Math.min(width, height);
   const minSide = options.minSide ?? Math.max(8, Math.round(shortSide * 0.015));
   const maxRooms = options.maxRooms ?? DEFAULT_MAX_ROOMS;
   const totalPixels = width * height;
@@ -155,7 +328,7 @@ export function detectEnclosedRegions(
 
   const visited = new Uint8Array(mask.length);
   const queue = new Int32Array(mask.length);
-  const regions: PixelRect[] = [];
+  const regions: PixelRegion[] = [];
 
   for (let start = 0; start < mask.length; start += 1) {
     if (mask[start] === 1 || visited[start] === 1) {
@@ -225,17 +398,56 @@ export function detectEnclosedRegions(
     if (regionWidth < minSide || regionHeight < minSide) {
       continue;
     }
+
+    const rowXs = new Map<number, number[]>();
+    for (let index = 0; index < tail; index += 1) {
+      const pixel = queue[index];
+      const y = Math.floor(pixel / width);
+      const x = pixel - y * width;
+      const list = rowXs.get(y);
+      if (list) {
+        list.push(x);
+      } else {
+        rowXs.set(y, [x]);
+      }
+    }
+    const rects = buildRowRectangles(rowXs, minY, maxY);
+    const warnings: string[] = [];
+    if (regionWidth > width * 0.7 && regionHeight > height * 0.7 && area > totalPixels * 0.3) {
+      warnings.push("区域覆盖大部分底图，可能经门洞与相邻房间粘连，请检查墙体断口");
+    }
+    if (rects.length > 24) {
+      warnings.push("区域边界碎块较多，可能受噪点影响，建议放大底图后重试");
+    }
     regions.push({
       x: minX,
       y: minY,
       width: regionWidth,
       height: regionHeight,
-      areaPixels: area
+      areaPixels: area,
+      rects,
+      warnings
     });
   }
 
   regions.sort((a, b) => b.areaPixels - a.areaPixels);
   return regions.slice(0, maxRooms);
+}
+
+/** 兼容旧调用：只返回每个连通区域的外接矩形。 */
+export function detectEnclosedRegions(
+  wallMask: Uint8Array,
+  width: number,
+  height: number,
+  options: DetectRegionsOptions = {}
+): PixelRect[] {
+  return detectEnclosedRegionGroups(wallMask, width, height, options).map((region) => ({
+    x: region.x,
+    y: region.y,
+    width: region.width,
+    height: region.height,
+    areaPixels: region.areaPixels
+  }));
 }
 
 export interface ImageDisplay {
@@ -258,7 +470,8 @@ export function mapPixelRegionToCanvas(
   region: PixelRect,
   imageSize: { width: number; height: number },
   display: ImageDisplay,
-  canvas: { width: number; height: number }
+  canvas: { width: number; height: number },
+  options: { minSide?: number } = {}
 ): PixelRect | null {
   if (imageSize.width <= 0 || imageSize.height <= 0 || display.width <= 0 || display.height <= 0) {
     return null;
@@ -275,7 +488,8 @@ export function mapPixelRegionToCanvas(
   const bottom = Math.max(0, Math.min(canvas.height, offsetY + (region.y + region.height) * scale));
   const width = Math.round(right - left);
   const height = Math.round(bottom - top);
-  if (width < 8 || height < 8) {
+  const minSide = options.minSide ?? 8;
+  if (width < minSide || height < minSide) {
     return null;
   }
   return {

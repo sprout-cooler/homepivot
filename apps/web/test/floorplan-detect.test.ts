@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  detectEnclosedRegionGroups,
   detectEnclosedRegions,
   mapPixelRegionToCanvas,
   rgbaToWallMask
@@ -20,6 +21,21 @@ function drawWallRect(
   for (let i = 0; i < rectHeight; i += 1) {
     mask[(y + i) * width + x] = 1;
     mask[(y + i) * width + x + rectWidth - 1] = 1;
+  }
+}
+
+function fillWallRect(
+  mask: Uint8Array,
+  width: number,
+  x: number,
+  y: number,
+  rectWidth: number,
+  rectHeight: number
+): void {
+  for (let row = 0; row < rectHeight; row += 1) {
+    for (let column = 0; column < rectWidth; column += 1) {
+      mask[(y + row) * width + x + column] = 1;
+    }
   }
 }
 
@@ -78,6 +94,65 @@ describe("户型底图闭合区域识别", () => {
     expect(mask[0]).toBe(1);
     expect(mask[1]).toBe(0);
     expect(mask.filter((value) => value === 1)).toHaveLength(1);
+  });
+});
+
+describe("组合房间识别", () => {
+  it("同一连通区域按行区间合并为一组矩形，而不是一个外接矩形", () => {
+    const width = 120;
+    const height = 100;
+    const mask = new Uint8Array(width * height);
+    drawWallRect(mask, width, 10, 10, 80, 60);
+    // 右下角填成实体墙，剩余空白是一个 L 形连通区域。
+    fillWallRect(mask, width, 50, 30, 40, 39);
+
+    const groups = detectEnclosedRegionGroups(mask, width, height, { seal: false });
+    expect(groups).toHaveLength(1);
+    const group = groups[0];
+    expect(group.rects.length).toBe(2);
+    expect(group.rects.reduce((sum, rect) => sum + rect.areaPixels, 0)).toBe(group.areaPixels);
+    expect(group.rects).toEqual(expect.arrayContaining([
+      expect.objectContaining({ x: 11, y: 11, width: 78, height: 19 }),
+      expect.objectContaining({ x: 11, y: 30, width: 39, height: 39 })
+    ]));
+  });
+
+  it("两个互不连通的房间各生成一组矩形", () => {
+    const width = 120;
+    const height = 100;
+    const mask = new Uint8Array(width * height);
+    drawWallRect(mask, width, 10, 10, 40, 30);
+    drawWallRect(mask, width, 60, 20, 40, 50);
+
+    const groups = detectEnclosedRegionGroups(mask, width, height, { seal: false });
+    expect(groups).toHaveLength(2);
+    expect(groups.every((group) => group.rects.length === 1)).toBe(true);
+  });
+
+  it("沿扫描线封闭门洞断口后，区域不会经断口与外部粘连", () => {
+    const width = 120;
+    const height = 80;
+    const mask = new Uint8Array(width * height);
+    drawWallRect(mask, width, 10, 10, 80, 50);
+    for (let x = 40; x < 46; x += 1) {
+      mask[10 * width + x] = 0;
+    }
+
+    expect(detectEnclosedRegionGroups(mask, width, height, { seal: false })).toHaveLength(0);
+    const sealed = detectEnclosedRegionGroups(mask, width, height, { sealGap: 8 });
+    expect(sealed).toHaveLength(1);
+    expect(sealed[0].rects.length).toBe(1);
+  });
+
+  it("区域过大时给出可能粘连的明确警告", () => {
+    const width = 100;
+    const height = 100;
+    const mask = new Uint8Array(width * height);
+    drawWallRect(mask, width, 2, 2, 96, 96);
+
+    const groups = detectEnclosedRegionGroups(mask, width, height, { seal: false });
+    expect(groups).toHaveLength(1);
+    expect(groups[0].warnings.join("")).toContain("粘连");
   });
 });
 

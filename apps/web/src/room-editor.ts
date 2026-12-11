@@ -1,9 +1,11 @@
 /**
- * 2D 户型中房间矩形的纯几何编辑。
+ * 2D 户型中房间矩形与多边形顶点的纯几何编辑。
  *
- * 拖动/缩放都只做加法和夹取：坐标始终限制在画布内，宽高不小于最小尺寸。
- * 与 DOM、SVG 解耦，便于直接对边界行为做单元测试。
+ * 拖动/缩放/顶点编辑都只做加法和夹取：坐标始终限制在画布内，并做最小尺寸、
+ * 最小边长与简单多边形校验。与 DOM、SVG 解耦，便于直接对边界行为做单元测试。
  */
+
+import { isSimplePolygon, type LayoutPoint } from "../../../packages/shared/src/index";
 
 export interface RoomRect {
   x: number;
@@ -20,6 +22,199 @@ export interface CanvasBounds {
 export type ResizeHandle = "nw" | "ne" | "sw" | "se";
 
 export const MIN_ROOM_SIZE = 32;
+export const MIN_POLYGON_EDGE = 12;
+export const VERTEX_SNAP = 10;
+
+export interface VertexEditOptions {
+  bounds: CanvasBounds;
+  /** 顶点吸附网格，默认 10 个画布单位。 */
+  gridSize?: number;
+  /** 相邻顶点最小间距，默认 12。 */
+  minEdgeLength?: number;
+  /** 与相邻顶点 x/y 对齐的容差，默认取网格的一半。 */
+  alignThreshold?: number;
+}
+
+export interface PolygonEditResult {
+  points: LayoutPoint[];
+  error: string | null;
+}
+
+function copyPoints(points: readonly LayoutPoint[]): LayoutPoint[] {
+  return points.map((point) => ({ x: point.x, y: point.y }));
+}
+
+function distance(a: LayoutPoint, b: LayoutPoint): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function snapValue(value: number, gridSize: number): number {
+  return gridSize > 0 ? Math.round(value / gridSize) * gridSize : Math.round(value);
+}
+
+/** 吸附到网格，并在容差内与相邻顶点对齐 x 或 y，减少手绘锯齿。 */
+export function snapVertex(
+  points: readonly LayoutPoint[],
+  index: number,
+  point: LayoutPoint,
+  options: VertexEditOptions
+): LayoutPoint {
+  const gridSize = options.gridSize ?? VERTEX_SNAP;
+  const threshold = options.alignThreshold ?? Math.max(4, gridSize / 2);
+  let x = clamp(snapValue(point.x, gridSize), 0, options.bounds.width);
+  let y = clamp(snapValue(point.y, gridSize), 0, options.bounds.height);
+  const count = points.length;
+  if (count >= 3 && index >= 0 && index < count) {
+    const neighbors = [points[(index - 1 + count) % count], points[(index + 1) % count]];
+    for (const neighbor of neighbors) {
+      if (Math.abs(x - neighbor.x) <= threshold) {
+        x = neighbor.x;
+      }
+      if (Math.abs(y - neighbor.y) <= threshold) {
+        y = neighbor.y;
+      }
+    }
+  }
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+/** 移动一个顶点；自交、边长过短或越界时返回错误并保留原轮廓。 */
+export function movePolygonVertex(
+  points: readonly LayoutPoint[],
+  index: number,
+  point: LayoutPoint,
+  options: VertexEditOptions
+): PolygonEditResult {
+  if (index < 0 || index >= points.length) {
+    return { points: copyPoints(points), error: "顶点不存在" };
+  }
+  const candidate = snapVertex(points, index, point, options);
+  const next = copyPoints(points);
+  next[index] = candidate;
+  const count = next.length;
+  const previous = next[(index - 1 + count) % count];
+  const following = next[(index + 1) % count];
+  const minEdge = options.minEdgeLength ?? MIN_POLYGON_EDGE;
+  if (distance(previous, candidate) < minEdge || distance(candidate, following) < minEdge) {
+    return { points: copyPoints(points), error: `顶点间距不能小于 ${minEdge}` };
+  }
+  if (!isSimplePolygon(next)) {
+    return { points: copyPoints(points), error: "移动后房间会自交，已回退到上一个合法位置" };
+  }
+  return { points: next, error: null };
+}
+
+export interface ClosestEdgePoint {
+  edgeIndex: number;
+  point: LayoutPoint;
+  distance: number;
+}
+
+function closestPointOnSegment(point: LayoutPoint, start: LayoutPoint, end: LayoutPoint): LayoutPoint {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared <= 1e-9) {
+    return { x: start.x, y: start.y };
+  }
+  const t = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
+  return { x: start.x + dx * t, y: start.y + dy * t };
+}
+
+/** 找到距离点击位置最近的多边形边与投影点。 */
+export function closestPointOnPolygonEdge(
+  points: readonly LayoutPoint[],
+  point: LayoutPoint
+): ClosestEdgePoint | null {
+  if (points.length < 3) {
+    return null;
+  }
+  let best: ClosestEdgePoint | null = null;
+  for (let index = 0; index < points.length; index += 1) {
+    const start = points[index];
+    const end = points[(index + 1) % points.length];
+    const projected = closestPointOnSegment(point, start, end);
+    const candidateDistance = distance(point, projected);
+    if (!best || candidateDistance < best.distance) {
+      best = { edgeIndex: index, point: projected, distance: candidateDistance };
+    }
+  }
+  return best;
+}
+
+/**
+ * 在指定边上插入顶点。轴对齐边只沿边方向吸附，避免把点吸离边线。
+ * 新点离端点过近或插入后自交时返回错误。
+ */
+export function insertPolygonVertex(
+  points: readonly LayoutPoint[],
+  edgeIndex: number,
+  point: LayoutPoint,
+  options: VertexEditOptions
+): PolygonEditResult & { index: number } {
+  const count = points.length;
+  if (edgeIndex < 0 || edgeIndex >= count) {
+    return { points: copyPoints(points), error: "边不存在", index: -1 };
+  }
+  const start = points[edgeIndex];
+  const end = points[(edgeIndex + 1) % count];
+  const projected = closestPointOnSegment(point, start, end);
+  const gridSize = options.gridSize ?? VERTEX_SNAP;
+  const dx = Math.abs(end.x - start.x);
+  const dy = Math.abs(end.y - start.y);
+  let candidate: LayoutPoint;
+  if (dx <= 1e-6) {
+    candidate = {
+      x: start.x,
+      y: clamp(snapValue(projected.y, gridSize), 0, options.bounds.height)
+    };
+  } else if (dy <= 1e-6) {
+    candidate = {
+      x: clamp(snapValue(projected.x, gridSize), 0, options.bounds.width),
+      y: start.y
+    };
+  } else {
+    candidate = {
+      x: clamp(snapValue(projected.x, gridSize), 0, options.bounds.width),
+      y: clamp(snapValue(projected.y, gridSize), 0, options.bounds.height)
+    };
+  }
+  const minEdge = options.minEdgeLength ?? MIN_POLYGON_EDGE;
+  if (distance(candidate, start) < minEdge || distance(candidate, end) < minEdge) {
+    return { points: copyPoints(points), error: `加点位置离端点太近，至少需要 ${minEdge}`, index: -1 };
+  }
+  const next = [...copyPoints(points.slice(0, edgeIndex + 1)), candidate, ...copyPoints(points.slice(edgeIndex + 1))];
+  if (!isSimplePolygon(next)) {
+    return { points: copyPoints(points), error: "加点后房间会自交", index: -1 };
+  }
+  return { points: next, error: null, index: edgeIndex + 1 };
+}
+
+/** 删除一个顶点；至少保留 3 个顶点，且删除后不能出现短线或自交。 */
+export function deletePolygonVertex(
+  points: readonly LayoutPoint[],
+  index: number,
+  options: Pick<VertexEditOptions, "minEdgeLength">
+): PolygonEditResult {
+  const count = points.length;
+  if (count <= 3) {
+    return { points: copyPoints(points), error: "房间至少保留 3 个顶点" };
+  }
+  if (index < 0 || index >= count) {
+    return { points: copyPoints(points), error: "顶点不存在" };
+  }
+  const previous = points[(index - 1 + count) % count];
+  const following = points[(index + 1) % count];
+  const minEdge = options.minEdgeLength ?? MIN_POLYGON_EDGE;
+  if (distance(previous, following) < minEdge) {
+    return { points: copyPoints(points), error: `删除后相邻顶点间距不能小于 ${minEdge}` };
+  }
+  const next = copyPoints(points).filter((_, currentIndex) => currentIndex !== index);
+  if (!isSimplePolygon(next)) {
+    return { points: copyPoints(points), error: "删除后房间会自交" };
+  }
+  return { points: next, error: null };
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));

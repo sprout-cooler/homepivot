@@ -1552,6 +1552,31 @@ code {
   stroke-width: 2;
 }
 
+.room-handle-hit {
+  fill: transparent;
+}
+
+.room-vertex-hit {
+  fill: transparent;
+  cursor: grab;
+}
+
+.room-vertex-hit:active {
+  cursor: grabbing;
+}
+
+.room-vertex {
+  fill: var(--accent-bright);
+  stroke: var(--pin-ring);
+  stroke-width: 2;
+}
+
+.room-vertex.selected {
+  fill: #fff;
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+
 .room-name-input {
   width: 120px;
   padding: 8px 10px;

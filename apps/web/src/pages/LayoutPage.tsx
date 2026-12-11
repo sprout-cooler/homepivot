@@ -9,13 +9,25 @@ import {
   roomBounds,
   roomLabelPoint,
   roomOutline,
+  unionRectanglesToPolygon,
   unionRoomsToPolygon,
   type LayoutCalibration,
   type LayoutPoint,
   type LayoutRoom
 } from "../../../../packages/shared/src/index";
-import { moveRoom, resizeRoom, type ResizeHandle, type RoomRect } from "../room-editor";
-import { detectEnclosedRegions, mapPixelRegionToCanvas, rgbaToWallMask } from "../floorplan-detect";
+import {
+  closestPointOnPolygonEdge,
+  deletePolygonVertex,
+  insertPolygonVertex,
+  MIN_POLYGON_EDGE,
+  movePolygonVertex,
+  moveRoom,
+  resizeRoom,
+  type ResizeHandle,
+  type RoomRect,
+  type VertexEditOptions
+} from "../room-editor";
+import { detectEnclosedRegionGroups, mapPixelRegionToCanvas, rgbaToWallMask } from "../floorplan-detect";
 
 interface Entity { id: string; name: string }
 interface DevicePoint { entityId: string; x: number; y: number }
@@ -54,6 +66,14 @@ type DragState =
     startX: number;
     startY: number;
     origin: RoomRect;
+  }
+  | {
+    kind: "vertex-move";
+    roomId: string;
+    vertexIndex: number;
+    startX: number;
+    startY: number;
+    originPoints: LayoutPoint[];
   };
 
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
@@ -141,6 +161,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [calibrationPoints, setCalibrationPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [calibrationLength, setCalibrationLength] = useState("5");
   const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
+  const [selectedVertex, setSelectedVertex] = useState<{ roomId: string; index: number } | null>(null);
   const [detecting, setDetecting] = useState(false);
   const dragRef = useRef<DragState | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -158,6 +179,25 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (event.key === "Escape") {
+        setSelectedVertex(null);
+        return;
+      }
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedVertex) {
+        event.preventDefault();
+        deleteSelectedVertex();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedVertex, layout, isAdmin]);
 
   function pointFromEvent(event: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current;
@@ -203,12 +243,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     event.stopPropagation();
     const additive = event.ctrlKey || event.metaKey || event.shiftKey;
     if (additive) {
+      setSelectedVertex(null);
       setSelectedRoomIds((current) => current.includes(room.id)
         ? current.filter((id) => id !== room.id)
         : [...current, room.id]);
       return;
     }
     setSelectedRoomIds([room.id]);
+    setSelectedVertex(null);
     const point = pointFromEvent(event);
     dragRef.current = {
       kind: "room-move",
@@ -243,6 +285,102 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       origin: { x: room.x, y: room.y, width: room.width, height: room.height }
     };
     event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function vertexEditOptions(): VertexEditOptions | null {
+    if (!layout) {
+      return null;
+    }
+    return {
+      bounds: { width: layout.width, height: layout.height },
+      minEdgeLength: MIN_POLYGON_EDGE
+    };
+  }
+
+  function applyRoomPoints(roomId: string, points: LayoutPoint[]): void {
+    setLayout((prev) => prev
+      ? {
+        ...prev,
+        rooms: prev.rooms.map((room) => room.id === roomId
+          ? { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points }), points }
+          : room)
+      }
+      : prev);
+  }
+
+  function onVertexPointerDown(
+    event: React.PointerEvent<SVGCircleElement>,
+    room: LayoutRoom,
+    index: number
+  ) {
+    if (!isAdmin || calibrating || !Array.isArray(room.points) || room.points.length < 3) {
+      return;
+    }
+    event.stopPropagation();
+    setSelectedRoomIds([room.id]);
+    setSelectedVertex({ roomId: room.id, index });
+    const point = pointFromEvent(event);
+    dragRef.current = {
+      kind: "vertex-move",
+      roomId: room.id,
+      vertexIndex: index,
+      startX: point.x,
+      startY: point.y,
+      originPoints: room.points.map((item) => ({ ...item }))
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function onRoomDoubleClick(event: React.MouseEvent<SVGPolygonElement>, room: LayoutRoom) {
+    if (!isAdmin || calibrating || !Array.isArray(room.points) || room.points.length < 3) {
+      return;
+    }
+    event.stopPropagation();
+    event.preventDefault();
+    setSelectedRoomIds([room.id]);
+    const point = pointFromEvent(event);
+    const closest = closestPointOnPolygonEdge(room.points, point);
+    if (!closest || closest.distance > 28) {
+      setMessage("请双击房间边线添加顶点");
+      return;
+    }
+    if (room.points.length >= 256) {
+      setMessage("房间顶点已达上限，无法继续添加");
+      return;
+    }
+    const options = vertexEditOptions();
+    if (!options) {
+      return;
+    }
+    const result = insertPolygonVertex(room.points, closest.edgeIndex, closest.point, options);
+    if (result.error) {
+      setMessage(result.error);
+      return;
+    }
+    applyRoomPoints(room.id, result.points);
+    setSelectedVertex({ roomId: room.id, index: result.index });
+    setMessage("已添加顶点：拖动顶点调整形状，选中后按 Delete 或点「删除顶点」移除");
+  }
+
+  function deleteSelectedVertex() {
+    if (!layout || !isAdmin || !selectedVertex) {
+      return;
+    }
+    const room = layout.rooms.find((item) => item.id === selectedVertex.roomId);
+    if (!room || !Array.isArray(room.points) || room.points.length < 3) {
+      setSelectedVertex(null);
+      return;
+    }
+    const result = deletePolygonVertex(room.points, selectedVertex.index, {
+      minEdgeLength: MIN_POLYGON_EDGE
+    });
+    if (result.error) {
+      setMessage(result.error);
+      return;
+    }
+    applyRoomPoints(room.id, result.points);
+    setSelectedVertex(null);
+    setMessage("已删除顶点；保存布局后服务端会再次校验多边形");
   }
 
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
@@ -282,6 +420,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           if (room.id !== drag.roomId) {
             return room;
           }
+          if (drag.kind === "vertex-move") {
+            const result = movePolygonVertex(drag.originPoints, drag.vertexIndex, point, {
+              bounds: { width: prev.width, height: prev.height },
+              minEdgeLength: MIN_POLYGON_EDGE
+            });
+            if (result.error) {
+              return room;
+            }
+            return { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points: result.points }), points: result.points };
+          }
           if (drag.kind === "room-move" && drag.originPoints) {
             const points = drag.originPoints;
             const minX = Math.min(...points.map((item) => item.x));
@@ -312,6 +460,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     if (!calibrating) {
       setSelectedRoomIds([]);
+      setSelectedVertex(null);
       return;
     }
     const point = pointFromEvent(event);
@@ -365,6 +514,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     };
     setLayout({ ...layout, rooms: [...layout.rooms, room] });
     setSelectedRoomIds([room.id]);
+    setSelectedVertex(null);
     setMessage("已添加房间，可拖动调整位置、拖角点改尺寸，确认后保存布局");
   }
 
@@ -380,6 +530,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     setLayout({ ...layout, rooms: layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)) });
     setSelectedRoomIds([]);
+    setSelectedVertex(null);
     setMessage("已删除选中房间，保存布局后生效");
   }
 
@@ -409,6 +560,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         rooms: [...layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)), merged]
       });
       setSelectedRoomIds([merged.id]);
+      setSelectedVertex(null);
       setMessage(`已合并 ${rooms.length} 个房间为自由形状，内部拼块已移除；保存布局后生效`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "房间合并失败");
@@ -450,7 +602,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       }
 
       const wallMask = rgbaToWallMask(pixels.data, sampleWidth, sampleHeight);
-      const regions = detectEnclosedRegions(wallMask, sampleWidth, sampleHeight);
+      const groups = detectEnclosedRegionGroups(wallMask, sampleWidth, sampleHeight);
       const display = {
         x: layout.imageX,
         y: layout.imageY,
@@ -458,40 +610,91 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         height: layout.height * layout.imageScale
       };
       const canvasSize = { width: layout.width, height: layout.height };
-      const mapped: RoomRect[] = [];
-      for (const region of regions) {
-        const rect = mapPixelRegionToCanvas(
-          region,
-          { width: sampleWidth, height: sampleHeight },
-          display,
-          canvasSize
-        );
-        if (rect) {
-          mapped.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+      const warnings: string[] = [];
+      let compositeCount = 0;
+      const detected: Array<RoomRect & { points: LayoutPoint[] | null }> = [];
+
+      for (const group of groups) {
+        warnings.push(...group.warnings);
+        const mappedRects: RoomRect[] = [];
+        for (const rect of group.rects) {
+          const mappedRect = mapPixelRegionToCanvas(
+            rect,
+            { width: sampleWidth, height: sampleHeight },
+            display,
+            canvasSize,
+            { minSide: 1 }
+          );
+          if (mappedRect && mappedRect.width > 0 && mappedRect.height > 0) {
+            mappedRects.push({
+              x: mappedRect.x,
+              y: mappedRect.y,
+              width: mappedRect.width,
+              height: mappedRect.height
+            });
+          }
         }
+        if (mappedRects.length === 0) {
+          continue;
+        }
+        let points: LayoutPoint[] | null = null;
+        try {
+          const polygon = unionRectanglesToPolygon(mappedRects);
+          if (polygon.length > 4) {
+            points = polygon;
+            compositeCount += 1;
+          }
+        } catch (error) {
+          warnings.push(
+            `一个区域无法生成单一组合轮廓，已退回外接矩形（${error instanceof Error ? error.message : "未知错误"}）`
+          );
+        }
+        const bounds = points
+          ? roomBounds({ x: 0, y: 0, width: 0, height: 0, points })
+          : (() => {
+            const minX = Math.min(...mappedRects.map((rect) => rect.x));
+            const minY = Math.min(...mappedRects.map((rect) => rect.y));
+            const maxX = Math.max(...mappedRects.map((rect) => rect.x + rect.width));
+            const maxY = Math.max(...mappedRects.map((rect) => rect.y + rect.height));
+            return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+          })();
+        if (bounds.width <= 0 || bounds.height <= 0) {
+          continue;
+        }
+        detected.push({ ...bounds, points });
       }
-      if (mapped.length === 0) {
+
+      if (detected.length === 0) {
         setMessage("未识别到闭合房间：底图可能是拍照/低对比图，或墙体有较大断口。可调整缩放后重试，或手动添加房间。");
         return;
       }
       if (layout.rooms.length > 0 && !window.confirm(
-        `将用识别出的 ${mapped.length} 个房间替换现有 ${layout.rooms.length} 个房间，继续？`
+        `将用识别出的 ${detected.length} 个房间替换现有 ${layout.rooms.length} 个房间，继续？`
       )) {
         setMessage("已取消自动识别");
         return;
       }
-      const rooms: LayoutRoom[] = mapped.map((rect, index) => ({
+      const rooms: LayoutRoom[] = detected.map((room, index) => ({
         id: createRoomId(),
         name: `房间 ${index + 1}`,
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height
+        x: room.x,
+        y: room.y,
+        width: room.width,
+        height: room.height,
+        ...(room.points ? { points: room.points } : {})
       }));
       setLayout({ ...layout, rooms });
       setSelectedRoomIds(rooms[0] ? [rooms[0].id] : []);
+      setSelectedVertex(null);
+      const uniqueWarnings = [...new Set(warnings)];
+      const detail = compositeCount > 0
+        ? `，其中 ${compositeCount} 个组合房间已按行区间合并为矩形并求并集，内部无拼块`
+        : "";
+      const warningText = uniqueWarnings.length > 0
+        ? `。注意：${uniqueWarnings.join("；")}，请检查门洞断线或手动修正`
+        : "";
       setMessage(
-        `已识别 ${rooms.length} 个房间（矩形近似）。可拖动房间、拖角点改尺寸或删除误识别项，确认后保存布局`
+        `已识别 ${rooms.length} 个房间${detail}${warningText}。可拖动房间/顶点或删除误识别项，确认后保存布局`
       );
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "自动识别失败");
@@ -644,6 +847,11 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                 />
               </label>
             )}
+            {selectedVertex && selectedRooms.some((room) => room.id === selectedVertex.roomId) && (
+              <button className="btn ghost small danger" onClick={deleteSelectedVertex}>
+                删除顶点
+              </button>
+            )}
             {selectedRooms.length > 0 && (
               <button className="btn ghost small danger" onClick={removeSelectedRooms}>
                 {selectedRooms.length === 1 ? "删除房间" : `删除选中 ${selectedRooms.length} 个`}
@@ -782,7 +990,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             {viewMode === "3d"
               ? "轴测视图：房间墙体挤出，设备节点悬浮在落点上方"
               : layout.image && isAdmin
-                ? "拖动底图对齐；拖动房间改位置，选中后拖四角改尺寸；按住 Ctrl / Shift 点击可多选并合并"
+                ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、双击边线加点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
                   ? "拖动房间改位置；按住 Ctrl / Shift 点击可多选并合并"
                   : "拖动设备节点调整位置"}
@@ -790,7 +998,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         </div>
         {viewMode === "2d" && isAdmin && (
           <p className="plan-hint">
-            多选合并会按房间轮廓求并集，内部拼块不会保留；自由形状房间可整体拖动，暂不支持拖角缩放。
+            多选合并会按房间轮廓求并集，内部拼块不会保留；自由形状房间选中后拖动顶点改形状，双击边线加点，选中顶点按 Delete 或点「删除顶点」移除，拖动会自动吸附网格并与相邻顶点对齐。
           </p>
         )}
         {viewMode === "2d" && layout.image && isAdmin && (
@@ -852,6 +1060,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                   ].filter(Boolean).join(" ")}
                   points={outline.map((point) => `${point.x},${point.y}`).join(" ")}
                   strokeWidth={1.5}
+                  onDoubleClick={editable ? (event) => onRoomDoubleClick(event, room) : undefined}
                 />
                 <text
                   x={label.x}
@@ -878,17 +1087,48 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                   const x = handle.includes("w") ? room.x : room.x + room.width;
                   const y = handle.includes("n") ? room.y : room.y + room.height;
                   return (
-                    <rect
-                      key={handle}
-                      className="room-handle"
-                      x={x - 7}
-                      y={y - 7}
-                      width={14}
-                      height={14}
-                      rx={3}
-                      style={{ cursor: handle === "nw" || handle === "se" ? "nwse-resize" : "nesw-resize" }}
-                      onPointerDown={(event) => onRoomHandlePointerDown(event, room, handle)}
-                    />
+                    <g key={handle}>
+                      <rect
+                        className="room-handle-hit"
+                        x={x - 15}
+                        y={y - 15}
+                        width={30}
+                        height={30}
+                        rx={6}
+                        style={{ cursor: handle === "nw" || handle === "se" ? "nwse-resize" : "nesw-resize" }}
+                        onPointerDown={(event) => onRoomHandlePointerDown(event, room, handle)}
+                      />
+                      <rect
+                        className="room-handle"
+                        x={x - 7}
+                        y={y - 7}
+                        width={14}
+                        height={14}
+                        rx={3}
+                        pointerEvents="none"
+                      />
+                    </g>
+                  );
+                })}
+                {editable && selected && !rectangle && outline.map((vertex, vertexIndex) => {
+                  const active = selectedVertex?.roomId === room.id && selectedVertex.index === vertexIndex;
+                  return (
+                    <g key={`vertex-${vertexIndex}`}>
+                      <circle
+                        className="room-vertex-hit"
+                        cx={vertex.x}
+                        cy={vertex.y}
+                        r={20}
+                        onPointerDown={(event) => onVertexPointerDown(event, room, vertexIndex)}
+                      />
+                      <circle
+                        className={active ? "room-vertex selected" : "room-vertex"}
+                        cx={vertex.x}
+                        cy={vertex.y}
+                        r={active ? 7 : 6}
+                        pointerEvents="none"
+                      />
+                    </g>
                   );
                 })}
               </g>
