@@ -61,6 +61,8 @@ export interface LayoutRoom {
   height: number;
   /** 自由形状顶点（绝对画布坐标，首尾不重复）；缺省或空数组表示矩形。 */
   points?: LayoutPoint[] | null;
+  /** 边界墙段 ID（有序闭环）；存在时轮廓一律由墙图推导，points 只是水合结果。 */
+  wallIds?: string[] | null;
 }
 
 export interface LayoutCalibrationPoint {
@@ -79,13 +81,16 @@ export interface LayoutCalibration {
   updatedAt: string;
 }
 
-/** 布局数据格式：1 为矩形/多边形户型，2 起包含门窗洞口，3 起包含家具。 */
+/** 布局数据格式：1 为矩形/多边形户型，2 起包含门窗洞口，3 起包含家具，4 起墙体独立持久化。 */
 export const LAYOUT_FORMAT_OPENINGS = 2;
 export const LAYOUT_FORMAT_FURNITURE = 3;
+export const LAYOUT_FORMAT_WALLS = 4;
 /** 布局能力标记：门窗洞口。旧前端保存时缺少该标记会被服务端拒绝，避免静默丢数据。 */
 export const LAYOUT_FEATURE_OPENINGS = "openings";
 /** 布局能力标记：程序化家具。旧前端保存时缺少该标记同样会被拒绝。 */
 export const LAYOUT_FEATURE_FURNITURE = "furniture";
+/** 布局能力标记：持久化墙图（墙节点 + 墙段）。 */
+export const LAYOUT_FEATURE_WALLS = "walls";
 export const DEFAULT_WALL_HEIGHT_M = 2.7;
 export const DEFAULT_WALL_THICKNESS_M = 0.12;
 /** 未标定时门窗换算使用的名义比例，保证 3D 仍能画出洞口。 */
@@ -164,6 +169,10 @@ export interface FloorLayout {
   calibration: LayoutCalibration | null;
   rooms: LayoutRoom[];
   devices: LayoutDevice[];
+  /** 墙角节点；与 walls 一起构成唯一墙体几何。 */
+  wallNodes?: LayoutWallNode[];
+  /** 墙体（节点引用 + 两侧房间）；缺省表示旧版按房间轮廓派生。 */
+  walls?: LayoutWallEdge[];
   /** 门窗洞口；缺省视为空数组。 */
   openings?: LayoutOpening[];
   /** 程序化家具；缺省视为空数组。 */
@@ -1148,18 +1157,7 @@ export function buildLayoutWalls(rooms: readonly LayoutRoom[]): LayoutWallGraph 
     }
   }
 
-  const overlaps: LayoutRoomOverlap[] = [];
-  for (let first = 0; first < outlines.length; first += 1) {
-    for (let second = first + 1; second < outlines.length; second += 1) {
-      const one = outlines[first];
-      const two = outlines[second];
-      const overlap = one.points.some((point) => strictlyInsideRoom(point, two.room, two.points))
-        || two.points.some((point) => strictlyInsideRoom(point, one.room, one.points));
-      if (overlap) {
-        overlaps.push({ roomIds: [one.room.id, two.room.id], names: [one.room.name, two.room.name] });
-      }
-    }
-  }
+  const overlaps = findRoomOverlaps(rooms);
 
   const walls: LayoutWall[] = [];
   for (const entry of atomic.values()) {
@@ -1305,6 +1303,461 @@ export function resolveOpenings(
     });
   }
   return { resolved, unattached };
+}
+
+/** 墙角节点：多段墙共享同一个节点，移动节点即共享变形，不会产生缝隙。 */
+export interface LayoutWallNode {
+  id: string;
+  x: number;
+  y: number;
+}
+
+/** 持久化墙段：a/b 为节点 ID，roomIds 记录墙两侧的房间。 */
+export interface LayoutWallEdge {
+  id: string;
+  a: string;
+  b: string;
+  /** 单段墙厚（米）；null 表示跟随布局 wallThicknessM。 */
+  thicknessM?: number | null;
+  /** 引用该墙的房间；长度 1 为外墙，多于 1 为共享墙。 */
+  roomIds: string[];
+}
+
+/** 持久化墙图：节点 + 墙段，是户型墙体的唯一几何来源。 */
+export interface LayoutWallGraphState {
+  nodes: LayoutWallNode[];
+  walls: LayoutWallEdge[];
+}
+
+/** 墙图迁移结果：墙图 + 已挂到墙上的房间 + 需要提示的问题。 */
+export interface LayoutWallMigration {
+  graph: LayoutWallGraphState;
+  rooms: LayoutRoom[];
+  warnings: string[];
+}
+
+export interface LayoutWallSource {
+  rooms: readonly LayoutRoom[];
+  wallNodes?: LayoutWallNode[] | null;
+  walls?: LayoutWallEdge[] | null;
+}
+
+function wallEdgeAnchorId(point: LayoutPoint): string {
+  return `node-${point.x}-${point.y}`;
+}
+
+function wallEdgeId(a: LayoutPoint, b: LayoutPoint): string {
+  const aKey = `${a.x},${a.y}`;
+  const bKey = `${b.x},${b.y}`;
+  return aKey < bKey ? `wall-${aKey}-${bKey}` : `wall-${bKey}-${aKey}`;
+}
+
+/**
+ * 由持久化墙图水合成可渲染墙段：节点坐标 → 线段、法向与长度，房间数量决定内外墙。
+ * 法向朝向墙体第一个房间的外侧，与旧派生结果保持一致，门窗开向才不会翻转。
+ */
+export function hydrateLayoutWalls(
+  graph: Pick<LayoutWallGraphState, "nodes" | "walls"> | null | undefined,
+  rooms: readonly LayoutRoom[] = []
+): LayoutWall[] {
+  if (!graph || !Array.isArray(graph.walls) || !Array.isArray(graph.nodes)) {
+    return [];
+  }
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const roomById = new Map(rooms.map((room) => [room.id, room]));
+  const walls: LayoutWall[] = [];
+  for (const edge of graph.walls) {
+    const start = nodeById.get(edge.a);
+    const end = nodeById.get(edge.b);
+    if (!start || !end) {
+      continue;
+    }
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const length = Math.hypot(dx, dy);
+    if (length <= GEOMETRY_EPSILON) {
+      continue;
+    }
+    let nx = dy / length;
+    let ny = -dx / length;
+    const hostId = Array.isArray(edge.roomIds) ? edge.roomIds[0] : undefined;
+    const host = hostId ? roomById.get(hostId) : undefined;
+    const mid = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+    if (host && pointInRoom({ x: mid.x + nx * 2, y: mid.y + ny * 2 }, host)) {
+      nx = -nx;
+      ny = -ny;
+    }
+    walls.push({
+      id: edge.id,
+      a: { x: start.x, y: start.y },
+      b: { x: end.x, y: end.y },
+      roomIds: [...edge.roomIds],
+      kind: edge.roomIds.length > 1 ? "shared" : "exterior",
+      normal: { x: nx, y: ny },
+      length
+    });
+  }
+  walls.sort((left, right) => (
+    (left.a.x + left.a.y) - (right.a.x + right.a.y) || left.id.localeCompare(right.id)
+  ));
+  return walls;
+}
+
+/**
+ * 布局的最终墙图：优先用持久化墙图；没挂墙的房间（新增房间、旧数据）按轮廓派生补齐，
+ * 保证 2D 与 3D 看到的是同一份墙。
+ */
+export function layoutWallsFor(layout: LayoutWallSource): LayoutWall[] {
+  const persisted = Array.isArray(layout.walls) && layout.walls.length > 0
+    ? hydrateLayoutWalls({ nodes: Array.isArray(layout.wallNodes) ? layout.wallNodes : [], walls: layout.walls }, layout.rooms)
+    : [];
+  const covered = new Set<string>();
+  for (const wall of persisted) {
+    for (const roomId of wall.roomIds) {
+      covered.add(roomId);
+    }
+  }
+  const orphanRooms = layout.rooms.filter((room) => !covered.has(room.id));
+  if (orphanRooms.length === 0) {
+    return persisted;
+  }
+  const known = new Set(persisted.map((wall) => wall.id));
+  const extra = buildLayoutWalls(orphanRooms).walls.filter((wall) => !known.has(wall.id));
+  return [...persisted, ...extra];
+}
+
+/** 房间边界节点 ID（按闭环顺序）；未挂墙或闭环断裂时返回空数组。 */
+export function roomWallNodeIds(room: Pick<LayoutRoom, "wallIds">, graph: LayoutWallGraphState): string[] {
+  const wallIds = Array.isArray(room.wallIds) ? room.wallIds : [];
+  const wallById = new Map(graph.walls.map((wall) => [wall.id, wall]));
+  return walkRoomLoopNodes(wallIds, wallById) ?? [];
+}
+
+function walkRoomLoopNodes(
+  wallIds: readonly string[],
+  wallById: ReadonlyMap<string, LayoutWallEdge>
+): string[] | null {
+  if (wallIds.length < 3) {
+    return null;
+  }
+  let cursor: string | null = null;
+  const nodes: string[] = [];
+  for (const wallId of wallIds) {
+    const wall = wallById.get(wallId);
+    if (!wall) {
+      return null;
+    }
+    let entry: string;
+    let exit: string;
+    if (cursor === null) {
+      entry = wall.a;
+      exit = wall.b;
+    } else if (wall.a === cursor) {
+      entry = wall.a;
+      exit = wall.b;
+    } else if (wall.b === cursor) {
+      entry = wall.b;
+      exit = wall.a;
+    } else {
+      return null;
+    }
+    nodes.push(entry);
+    cursor = exit;
+  }
+  // 闭环：最后一段的出口必须回到第一段的入口。
+  const first = wallById.get(wallIds[0]);
+  if (!first || cursor !== first.a) {
+    return null;
+  }
+  return nodes;
+}
+
+function walkRoomLoop(
+  wallIds: readonly string[],
+  wallById: ReadonlyMap<string, LayoutWallEdge>,
+  nodeById: ReadonlyMap<string, LayoutWallNode>
+): LayoutPoint[] | null {
+  const nodeIds = walkRoomLoopNodes(wallIds, wallById);
+  if (!nodeIds) {
+    return null;
+  }
+  const points: LayoutPoint[] = [];
+  for (const nodeId of nodeIds) {
+    const node = nodeById.get(nodeId);
+    if (!node) {
+      return null;
+    }
+    points.push({ x: node.x, y: node.y });
+  }
+  return points;
+}
+
+/** 按墙图重算房间轮廓；未挂墙或闭环断裂的房间原样返回，避免误删几何。 */
+export function syncRoomsWithWalls(
+  rooms: readonly LayoutRoom[],
+  graph: LayoutWallGraphState
+): LayoutRoom[] {
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const wallById = new Map(graph.walls.map((wall) => [wall.id, wall]));
+  return rooms.map((room) => {
+    if (!Array.isArray(room.wallIds) || room.wallIds.length === 0) {
+      return room;
+    }
+    const points = walkRoomLoop(room.wallIds, wallById, nodeById);
+    if (!points || points.length < 3) {
+      return room;
+    }
+    return {
+      ...room,
+      ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points }),
+      points
+    };
+  });
+}
+
+/** 把房间边界墙串成有序闭环；断裂、悬空或存在多余边时返回 null。 */
+function chainRoomWalls(roomId: string, walls: readonly LayoutWallEdge[]): string[] | null {
+  const boundary = walls.filter((wall) => wall.roomIds.includes(roomId));
+  if (boundary.length < 3) {
+    return null;
+  }
+  const remaining = new Map(boundary.map((wall) => [wall.id, wall]));
+  const first = boundary[0];
+  remaining.delete(first.id);
+  const ordered = [first.id];
+  const startNode = first.a;
+  let cursor = first.b;
+  while (cursor !== startNode && remaining.size > 0) {
+    let picked: LayoutWallEdge | null = null;
+    for (const wall of remaining.values()) {
+      if (wall.a === cursor || wall.b === cursor) {
+        picked = wall;
+        break;
+      }
+    }
+    if (!picked) {
+      return null;
+    }
+    cursor = picked.a === cursor ? picked.b : picked.a;
+    remaining.delete(picked.id);
+    ordered.push(picked.id);
+  }
+  if (cursor !== startNode || remaining.size > 0) {
+    return null;
+  }
+  return ordered;
+}
+
+/**
+ * 迁移：把「房间轮廓即墙体」的旧布局转换成共享墙图。
+ *
+ * 复用 buildLayoutWalls 的端点量化、共线合并与 T 型切分结果，节点按量化坐标发 ID，
+ * 房间边界原子段按端点邻接串成有序闭环。转换后墙体只有一份几何，相邻房间共享同一段墙。
+ */
+export function migrateLayoutToWallGraph(rooms: readonly LayoutRoom[]): LayoutWallMigration {
+  const derived = buildLayoutWalls(rooms);
+  const nodes = new Map<string, LayoutWallNode>();
+  const walls: LayoutWallEdge[] = [];
+  for (const wall of derived.walls) {
+    const a = wallEdgeAnchorId(wall.a);
+    const b = wallEdgeAnchorId(wall.b);
+    if (a === b) {
+      continue;
+    }
+    if (!nodes.has(a)) {
+      nodes.set(a, { id: a, x: wall.a.x, y: wall.a.y });
+    }
+    if (!nodes.has(b)) {
+      nodes.set(b, { id: b, x: wall.b.x, y: wall.b.y });
+    }
+    walls.push({
+      id: wallEdgeId(wall.a, wall.b),
+      a,
+      b,
+      thicknessM: null,
+      roomIds: [...wall.roomIds]
+    });
+  }
+  const graph: LayoutWallGraphState = { nodes: [...nodes.values()], walls };
+  const wallById = new Map(walls.map((wall) => [wall.id, wall]));
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const warnings = [...derived.warnings];
+  const nextRooms = rooms.map((room) => {
+    const wallIds = chainRoomWalls(room.id, walls);
+    const points = wallIds ? walkRoomLoop(wallIds, wallById, nodeById) : null;
+    if (!wallIds || !points || points.length < 3) {
+      warnings.push(`房间「${room.name}」边界墙未能闭合成环，已保留原轮廓`);
+      return room;
+    }
+    return {
+      ...room,
+      ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points }),
+      points,
+      wallIds
+    };
+  });
+  return { graph, rooms: nextRooms, warnings };
+}
+
+/** 平移一组墙节点；共享节点只移动一次，房间轮廓随后统一水合，不会裂开。 */
+export function translateWallNodes(
+  graph: LayoutWallGraphState,
+  nodeIds: readonly string[],
+  dx: number,
+  dy: number,
+  bounds?: { width: number; height: number } | null
+): LayoutWallGraphState {
+  const moving = new Set(nodeIds);
+  if (moving.size === 0) {
+    return graph;
+  }
+  let moveX = Number.isFinite(dx) ? dx : 0;
+  let moveY = Number.isFinite(dy) ? dy : 0;
+  if (bounds && bounds.width > 0 && bounds.height > 0) {
+    const targets = graph.nodes.filter((node) => moving.has(node.id));
+    if (targets.length > 0) {
+      const minX = Math.min(...targets.map((node) => node.x));
+      const maxX = Math.max(...targets.map((node) => node.x));
+      const minY = Math.min(...targets.map((node) => node.y));
+      const maxY = Math.max(...targets.map((node) => node.y));
+      moveX = Math.min(Math.max(moveX, -minX), bounds.width - maxX);
+      moveY = Math.min(Math.max(moveY, -minY), bounds.height - maxY);
+    }
+  }
+  return {
+    nodes: graph.nodes.map((node) => moving.has(node.id)
+      ? { ...node, x: Math.round(node.x + moveX), y: Math.round(node.y + moveY) }
+      : node),
+    walls: graph.walls
+  };
+}
+
+/** 合并距离不超过容差的墙节点，并把重合墙段去重；返回合并数量用于提示。 */
+export function mergeWallNodes(
+  graph: LayoutWallGraphState,
+  tolerance = 6
+): { graph: LayoutWallGraphState; merged: number } {
+  const near = Number.isFinite(tolerance) && tolerance > 0 ? tolerance : 0;
+  interface Cluster {
+    rep: LayoutWallNode;
+    members: LayoutWallNode[];
+  }
+  const clusters: Cluster[] = [];
+  const remap = new Map<string, string>();
+  let merged = 0;
+  // 按 ID 升序处理，保证代表节点与合并结果稳定可复现。
+  const ordered = [...graph.nodes].sort((left, right) => left.id.localeCompare(right.id));
+  for (const node of ordered) {
+    const target = near > 0
+      ? clusters.find((cluster) => cluster.members.some(
+        (member) => Math.hypot(member.x - node.x, member.y - node.y) <= near
+      ))
+      : undefined;
+    if (target) {
+      remap.set(node.id, target.rep.id);
+      target.members.push(node);
+      merged += 1;
+    } else {
+      remap.set(node.id, node.id);
+      clusters.push({ rep: node, members: [node] });
+    }
+  }
+  if (merged === 0) {
+    return { graph, merged: 0 };
+  }
+  const walls: LayoutWallEdge[] = [];
+  const byKey = new Map<string, LayoutWallEdge>();
+  for (const wall of graph.walls) {
+    const a = remap.get(wall.a) ?? wall.a;
+    const b = remap.get(wall.b) ?? wall.b;
+    if (a === b) {
+      continue;
+    }
+    const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      for (const roomId of wall.roomIds) {
+        if (!existing.roomIds.includes(roomId)) {
+          existing.roomIds.push(roomId);
+        }
+      }
+      continue;
+    }
+    const next: LayoutWallEdge = { ...wall, a, b, roomIds: [...wall.roomIds] };
+    byKey.set(key, next);
+    walls.push(next);
+  }
+  return { graph: { nodes: clusters.map((cluster) => ({ ...cluster.rep })), walls }, merged };
+}
+
+/** 校验墙图完整性：节点引用、悬空墙端与房间闭环。返回可直接展示的问题列表。 */
+export function validateLayoutWallGraph(
+  graph: LayoutWallGraphState,
+  rooms: readonly LayoutRoom[] = []
+): string[] {
+  const errors: string[] = [];
+  const nodeIds = new Set<string>();
+  for (const node of graph.nodes) {
+    if (nodeIds.has(node.id)) {
+      errors.push(`墙节点 ID 重复：${node.id}`);
+    }
+    nodeIds.add(node.id);
+    if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
+      errors.push(`墙节点坐标无效：${node.id}`);
+    }
+  }
+  const wallIds = new Set<string>();
+  const degree = new Map<string, number>();
+  for (const wall of graph.walls) {
+    if (wallIds.has(wall.id)) {
+      errors.push(`墙段 ID 重复：${wall.id}`);
+    }
+    wallIds.add(wall.id);
+    if (!nodeIds.has(wall.a) || !nodeIds.has(wall.b)) {
+      errors.push(`墙段 ${wall.id} 引用了不存在的墙节点`);
+    }
+    if (wall.a === wall.b) {
+      errors.push(`墙段 ${wall.id} 两端重合`);
+    }
+    degree.set(wall.a, (degree.get(wall.a) ?? 0) + 1);
+    degree.set(wall.b, (degree.get(wall.b) ?? 0) + 1);
+  }
+  for (const [nodeId, count] of degree) {
+    if (count < 2) {
+      errors.push(`墙段在节点 ${nodeId} 处悬空，至少需要两段墙相接`);
+    }
+  }
+  const wallById = new Map(graph.walls.map((wall) => [wall.id, wall]));
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  for (const room of rooms) {
+    if (!Array.isArray(room.wallIds) || room.wallIds.length === 0) {
+      continue;
+    }
+    if (!walkRoomLoop(room.wallIds, wallById, nodeById)) {
+      errors.push(`房间「${room.name}」的边界墙没有闭合成环`);
+    }
+  }
+  return errors;
+}
+
+/** 找出矩形/多边形互相重叠的房间对；重叠会生成穿模墙体，保存前必须拦下。 */
+export function findRoomOverlaps(rooms: readonly LayoutRoom[]): LayoutRoomOverlap[] {
+  const outlines = rooms
+    .map((room) => ({ room, points: roomOutline(room) }))
+    .filter((entry) => entry.points.length >= 3);
+  const overlaps: LayoutRoomOverlap[] = [];
+  for (let first = 0; first < outlines.length; first += 1) {
+    for (let second = first + 1; second < outlines.length; second += 1) {
+      const one = outlines[first];
+      const two = outlines[second];
+      const overlap = one.points.some((point) => strictlyInsideRoom(point, two.room, two.points))
+        || two.points.some((point) => strictlyInsideRoom(point, one.room, one.points));
+      if (overlap) {
+        overlaps.push({ roomIds: [one.room.id, two.room.id], names: [one.room.name, two.room.name] });
+      }
+    }
+  }
+  return overlaps;
 }
 
 export type RuleOperator = "eq" | "neq" | "gt" | "lt";

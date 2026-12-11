@@ -6,6 +6,7 @@ import { AiGateway, AiGatewayError, createAiProvider, isAiConfigured, listAiProv
 import { supportedServices } from "@homepivot/ha-client";
 import { hashPassword, verifyPassword } from "@homepivot/domain";
 import { validateLayout } from "@homepivot/domain";
+import { findRoomOverlaps } from "@homepivot/shared";
 import type { AppContext } from "./context.js";
 import { createSession, requireAdmin, requireUser, verifyLogin } from "./auth.js";
 import { buildBackup, importBackup } from "./backup.js";
@@ -83,12 +84,14 @@ function defaultLayout(): FloorLayout {
     calibration: null,
     rooms: [],
     devices: [],
+    wallNodes: [],
+    walls: [],
     openings: [],
     furniture: [],
     wallHeightM: 2.7,
     wallThicknessM: 0.12,
-    layoutFormat: 3,
-    features: ["openings", "furniture"],
+    layoutFormat: 4,
+    features: ["openings", "furniture", "walls"],
     updatedAt: new Date().toISOString()
   };
 }
@@ -102,6 +105,8 @@ function normalizeLayout(raw: FloorLayout): FloorLayout {
     imageY: Number.isFinite(raw.imageY) ? raw.imageY : 0,
     imageScale: Number.isFinite(raw.imageScale) ? raw.imageScale : 1,
     calibration: raw.calibration ?? null,
+    wallNodes: Array.isArray(raw.wallNodes) ? raw.wallNodes : [],
+    walls: Array.isArray(raw.walls) ? raw.walls : [],
     openings: Array.isArray(raw.openings) ? raw.openings : [],
     furniture: Array.isArray(raw.furniture) ? raw.furniture : [],
     wallHeightM: Number.isFinite(raw.wallHeightM) ? raw.wallHeightM : 2.7,
@@ -499,19 +504,38 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
         { statusCode: 409, code: "LAYOUT_FEATURES_MISSING" }
       );
     }
+    const storedWalls = Array.isArray(stored?.walls) ? stored.walls.length : 0;
+    if (storedWalls > 0 && !incomingFeatures.includes("walls")) {
+      // 墙体已独立持久化：旧前端按房间轮廓重建墙，保存会把共享墙图覆盖成各自独立的房间边。
+      throw Object.assign(
+        new Error("当前客户端不支持墙体模型，保存会破坏已有墙体，请升级页面后重试"),
+        { statusCode: 409, code: "LAYOUT_FEATURES_MISSING" }
+      );
+    }
     const declaredFurniture = incomingFeatures.includes("furniture")
       || (Array.isArray(payload.furniture) && payload.furniture.length > 0);
+    const declaredWalls = incomingFeatures.includes("walls")
+      || (Array.isArray(payload.walls) && payload.walls.length > 0);
     const layout = (() => {
       try {
         return validateLayout({
           ...payload,
-          features: [...new Set([...incomingFeatures, "openings", ...(declaredFurniture ? ["furniture"] : [])])],
-          layoutFormat: Math.max(declaredFurniture ? 3 : 2, Number.isFinite(payload.layoutFormat) ? Number(payload.layoutFormat) : 0)
+          features: [...new Set([...incomingFeatures, "openings", ...(declaredFurniture ? ["furniture"] : []), ...(declaredWalls ? ["walls"] : [])])],
+          layoutFormat: Math.max(declaredWalls ? 4 : declaredFurniture ? 3 : 2, Number.isFinite(payload.layoutFormat) ? Number(payload.layoutFormat) : 0)
         });
       } catch (error) {
         throw badRequest("INVALID_LAYOUT", error instanceof Error ? error.message : "布局数据无效");
       }
     })();
+    // 房间重叠会生成互相穿插的墙体，宁可拒绝保存也不能落库。
+    const overlaps = findRoomOverlaps(layout.rooms);
+    if (overlaps.length > 0) {
+      const [one, two] = overlaps[0].names;
+      throw Object.assign(
+        new Error(`房间「${one}」与「${two}」重叠，请先调整边界或使用「吸附到相邻墙」后再保存`),
+        { statusCode: 400, code: "LAYOUT_ROOM_OVERLAP" }
+      );
+    }
     // 底图修订号只由服务端上传接口产生，这里不信任客户端提交的任意图片引用。
     layout.image = readLayoutImageMeta(context)?.revision ?? null;
     context.store.db.prepare(`

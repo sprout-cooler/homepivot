@@ -5,11 +5,16 @@ import { Icon, PageHeader } from "../components/ui";
 import { Plan3D } from "../components/Plan3D";
 import { useLive } from "../live-context";
 import {
-  buildLayoutWalls,
   createLayoutCalibration,
+  findRoomOverlaps,
+  isSimplePolygon,
   LAYOUT_FEATURE_FURNITURE,
   LAYOUT_FEATURE_OPENINGS,
-  LAYOUT_FORMAT_FURNITURE,
+  LAYOUT_FEATURE_WALLS,
+  LAYOUT_FORMAT_WALLS,
+  layoutWallsFor,
+  mergeWallNodes,
+  migrateLayoutToWallGraph,
   nearestLayoutWall,
   pointOnWall,
   resolveOpenings,
@@ -17,8 +22,11 @@ import {
   roomBounds,
   roomLabelPoint,
   roomOutline,
+  roomWallNodeIds,
   sortRoomAreas,
   summarizeRoomAreas,
+  syncRoomsWithWalls,
+  translateWallNodes,
   unionRectanglesToPolygon,
   unionRoomsToPolygon,
   type Entity,
@@ -28,13 +36,17 @@ import {
   type LayoutOpening,
   type LayoutPoint,
   type LayoutRoom,
-  type LayoutWall
+  type LayoutWall,
+  type LayoutWallEdge,
+  type LayoutWallGraphState,
+  type LayoutWallNode
 } from "../../../../packages/shared/src/index";
 import {
   closestPointOnPolygonEdge,
   deletePolygonVertex,
   insertPolygonVertex,
   MIN_POLYGON_EDGE,
+  MIN_ROOM_SIZE,
   movePolygonVertex,
   moveRoom,
   resizeRoom,
@@ -96,6 +108,8 @@ interface Layout {
   calibration: LayoutCalibration | null;
   rooms: LayoutRoom[];
   devices: DevicePoint[];
+  wallNodes?: LayoutWallNode[];
+  walls?: LayoutWallEdge[];
   openings?: LayoutOpening[];
   furniture?: LayoutFurniture[];
   wallHeightM?: number;
@@ -117,6 +131,9 @@ type DragState =
     startY: number;
     origin: RoomRect;
     originPoints: LayoutPoint[] | null;
+    /** 拖动开始时复制的墙图，避免每次移动叠加误差。 */
+    originGraph: LayoutWallGraphState | null;
+    nodeIds: string[];
   }
   | {
     kind: "room-resize";
@@ -125,6 +142,8 @@ type DragState =
     startX: number;
     startY: number;
     origin: RoomRect;
+    originGraph: LayoutWallGraphState | null;
+    nodeIds: string[];
   }
   | {
     kind: "vertex-move";
@@ -133,13 +152,15 @@ type DragState =
     startX: number;
     startY: number;
     originPoints: LayoutPoint[];
+    originGraph: LayoutWallGraphState | null;
+    nodeId: string | null;
   };
 
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 function withDefaults(layout: Layout): Layout {
-  return {
+  const base: Layout = {
     ...layout,
     image: layout.image ?? null,
     imageOpacity: Number.isFinite(layout.imageOpacity) ? layout.imageOpacity : 0.85,
@@ -147,13 +168,60 @@ function withDefaults(layout: Layout): Layout {
     imageY: Number.isFinite(layout.imageY) ? layout.imageY : 0,
     imageScale: Number.isFinite(layout.imageScale) ? layout.imageScale : 1,
     calibration: layout.calibration ?? null,
+    wallNodes: Array.isArray(layout.wallNodes) ? layout.wallNodes : [],
+    walls: Array.isArray(layout.walls) ? layout.walls : [],
     openings: Array.isArray(layout.openings) ? layout.openings : [],
     furniture: Array.isArray(layout.furniture) ? layout.furniture : [],
     wallHeightM: Number.isFinite(layout.wallHeightM) ? layout.wallHeightM : 2.7,
     wallThicknessM: Number.isFinite(layout.wallThicknessM) ? layout.wallThicknessM : 0.12,
-    layoutFormat: Number.isFinite(layout.layoutFormat) ? layout.layoutFormat : LAYOUT_FORMAT_FURNITURE,
-    features: Array.isArray(layout.features) ? layout.features : [LAYOUT_FEATURE_OPENINGS, LAYOUT_FEATURE_FURNITURE]
+    layoutFormat: Number.isFinite(layout.layoutFormat) ? layout.layoutFormat : LAYOUT_FORMAT_WALLS,
+    features: Array.isArray(layout.features) ? layout.features : [LAYOUT_FEATURE_OPENINGS, LAYOUT_FEATURE_FURNITURE, LAYOUT_FEATURE_WALLS]
   };
+  // 旧布局只有房间轮廓：载入时按端点量化 + 共线合并转成共享墙图，用户无需重画。
+  if ((base.walls ?? []).length === 0 && base.rooms.length > 0) {
+    const migrated = migrateLayoutToWallGraph(base.rooms);
+    return { ...base, wallNodes: migrated.graph.nodes, walls: migrated.graph.walls, rooms: migrated.rooms };
+  }
+  return base;
+}
+
+/** 当前墙图；旧房间（没有 wallIds）由 layoutWallsFor 用派生墙补齐。 */
+function layoutGraph(layout: Layout): LayoutWallGraphState {
+  return {
+    nodes: Array.isArray(layout.wallNodes) ? layout.wallNodes : [],
+    walls: Array.isArray(layout.walls) ? layout.walls : []
+  };
+}
+
+/** 写入新墙图并按墙图重算房间轮廓：共享墙一起变形，邻接房间边界自动跟随。 */
+function applyWallGraph(layout: Layout, graph: LayoutWallGraphState): Layout {
+  return {
+    ...layout,
+    wallNodes: graph.nodes,
+    walls: graph.walls,
+    rooms: syncRoomsWithWalls(layout.rooms, graph)
+  };
+}
+
+/** 结构变化（增删房间、顶点增删）后重建墙图，重新去重共享墙。 */
+function rebuildWallGraph(layout: Layout): Layout {
+  const migrated = migrateLayoutToWallGraph(layout.rooms);
+  return { ...layout, wallNodes: migrated.graph.nodes, walls: migrated.graph.walls, rooms: migrated.rooms };
+}
+
+function snapshotGraph(graph: LayoutWallGraphState): LayoutWallGraphState {
+  return {
+    nodes: graph.nodes.map((node) => ({ ...node })),
+    walls: graph.walls.map((wall) => ({ ...wall, roomIds: [...wall.roomIds] }))
+  };
+}
+
+/** 拖动过程中的兜底校验：任何房间自交或退化都视为非法，保留上一帧。 */
+function isLayoutGeometryValid(rooms: readonly LayoutRoom[]): boolean {
+  return rooms.every((room) => {
+    const outline = roomOutline(room);
+    return outline.length < 3 || isSimplePolygon(outline);
+  });
 }
 
 function metersPerPixel(layout: Layout): number | null {
@@ -432,7 +500,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: LayoutRoom) {
-    if (!isAdmin || calibrating) {
+    if (!layout || !isAdmin || calibrating) {
       return;
     }
     event.stopPropagation();
@@ -449,6 +517,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setSelectedVertex(null);
     const point = pointFromEvent(event);
     recordHistory();
+    const graph = layoutGraph(layout);
     dragRef.current = {
       kind: "room-move",
       roomId: room.id,
@@ -457,7 +526,9 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       origin: { x: room.x, y: room.y, width: room.width, height: room.height },
       originPoints: Array.isArray(room.points) && room.points.length > 0
         ? room.points.map((item) => ({ ...item }))
-        : null
+        : null,
+      originGraph: snapshotGraph(graph),
+      nodeIds: roomWallNodeIds(room, graph)
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -467,20 +538,23 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     room: LayoutRoom,
     handle: ResizeHandle
   ) {
-    if (!isAdmin || calibrating) {
+    if (!layout || !isAdmin || calibrating) {
       return;
     }
     event.stopPropagation();
     setSelectedRoomIds([room.id]);
     recordHistory();
     const point = pointFromEvent(event);
+    const graph = layoutGraph(layout);
     dragRef.current = {
       kind: "room-resize",
       roomId: room.id,
       handle,
       startX: point.x,
       startY: point.y,
-      origin: { x: room.x, y: room.y, width: room.width, height: room.height }
+      origin: { x: room.x, y: room.y, width: room.width, height: room.height },
+      originGraph: snapshotGraph(graph),
+      nodeIds: roomWallNodeIds(room, graph)
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -497,14 +571,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
 
   function applyRoomPoints(roomId: string, points: LayoutPoint[]): void {
     recordHistory();
-    setLayout((prev) => prev
-      ? {
-        ...prev,
-        rooms: prev.rooms.map((room) => room.id === roomId
-          ? { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points }), points }
-          : room)
+    setLayout((prev) => {
+      if (!prev) {
+        return prev;
       }
-      : prev);
+      const rooms = prev.rooms.map((room) => room.id === roomId
+        ? { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points }), points }
+        : room);
+      // 顶点增删改变了房间边，重新迁移墙图，保证共享墙仍然只有一份。
+      return rebuildWallGraph({ ...prev, rooms });
+    });
   }
 
   function onVertexPointerDown(
@@ -512,7 +588,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     room: LayoutRoom,
     index: number
   ) {
-    if (!isAdmin || calibrating || !Array.isArray(room.points) || room.points.length < 3) {
+    if (!layout || !isAdmin || calibrating || !Array.isArray(room.points) || room.points.length < 3) {
       return;
     }
     event.stopPropagation();
@@ -520,13 +596,17 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setSelectedVertex({ roomId: room.id, index });
     recordHistory();
     const point = pointFromEvent(event);
+    const graph = layoutGraph(layout);
+    const nodeIds = roomWallNodeIds(room, graph);
     dragRef.current = {
       kind: "vertex-move",
       roomId: room.id,
       vertexIndex: index,
       startX: point.x,
       startY: point.y,
-      originPoints: room.points.map((item) => ({ ...item }))
+      originPoints: room.points.map((item) => ({ ...item })),
+      originGraph: snapshotGraph(graph),
+      nodeId: nodeIds[index] ?? null
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -766,7 +846,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     event.stopPropagation();
     const point = pointFromEvent(event);
-    const nearest = nearestLayoutWall(buildLayoutWalls(layout.rooms).walls, point, 40);
+    const nearest = nearestLayoutWall(layoutWallsFor(layout), point, 40);
     if (!nearest) {
       setMessage("请点在墙体附近添加门窗");
       return;
@@ -799,7 +879,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       if (!layout) {
         return;
       }
-      const walls = buildLayoutWalls(layout.rooms).walls;
+      const walls = layoutWallsFor(layout);
       const nearest = nearestLayoutWall(walls, point, 40);
       const wall = nearest?.wall ?? walls.find((item) => item.id === drag.wallId) ?? null;
       if (!wall) {
@@ -846,7 +926,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         return;
       }
       const mpp = metersPerPixel(layout);
-      const candidates = collectSnapCandidates(layout.rooms, buildLayoutWalls(layout.rooms).walls);
+      const candidates = collectSnapCandidates(layout.rooms, layoutWallsFor(layout));
       const raw = {
         x: drag.originX + point.x - drag.startX,
         y: drag.originY + point.y - drag.startY
@@ -875,6 +955,100 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       setPointerAt(point);
       setSnapHint(dragReadout({ x: drag.startX, y: drag.startY }, point, metersPerPixel(layout)).label);
     }
+    const canvas = layout ? { width: layout.width, height: layout.height } : null;
+
+    if (drag.kind === "vertex-move") {
+      if (!layout || !canvas) {
+        return;
+      }
+      const result = movePolygonVertex(drag.originPoints, drag.vertexIndex, point, {
+        bounds: canvas,
+        minEdgeLength: MIN_POLYGON_EDGE
+      });
+      if (result.error) {
+        return;
+      }
+      const vertex = result.points[drag.vertexIndex];
+      const origin = drag.originPoints[drag.vertexIndex];
+      const nodeId = drag.nodeId;
+      if (!nodeId || !drag.originGraph) {
+        // 未挂墙（旧矩形房间）：保留按点编辑的行为。
+        setLayout((prev) => prev
+          ? {
+            ...prev,
+            rooms: prev.rooms.map((room) => room.id === drag.roomId
+              ? { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points: result.points }), points: result.points }
+              : room)
+          }
+          : prev);
+        return;
+      }
+      const graph = translateWallNodes(drag.originGraph, [nodeId], vertex.x - origin.x, vertex.y - origin.y, canvas);
+      setLayout((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const next = applyWallGraph(prev, graph);
+        return isLayoutGeometryValid(next.rooms) ? next : prev;
+      });
+      return;
+    }
+
+    if (drag.kind === "room-move" && drag.originGraph && drag.nodeIds.length > 0 && canvas) {
+      const graph = translateWallNodes(drag.originGraph, drag.nodeIds, dx, dy, canvas);
+      setLayout((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const next = applyWallGraph(prev, graph);
+        return isLayoutGeometryValid(next.rooms) ? next : prev;
+      });
+      return;
+    }
+
+    if (drag.kind === "room-resize" && drag.originGraph && drag.nodeIds.length > 0 && canvas) {
+      const rect = drag.origin;
+      let moveX = dx;
+      let moveY = dy;
+      if (drag.handle.includes("w")) {
+        moveX = Math.min(dx, rect.width - MIN_ROOM_SIZE);
+      } else {
+        moveX = Math.max(dx, MIN_ROOM_SIZE - rect.width);
+      }
+      if (drag.handle.includes("n")) {
+        moveY = Math.min(dy, rect.height - MIN_ROOM_SIZE);
+      } else {
+        moveY = Math.max(dy, MIN_ROOM_SIZE - rect.height);
+      }
+      const west = drag.handle.includes("w");
+      const north = drag.handle.includes("n");
+      const cornerX = west ? rect.x : rect.x + rect.width;
+      const cornerY = north ? rect.y : rect.y + rect.height;
+      const farX = west ? rect.x + rect.width : rect.x;
+      const farY = north ? rect.y + rect.height : rect.y;
+      const nodeAt = (x: number, y: number): string[] => drag.nodeIds.filter((id) => {
+        const node = drag.originGraph?.nodes.find((item) => item.id === id);
+        return Boolean(node) && Math.abs((node as LayoutWallNode).x - x) <= 1 && Math.abs((node as LayoutWallNode).y - y) <= 1;
+      });
+      const cornerNodes = nodeAt(cornerX, cornerY);
+      const horizontalNodes = nodeAt(farX, cornerY);
+      const verticalNodes = nodeAt(cornerX, farY);
+      if (cornerNodes.length === 0) {
+        return;
+      }
+      let graph = translateWallNodes(drag.originGraph, cornerNodes, moveX, moveY, canvas);
+      graph = translateWallNodes(graph, horizontalNodes, 0, moveY, canvas);
+      graph = translateWallNodes(graph, verticalNodes, moveX, 0, canvas);
+      setLayout((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const next = applyWallGraph(prev, graph);
+        return isLayoutGeometryValid(next.rooms) ? next : prev;
+      });
+      return;
+    }
+
     setLayout((prev) => {
       if (!prev) {
         return prev;
@@ -884,16 +1058,6 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         rooms: prev.rooms.map((room) => {
           if (room.id !== drag.roomId) {
             return room;
-          }
-          if (drag.kind === "vertex-move") {
-            const result = movePolygonVertex(drag.originPoints, drag.vertexIndex, point, {
-              bounds: { width: prev.width, height: prev.height },
-              minEdgeLength: MIN_POLYGON_EDGE
-            });
-            if (result.error) {
-              return room;
-            }
-            return { ...room, ...roomBounds({ x: 0, y: 0, width: 0, height: 0, points: result.points }), points: result.points };
           }
           if (drag.kind === "room-move" && drag.originPoints) {
             const points = drag.originPoints;
@@ -982,7 +1146,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       height: 150
     };
     recordHistory();
-    setLayout({ ...layout, rooms: [...layout.rooms, room] });
+    setLayout(rebuildWallGraph({ ...layout, rooms: [...layout.rooms, room] }));
     setSelectedRoomIds([room.id]);
     setSelectedVertex(null);
     setMessage("已添加房间，可拖动调整位置、拖角点改尺寸，确认后保存布局");
@@ -999,7 +1163,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       return;
     }
     recordHistory();
-    setLayout({ ...layout, rooms: layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)) });
+    setLayout(rebuildWallGraph({ ...layout, rooms: layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)) }));
     setSelectedRoomIds([]);
     setSelectedVertex(null);
     setMessage("已删除选中房间，保存布局后生效");
@@ -1027,10 +1191,10 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         height: bounds.height,
         points
       };
-      setLayout({
+      setLayout(rebuildWallGraph({
         ...layout,
         rooms: [...layout.rooms.filter((room) => !selectedRoomIds.includes(room.id)), merged]
-      });
+      }));
       setSelectedRoomIds([merged.id]);
       setSelectedVertex(null);
       setMessage(`已合并 ${rooms.length} 个房间为自由形状，内部拼块已移除；保存布局后生效`);
@@ -1156,7 +1320,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         ...(room.points ? { points: room.points } : {})
       }));
       recordHistory();
-      setLayout({ ...layout, rooms });
+      setLayout(rebuildWallGraph({ ...layout, rooms }));
       setSelectedRoomIds(rooms[0] ? [rooms[0].id] : []);
       setSelectedVertex(null);
       const uniqueWarnings = [...new Set(warnings)];
@@ -1192,16 +1356,26 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout) {
       return;
     }
+    const overlaps = findRoomOverlaps(layout.rooms);
+    if (overlaps.length > 0) {
+      // 重叠房间会生成互相穿插的墙体，先让用户修好再保存。
+      const [one, two] = overlaps[0].names;
+      setMessage(`房间「${one}」与「${two}」重叠，保存已阻止：请调整边界或点「吸附到相邻墙」修正后重试`);
+      return;
+    }
     try {
       const payload = {
         ...layout,
         openings: layout.openings ?? [],
         furniture: layout.furniture ?? [],
-        layoutFormat: LAYOUT_FORMAT_FURNITURE,
+        wallNodes: layout.wallNodes ?? [],
+        walls: layout.walls ?? [],
+        layoutFormat: LAYOUT_FORMAT_WALLS,
         features: [...new Set([
           ...(layout.features ?? []),
           LAYOUT_FEATURE_OPENINGS,
-          LAYOUT_FEATURE_FURNITURE
+          LAYOUT_FEATURE_FURNITURE,
+          LAYOUT_FEATURE_WALLS
         ])]
       };
       const saved = await api<Layout>("/layout", { method: "PUT", body: JSON.stringify(payload) });
@@ -1210,6 +1384,29 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "保存失败");
     }
+  }
+
+  /** 把相邻但没精确对齐的墙节点合并成共享节点，消除双墙与缝隙。 */
+  function snapRoomsToNeighborWalls() {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    const graph = layoutGraph(layout);
+    if (graph.nodes.length === 0) {
+      setMessage("没有可吸附的墙体，请先添加房间");
+      return;
+    }
+    recordHistory();
+    const merged = mergeWallNodes(graph, 8);
+    const synced = applyWallGraph(layout, merged.graph);
+    const rebuilt = rebuildWallGraph(synced);
+    setLayout(rebuilt);
+    const remaining = findRoomOverlaps(rebuilt.rooms).length;
+    setMessage(
+      merged.merged > 0
+        ? `已吸附 ${merged.merged} 个错位墙节点${remaining > 0 ? `，仍有 ${remaining} 处房间重叠需要手动调整` : "，墙体已闭合"}`
+        : `墙体节点已对齐${remaining > 0 ? `，但仍有 ${remaining} 处房间重叠需要手动调整` : ""}`
+    );
   }
 
   async function onImageSelected(event: React.ChangeEvent<HTMLInputElement>) {
@@ -1277,8 +1474,9 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const mpp = metersPerPixel(layout);
   const selectedRooms = layout.rooms.filter((room) => selectedRoomIds.includes(room.id));
   const selectedRoom = selectedRooms.length === 1 ? selectedRooms[0] : null;
-  const wallGraph = buildLayoutWalls(layout.rooms);
-  const openingSet = resolveOpenings(layout.openings ?? [], wallGraph.walls, mpp);
+  const planWalls = layoutWallsFor(layout);
+  const roomOverlaps = findRoomOverlaps(layout.rooms);
+  const openingSet = resolveOpenings(layout.openings ?? [], planWalls, mpp);
   const grid = gridPlan(mpp);
   const scaleBar = scaleBarPlan(mpp);
   const exteriorWallPx = mpp ? Math.max(3, (layout.wallThicknessM ?? 0.12) / mpp) : 10;
@@ -1294,12 +1492,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const selectedOpening = (layout.openings ?? []).find((opening) => opening.id === selectedOpeningId) ?? null;
   const selectedFurniture = (layout.furniture ?? []).find((item) => item.id === selectedFurnitureId) ?? null;
   const selectedDevice = layout.devices.find((device) => device.entityId === selected) ?? null;
-  const dimensions = showDimensions ? wallDimensionChain(wallGraph.walls, mpp) : [];
+  const dimensions = showDimensions ? wallDimensionChain(planWalls, mpp) : [];
   const history = historyRef.current;
   const roomUnitFactor = mpp ?? 1;
   const roomUnitLabel = mpp ? "米" : "像素";
   const openingWarnings = [
-    ...wallGraph.warnings,
+    ...roomOverlaps.map((overlap) => (
+      `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域会生成穿模墙体，保存已被阻止，可点「吸附到相邻墙」修正`
+    )),
     ...(openingSet.unattached.length > 0
       ? [`有 ${openingSet.unattached.length} 个门窗未附着到墙体，请拖动到墙边重新挂载`]
       : [])
@@ -1398,6 +1598,15 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <button className="btn ghost small" onClick={mergeSelectedRooms}>
                 <Icon name="layout" size={15} />
                 合并选中 ({selectedRooms.length})
+              </button>
+            )}
+            {layout.rooms.length >= 2 && (
+              <button
+                className={roomOverlaps.length > 0 ? "btn ghost small danger" : "btn ghost small"}
+                title="把相邻但没对齐的墙节点合并成共享节点，消除双墙、缝隙与房间重叠"
+                onClick={snapRoomsToNeighborWalls}
+              >
+                吸附到相邻墙
               </button>
             )}
             <span className="toolbar-sep" aria-hidden="true" />
@@ -1809,7 +2018,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             );
           })}
           <g className="plan-walls" pointerEvents="none">
-            {wallGraph.walls.map((wall) => {
+            {planWalls.map((wall) => {
               const thickness = wallThicknessFor(wall.kind, exteriorWallPx);
               const spans = (openingsByWall.get(wall.id) ?? []).map((item) => ({
                 u0: item.centerU - item.width / 2,
@@ -1822,7 +2031,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                     <polygon
                       key={`${wall.id}-${index}`}
                       className={className}
-                      points={wallQuad(wall, thickness, span, wall.kind === "exterior").map((point) => `${point.x},${point.y}`).join(" ")}
+                      // 两端各外扩半个墙厚：阳角收口、T 型接处闭合，不留缺口。
+                      points={wallQuad(wall, thickness, span, true).map((point) => `${point.x},${point.y}`).join(" ")}
                     />
                   ))}
                   {(openingsByWall.get(wall.id) ?? []).map((item) => {
@@ -1979,7 +2189,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               );
             })}
           </g>
-          {isAdmin && openingTool !== "none" && wallGraph.walls.map((wall) => (
+          {isAdmin && openingTool !== "none" && planWalls.map((wall) => (
             <line
               key={`hit-${wall.id}`}
               className="wall-hit"

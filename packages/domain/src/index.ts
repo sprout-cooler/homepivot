@@ -1,10 +1,12 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, LayoutCalibration, LayoutFurniture, LayoutFurnitureKind, LayoutOpening, LayoutPoint, LayoutRoom, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, LayoutFurniture, LayoutFurnitureKind, LayoutOpening, LayoutPoint, LayoutRoom, LayoutWallEdge, LayoutWallNode, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
 import {
   createLayoutCalibration,
   isSimplePolygon,
   normalizePolygon,
-  roomBounds
+  roomBounds,
+  syncRoomsWithWalls,
+  validateLayoutWallGraph
 } from "@homepivot/shared";
 import { actionDescriptor } from "@homepivot/ha-client";
 
@@ -369,6 +371,8 @@ export function validateCalibration(input: unknown): LayoutCalibration | null {
 const MAX_ROOM_VERTICES = 256;
 const MAX_OPENINGS = 200;
 const MAX_FURNITURE = 200;
+const MAX_WALL_NODES = 512;
+const MAX_WALLS = 512;
 const FURNITURE_KINDS: readonly LayoutFurnitureKind[] = [
   "bed",
   "sofa",
@@ -400,7 +404,12 @@ function ensureInsideCanvas(
   }
 }
 
-function validateRoom(input: unknown, canvasWidth: number, canvasHeight: number): LayoutRoom {
+function validateRoom(
+  input: unknown,
+  canvasWidth: number,
+  canvasHeight: number,
+  wallIds: ReadonlySet<string> | null = null
+): LayoutRoom {
   if (typeof input !== "object" || input === null) {
     throw new Error("房间数据无效");
   }
@@ -409,6 +418,37 @@ function validateRoom(input: unknown, canvasWidth: number, canvasHeight: number)
   const name = typeof room.name === "string" ? room.name.trim() : "";
   if (!id || !name) {
     throw new Error("房间缺少 ID 或名称");
+  }
+
+  const rawWallIds = room.wallIds;
+  if (rawWallIds !== undefined && rawWallIds !== null && !Array.isArray(rawWallIds)) {
+    throw new Error("房间边界墙数据无效");
+  }
+  const boundary: string[] = [];
+  if (Array.isArray(rawWallIds)) {
+    for (const item of rawWallIds) {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new Error("房间边界墙 ID 无效");
+      }
+      if (!boundary.includes(item)) {
+        boundary.push(item);
+      }
+    }
+  }
+  if (boundary.length > 0) {
+    if (!wallIds) {
+      throw new Error(`房间「${name}」引用了墙体，但布局缺少墙图`);
+    }
+    if (boundary.length < 3) {
+      throw new Error(`房间「${name}」的边界墙不足以围成闭环`);
+    }
+    for (const wallId of boundary) {
+      if (!wallIds.has(wallId)) {
+        throw new Error(`房间「${name}」引用了不存在的墙体：${wallId}`);
+      }
+    }
+    // 轮廓由墙图推导，这里只保留引用；x/y/width/height 在墙图水合后回填。
+    return { id, name, x: 0, y: 0, width: 0, height: 0, wallIds: boundary };
   }
 
   const rawPoints = room.points;
@@ -478,6 +518,87 @@ function validateRoom(input: unknown, canvasWidth: number, canvasHeight: number)
   return { id, name, x, y, width, height };
 }
 
+/** 墙节点校验：ID 唯一、坐标有限且落在画布内。 */
+function validateWallNodes(input: unknown, canvasWidth: number, canvasHeight: number): LayoutWallNode[] {
+  if (input === undefined || input === null) {
+    return [];
+  }
+  if (!Array.isArray(input)) {
+    throw new Error("墙节点数据必须是数组");
+  }
+  if (input.length > MAX_WALL_NODES) {
+    throw new Error(`墙节点数量不能超过 ${MAX_WALL_NODES} 个`);
+  }
+  const seen = new Set<string>();
+  return input.map((item) => {
+    if (typeof item !== "object" || item === null) {
+      throw new Error("墙节点数据无效");
+    }
+    const node = item as Record<string, unknown>;
+    const id = typeof node.id === "string" ? node.id.trim() : "";
+    if (!id || id.length > 64) {
+      throw new Error("墙节点缺少有效 ID");
+    }
+    if (seen.has(id)) {
+      throw new Error(`墙节点 ID 重复：${id}`);
+    }
+    seen.add(id);
+    const x = Number(node.x);
+    const y = Number(node.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new Error("墙节点坐标必须是有限数值");
+    }
+    if (x < -BOUNDS_EPSILON || y < -BOUNDS_EPSILON || x > canvasWidth + BOUNDS_EPSILON || y > canvasHeight + BOUNDS_EPSILON) {
+      throw new Error("墙节点超出画布范围");
+    }
+    return { id, x, y } satisfies LayoutWallNode;
+  });
+}
+
+/** 墙段校验：端点必须存在且不重合，房间引用去重。 */
+function validateWallEdges(input: unknown, nodes: readonly LayoutWallNode[]): LayoutWallEdge[] {
+  if (input === undefined || input === null) {
+    return [];
+  }
+  if (!Array.isArray(input)) {
+    throw new Error("墙体数据必须是数组");
+  }
+  if (input.length > MAX_WALLS) {
+    throw new Error(`墙体数量不能超过 ${MAX_WALLS} 段`);
+  }
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  const seen = new Set<string>();
+  return input.map((item) => {
+    if (typeof item !== "object" || item === null) {
+      throw new Error("墙体数据无效");
+    }
+    const wall = item as Record<string, unknown>;
+    const id = typeof wall.id === "string" ? wall.id.trim() : "";
+    if (!id || id.length > 64) {
+      throw new Error("墙体缺少有效 ID");
+    }
+    if (seen.has(id)) {
+      throw new Error(`墙体 ID 重复：${id}`);
+    }
+    seen.add(id);
+    const a = typeof wall.a === "string" ? wall.a.trim() : "";
+    const b = typeof wall.b === "string" ? wall.b.trim() : "";
+    if (!nodeIds.has(a) || !nodeIds.has(b)) {
+      throw new Error(`墙体 ${id} 引用了不存在的墙节点`);
+    }
+    if (a === b) {
+      throw new Error(`墙体 ${id} 两端不能是同一个墙节点`);
+    }
+    const roomIds = Array.isArray(wall.roomIds)
+      ? [...new Set(wall.roomIds.filter((roomId): roomId is string => typeof roomId === "string" && roomId.trim() !== "").map((roomId) => roomId.trim()))]
+      : [];
+    const thickness = wall.thicknessM === null || wall.thicknessM === undefined
+      ? null
+      : clampNumber(wall.thicknessM, 0.04, 0.6, 0.12);
+    return { id, a, b, thicknessM: thickness, roomIds } satisfies LayoutWallEdge;
+  });
+}
+
 export function validateLayout(input: unknown): FloorLayout {
   const value = input as Partial<FloorLayout>;
   if (!value.name || typeof value.name !== "string") {
@@ -486,9 +607,29 @@ export function validateLayout(input: unknown): FloorLayout {
   if (!Number.isFinite(value.width) || !Number.isFinite(value.height) || (value.width ?? 0) <= 0 || (value.height ?? 0) <= 0) {
     throw new Error("布局尺寸必须为正数");
   }
+  const wallNodes = validateWallNodes(value.wallNodes, value.width as number, value.height as number);
+  const walls = validateWallEdges(value.walls, wallNodes);
+  const hasWallGraph = walls.length > 0;
+  const wallIdSet = new Set(walls.map((wall) => wall.id));
   const rooms = Array.isArray(value.rooms)
-    ? value.rooms.map((room) => validateRoom(room, value.width as number, value.height as number))
+    ? value.rooms.map((room) => validateRoom(room, value.width as number, value.height as number, hasWallGraph ? wallIdSet : null))
     : [];
+  if (hasWallGraph) {
+    const graphErrors = validateLayoutWallGraph({ nodes: wallNodes, walls }, rooms);
+    if (graphErrors.length > 0) {
+      throw new Error(graphErrors[0]);
+    }
+  }
+  const syncedRooms = hasWallGraph ? syncRoomsWithWalls(rooms, { nodes: wallNodes, walls }) : rooms;
+  for (let index = 0; index < rooms.length; index += 1) {
+    const source = rooms[index];
+    if (Array.isArray(source.wallIds) && source.wallIds.length > 0) {
+      const synced = syncedRooms[index];
+      if (!Array.isArray(synced.points) || synced.points.length < 3) {
+        throw new Error(`房间「${source.name}」无法从墙图推导轮廓`);
+      }
+    }
+  }
   const devices = Array.isArray(value.devices) ? value.devices : [];
   for (const device of devices) {
     if (!device.entityId || !Number.isFinite(device.x) || !Number.isFinite(device.y)) {
@@ -514,8 +655,10 @@ export function validateLayout(input: unknown): FloorLayout {
     height: value.height as number,
     scale: calibration?.metersPerPixel ?? legacyScale,
     calibration,
-    rooms,
+    rooms: syncedRooms,
     devices,
+    wallNodes,
+    walls,
     openings,
     furniture,
     wallHeightM: clampNumber(value.wallHeightM, 1.8, 4.5, 2.7),
