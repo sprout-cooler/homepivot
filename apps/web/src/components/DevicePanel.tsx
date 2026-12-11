@@ -26,6 +26,8 @@ interface DevicePanelProps {
   panelRef: React.RefObject<HTMLDivElement>;
   onClose: () => void;
   onAction: (action: string, params: Record<string, unknown>) => void;
+  /** 管理员可从面板里把设备落点从布局移除；二次确认由调用方负责。 */
+  onRemove?: () => void;
 }
 
 export function DevicePanel({
@@ -36,7 +38,8 @@ export function DevicePanel({
   overlay,
   panelRef,
   onClose,
-  onAction
+  onAction,
+  onRemove
 }: DevicePanelProps) {
   return (
     <div
@@ -72,6 +75,13 @@ export function DevicePanel({
         compact={compact}
         onAction={onAction}
       />
+      {isAdmin && onRemove && (
+        <div className="device-panel-actions">
+          <button className="btn ghost small danger" onClick={onRemove}>
+            从布局移除设备落点
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -267,16 +267,172 @@ export function buildCutaway(
   return { curbHeight, interiorHeight, cameraDir: normalizeDirection(cameraDir) };
 }
 
-/** 单面墙在剖切后的可见高度。 */
-export function wallVisibleHeight(
-  wall: Pick<SceneWall, "height" | "kind" | "normal">,
-  cutaway: SceneCutaway
-): number {
-  if (wall.kind === "shared") {
-    return Math.min(wall.height, cutaway.interiorHeight);
+/** 同一条墙线上首尾相接的一段墙链；剖切高度必须整链一致，否则会留下断头墙片。 */
+export interface WallChain {
+  walls: SceneWall[];
+  /** 链中点（画布坐标），用于判断墙链落在剖切面的哪一侧。 */
+  midpoint: ScenePoint;
+}
+
+function chainMidpoint(ux: number, uy: number, offset: number, t0: number, t1: number): ScenePoint {
+  const mid = (t0 + t1) / 2;
+  // 直线上的垂足 plus 链中点：n = (-uy, ux)，垂足 = offset * n。
+  return { x: -uy * offset + ux * mid, y: ux * offset + uy * mid };
+}
+
+/**
+ * 把共线且首尾相接的墙合并成墙链。
+ *
+ * 房间边界被交叉点切成很多原子墙段，如果逐段判断剖切高度，同一条墙上会出现
+ * 半截整高、半截矮墙的落差，在 3D 里就是悬空的断头墙片，所以这里先归链。
+ */
+export function wallChains(walls: readonly SceneWall[]): WallChain[] {
+  const groups = new Map<string, {
+    ux: number;
+    uy: number;
+    offset: number;
+    entries: Array<{ wall: SceneWall; t0: number; t1: number }>;
+  }>();
+  for (const wall of walls) {
+    const length = Math.hypot(wall.b.x - wall.a.x, wall.b.y - wall.a.y);
+    if (length <= 1e-6) {
+      continue;
+    }
+    let ux = (wall.b.x - wall.a.x) / length;
+    let uy = (wall.b.y - wall.a.y) / length;
+    // 方向统一到同一侧，反向书写的墙段才能落到同一条直线上。
+    if (ux < -1e-3 || (Math.abs(ux) <= 1e-3 && uy < 0)) {
+      ux = -ux;
+      uy = -uy;
+    }
+    const offset = ux * wall.a.y - uy * wall.a.x;
+    const key = `${Math.round(ux * 200)},${Math.round(uy * 200)},${Math.round(offset * 2)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { ux, uy, offset, entries: [] };
+      groups.set(key, group);
+    }
+    const t0 = ux * wall.a.x + uy * wall.a.y;
+    const t1 = ux * wall.b.x + uy * wall.b.y;
+    group.entries.push({ wall, t0: Math.min(t0, t1), t1: Math.max(t0, t1) });
   }
-  const facing = wall.normal.x * cutaway.cameraDir.x + wall.normal.y * cutaway.cameraDir.y;
-  return facing > 0.35 ? Math.min(wall.height, cutaway.curbHeight) : wall.height;
+
+  const chains: WallChain[] = [];
+  for (const group of groups.values()) {
+    group.entries.sort((left, right) => left.t0 - right.t0);
+    let walls: SceneWall[] = [];
+    let start = 0;
+    let end = Number.NEGATIVE_INFINITY;
+    for (const entry of group.entries) {
+      if (walls.length > 0 && entry.t0 - end <= 1) {
+        walls.push(entry.wall);
+        end = Math.max(end, entry.t1);
+      } else {
+        if (walls.length > 0) {
+          chains.push({ walls, midpoint: chainMidpoint(group.ux, group.uy, group.offset, start, end) });
+        }
+        walls = [entry.wall];
+        start = entry.t0;
+        end = entry.t1;
+      }
+    }
+    if (walls.length > 0) {
+      chains.push({ walls, midpoint: chainMidpoint(group.ux, group.uy, group.offset, start, end) });
+    }
+  }
+  return chains;
+}
+
+/**
+ * 剖切后的墙体可见高度。
+ *
+ * 剖切面是过户型中心、垂直于相机方向的平面。墙链按中心在剖切面上的位置
+ * 得到 0..1 的「远近度」：近侧统一削到 curbHeight，远侧外墙保持整高、
+ * 内墙限高到 interiorHeight，中间用一段平滑过渡，避免整高墙和矮墙直接
+ * 贴在一起留下悬空断头，也避免相机跨过临界角时墙体高度突跳。
+ * 同一条墙线上的墙段永远是同一个高度，切口沿墙线闭合。
+ */
+export function wallVisibleHeights(
+  walls: readonly SceneWall[],
+  cutaway: SceneCutaway,
+  bounds: SceneBounds
+): Map<string, number> {
+  const { x: dx, y: dy } = cutaway.cameraDir;
+  const project = (x: number, y: number): number => x * dx + y * dy;
+  const corners = [
+    project(bounds.minX, bounds.minY),
+    project(bounds.minX, bounds.maxY),
+    project(bounds.maxX, bounds.minY),
+    project(bounds.maxX, bounds.maxY)
+  ];
+  const nearEdge = Math.min(...corners);
+  const span = Math.max(1e-6, Math.max(...corners) - nearEdge);
+
+  const heights = new Map<string, number>();
+  for (const chain of wallChains(walls)) {
+    // distance：0 为离相机最远，1 为最近。
+    const distance = (project(chain.midpoint.x, chain.midpoint.y) - nearEdge) / span;
+    // 近侧（>60%）保持矮墙，远侧（<30%）到达限高，中间 30% 平滑过渡。
+    const t = clamp((0.6 - distance) / 0.3, 0, 1);
+    const blend = t * t * (3 - 2 * t);
+    const shared = chain.walls.some((wall) => wall.kind === "shared");
+    for (const wall of chain.walls) {
+      const far = shared ? cutaway.interiorHeight : wall.height;
+      const height = cutaway.curbHeight + (far - cutaway.curbHeight) * blend;
+      heights.set(wall.id, Math.min(wall.height, height));
+    }
+  }
+  return heights;
+}
+
+export interface WallEndExtension {
+  start: boolean;
+  end: boolean;
+}
+
+/**
+ * 每段墙两端是否需要向外补半个墙厚。
+ *
+ * 只补「阳角」：同一端点上还接着另一段不共线的墙时，两段墙各补半厚，
+ * 转角才是实心的；共线续接的端点不补，避免整高墙在矮墙上方留下凸出的墙耳。
+ */
+export function wallEndExtensions(walls: readonly SceneWall[]): Map<string, WallEndExtension> {
+  const byPoint = new Map<string, SceneWall[]>();
+  const keyOf = (point: ScenePoint): string => `${Math.round(point.x * 2)},${Math.round(point.y * 2)}`;
+  for (const wall of walls) {
+    for (const point of [wall.a, wall.b]) {
+      const key = keyOf(point);
+      const list = byPoint.get(key);
+      if (list) {
+        list.push(wall);
+      } else {
+        byPoint.set(key, [wall]);
+      }
+    }
+  }
+
+  const result = new Map<string, WallEndExtension>();
+  for (const wall of walls) {
+    const dx = wall.b.x - wall.a.x;
+    const dy = wall.b.y - wall.a.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const ux = dx / length;
+    const uy = dy / length;
+    const corner = (point: ScenePoint): boolean => {
+      const others = byPoint.get(keyOf(point)) ?? [];
+      return others.some((other) => {
+        if (other.id === wall.id) {
+          return false;
+        }
+        const ox = other.b.x - other.a.x;
+        const oy = other.b.y - other.a.y;
+        const otherLength = Math.hypot(ox, oy) || 1;
+        return Math.abs(ux * (oy / otherLength) - uy * (ox / otherLength)) > 0.05;
+      });
+    };
+    result.set(wall.id, { start: corner(wall.a), end: corner(wall.b) });
+  }
+  return result;
 }
 
 /** 墙体局部坐标 → 画布坐标：u 沿墙起点方向，offset 沿法向量。 */

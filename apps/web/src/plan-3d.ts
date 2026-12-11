@@ -1,14 +1,16 @@
 import {
   buildSceneModel,
+  wallEndExtensions,
   wallPanelsFor,
   wallPointAt,
-  wallVisibleHeight,
+  wallVisibleHeights,
   type SceneDeviceInput,
   type SceneOpening,
   type SceneLayoutInput,
   type ScenePanel,
   type ScenePoint,
-  type SceneWall
+  type SceneWall,
+  type WallEndExtension
 } from "./scene-model";
 import type { LayoutRoomOverlap } from "../../../packages/shared/src/index";
 
@@ -118,16 +120,20 @@ function wallFaces(
   wall: SceneWall,
   panels: ScenePanel[],
   thickness: number,
-  height: number
+  height: number,
+  extension: WallEndExtension
 ): Plan3DFace[] {
   const half = thickness / 2;
   const faces: Plan3DFace[] = [];
   panels.forEach((panel, index) => {
+    // 阳角补半墙厚，和 WebGL 的端头收口保持一致。
+    const u0 = index === 0 && extension.start ? panel.u0 - half : panel.u0;
+    const u1 = index === panels.length - 1 && extension.end ? panel.u1 + half : panel.u1;
     const corners = [
-      wallPointAt(wall, panel.u0, -half),
-      wallPointAt(wall, panel.u1, -half),
-      wallPointAt(wall, panel.u1, half),
-      wallPointAt(wall, panel.u0, half)
+      wallPointAt(wall, u0, -half),
+      wallPointAt(wall, u1, -half),
+      wallPointAt(wall, u1, half),
+      wallPointAt(wall, u0, half)
     ];
     const bottom = corners.map((corner) => ({ ...corner, z: panel.z0 } as ScenePointZ));
     const top = corners.map((corner) => ({ ...corner, z: panel.z1 } as ScenePointZ));
@@ -369,10 +375,18 @@ export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = 
     };
   });
 
+  const heights = wallVisibleHeights(model.walls, model.cutaway, model.bounds);
+  const extensions = wallEndExtensions(model.walls);
   for (const wall of model.walls) {
-    const visibleHeight = wallVisibleHeight(wall, model.cutaway);
+    const visibleHeight = heights.get(wall.id) ?? wall.height;
     const panels = wallPanelsFor(wall, visibleHeight);
-    for (const face of wallFaces(wall, panels, model.wallThickness, visibleHeight)) {
+    for (const face of wallFaces(
+      wall,
+      panels,
+      model.wallThickness,
+      visibleHeight,
+      extensions.get(wall.id) ?? { start: false, end: false }
+    )) {
       faces.push(face);
     }
     for (const opening of wall.openings) {

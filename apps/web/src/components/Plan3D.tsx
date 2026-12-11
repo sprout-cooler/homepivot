@@ -28,6 +28,8 @@ interface Plan3DProps {
   isAdmin: boolean;
   onCommand: (entityId: string, action: string, params: Record<string, unknown>) => Promise<CommandResult>;
   onMessage: (text: string) => void;
+  /** 从 3D 里移除设备落点；二次确认与状态更新由外层负责。 */
+  onRemoveDevice?: (entityId: string) => void;
 }
 
 const DEFAULT_PANEL_SIZE = { width: 286, height: 260 };
@@ -52,7 +54,7 @@ function useSceneTheme(): SceneTheme {
   return theme;
 }
 
-export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan3DProps) {
+export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage, onRemoveDevice }: Plan3DProps) {
   const scene = useMemo(() => buildPlan3D(layout), [layout]);
   const theme = useSceneTheme();
   const model: SceneModel = useMemo(() => buildSceneModel(layout, { theme }), [layout, theme]);
@@ -119,6 +121,17 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
     }
   }, [byId, panelId]);
 
+  // 落点被移除后，面板和选中态跟着收起，避免还对着一个不在布局里的设备操作。
+  useEffect(() => {
+    const placed = new Set(layout.devices.map((device) => device.entityId));
+    if (panelId && !placed.has(panelId)) {
+      setPanelId(null);
+    }
+    if (selectedId && !placed.has(selectedId)) {
+      setSelectedId(null);
+    }
+  }, [layout.devices, panelId, selectedId]);
+
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) {
@@ -132,6 +145,29 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
     observer.observe(container);
     return () => observer.disconnect();
   }, []);
+
+  // 选中设备后按 Delete 直接移除落点；确认弹窗由外层提供。
+  useEffect(() => {
+    if (!onRemoveDevice || !isAdmin) {
+      return;
+    }
+    const handler = (event: KeyboardEvent): void => {
+      if (event.key !== "Delete" && event.key !== "Backspace") {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (!selectedId) {
+        return;
+      }
+      event.preventDefault();
+      onRemoveDevice(selectedId);
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [isAdmin, onRemoveDevice, selectedId]);
 
   useLayoutEffect(() => {
     const node = panelRef.current;
@@ -353,6 +389,7 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
           panelRef={panelRef}
           onClose={closePanel}
           onAction={(actionName, params) => action(panelEntity, actionName, params)}
+          onRemove={onRemoveDevice ? () => onRemoveDevice(panelEntity.id) : undefined}
         />
       )}
     </div>

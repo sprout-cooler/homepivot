@@ -518,7 +518,16 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
       INSERT INTO layouts(id, name, data, updated_at) VALUES('main', ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data, updated_at = excluded.updated_at
     `).run(layout.name, JSON.stringify(layout), layout.updatedAt);
-    context.store.audit(user.username, "layout", "main", "保存 2D 布局");
+    // 设备落点删除属于布局变更，审计里点名被移除的实体，便于回溯是谁摘掉了哪个设备。
+    const storedDevices = Array.isArray(stored?.devices) ? stored.devices : [];
+    const kept = new Set(layout.devices.map((device) => device.entityId));
+    const removed = storedDevices
+      .map((device) => device.entityId)
+      .filter((entityId) => typeof entityId === "string" && !kept.has(entityId));
+    const detail = removed.length > 0
+      ? `保存 2D 布局（移除设备落点 ${removed.length} 个：${removed.slice(0, 3).join("、")}${removed.length > 3 ? " 等" : ""}）`
+      : "保存 2D 布局";
+    context.store.audit(user.username, "layout", "main", detail);
     return layout;
   });
 

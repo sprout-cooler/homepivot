@@ -382,10 +382,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         event.preventDefault();
         deleteSelectedFurniture();
       }
+      if ((event.key === "Delete" || event.key === "Backspace")
+        && viewMode === "2d"
+        && layout?.devices.some((device) => device.entityId === selected)) {
+        event.preventDefault();
+        removeDevice(selected);
+      }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin]);
+  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin, selected, viewMode, entities]);
 
   function pointFromEvent(event: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current;
@@ -707,9 +713,16 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout || !isAdmin) {
       return;
     }
+    const name = entities.find((entity) => entity.id === entityId)?.name ?? entityId;
+    if (!window.confirm(`确定从布局中移除「${name}」的设备落点吗？保存布局后生效。`)) {
+      return;
+    }
     recordHistory();
     setLayout({ ...layout, devices: layout.devices.filter((device) => device.entityId !== entityId) });
-    setMessage("已移除设备落点");
+    if (selected === entityId) {
+      setSelected("");
+    }
+    setMessage(`已移除「${name}」的设备落点，保存布局后生效`);
   }
 
   function updateDevice(entityId: string, patch: Partial<{ x: number; y: number }>): void {
@@ -1675,6 +1688,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             isAdmin={isAdmin}
             onCommand={runCommand}
             onMessage={setMessage}
+            onRemoveDevice={removeDevice}
           />
         ) : (
         <svg

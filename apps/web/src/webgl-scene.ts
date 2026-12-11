@@ -10,13 +10,15 @@ import { floorKindForRoom } from "./plan-render";
 import { buildFurniture, type FurnitureMaterial, type FurniturePiece } from "./scene-furniture";
 import { makeBackgroundTexture, makeContactShadowTexture, makeFloorTexture } from "./scene-textures";
 import {
+  wallEndExtensions,
   wallPanelsFor,
   wallPointAt,
-  wallVisibleHeight,
+  wallVisibleHeights,
   type SceneModel,
   type SceneOpening,
   type ScenePoint,
-  type SceneWall
+  type SceneWall,
+  type WallEndExtension
 } from "./scene-model";
 import { MAX_SHADOW_LIGHTS, deviceLightTarget, kelvinToRgb } from "./lighting";
 
@@ -361,9 +363,9 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
 
   /**
    * 墙段挤出：盒子顶面换成深色墙帽，剖切后的墙体像被刀切开一样有厚度；
-   * 外墙两端各补半个墙厚，阳角才不会漏缝。
+   * 阳角两端各补半个墙厚，转角才不会漏缝（共线续接处不补，避免墙耳）。
    */
-  function addWall(wall: SceneWall, visibleHeight: number): void {
+  function addWall(wall: SceneWall, visibleHeight: number, extension: WallEndExtension): void {
     const thicknessPx = Math.max(0.02, model.wallThickness);
     const thickness = thicknessPx * model.unitScale;
     const panels = wallPanelsFor(wall, visibleHeight);
@@ -382,13 +384,11 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     for (const panel of panels) {
       let u0 = panel.u0;
       let u1 = panel.u1;
-      if (wall.kind === "exterior") {
-        if (u0 <= 0.5) {
-          u0 -= thicknessPx / 2;
-        }
-        if (u1 >= wall.length - 0.5) {
-          u1 += thicknessPx / 2;
-        }
+      if (panels[0] === panel && extension.start) {
+        u0 -= thicknessPx / 2;
+      }
+      if (panels[panels.length - 1] === panel && extension.end) {
+        u1 += thicknessPx / 2;
       }
       const length = Math.max(0.01, (u1 - u0) * model.unitScale);
       const height = Math.max(0.01, (panel.z1 - panel.z0) * model.unitScale);
@@ -615,9 +615,11 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     for (const [index, room] of model.rooms.entries()) {
       addFloor(room.outline, index, floorKindForRoom(room.name));
     }
+    const heights = wallVisibleHeights(model.walls, model.cutaway, model.bounds);
+    const extensions = wallEndExtensions(model.walls);
     for (const wall of model.walls) {
-      const visibleHeight = wallVisibleHeight(wall, model.cutaway);
-      addWall(wall, visibleHeight);
+      const visibleHeight = heights.get(wall.id) ?? wall.height;
+      addWall(wall, visibleHeight, extensions.get(wall.id) ?? { start: false, end: false });
       addOpenings(wall, visibleHeight);
     }
     buildFurnitureGroup();
@@ -1035,14 +1037,16 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     frameHandle = window.requestAnimationFrame(animate);
     const dt = lastFrame === 0 ? 0.016 : Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
-    const sector = Math.round(azimuth / (Math.PI / 4));
+    // 剖切方向按 22.5° 扇区取中心角：拖动时高度平滑变化，停下时不重建几何。
+    const sector = Math.round(azimuth / (Math.PI / 8));
     if (sector !== cutawaySector) {
       cutawaySector = sector;
+      const angle = (sector * Math.PI) / 8;
       model = {
         ...model,
         cutaway: {
           ...model.cutaway,
-          cameraDir: { x: Math.sin(azimuth), y: Math.cos(azimuth) }
+          cameraDir: { x: Math.sin(angle), y: Math.cos(angle) }
         }
       };
       buildShell();
