@@ -2,7 +2,7 @@ services:
   homepivot:
     # 与 FPK 内置形态共用同一个已发布镜像（双架构：linux/amd64 + linux/arm64）。
     # 需要自行构建时：docker build -t kwink/homepivot:local -f infra/docker/Dockerfile .
-    image: kwink/homepivot:${HOMEPIVOT_VERSION:-0.2.8}
+    image: kwink/homepivot:${HOMEPIVOT_VERSION:-0.2.9}
     container_name: homepivot-standalone
     restart: unless-stopped
     ports:
