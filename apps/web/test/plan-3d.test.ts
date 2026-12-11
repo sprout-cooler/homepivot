@@ -69,6 +69,39 @@ describe("3D 户型几何", () => {
     }
   });
 
+  it("设备密集时标签错位，放不下则降级为悬停显示", () => {
+    const stack = Array.from({ length: 8 }, (_, index) => ({
+      entityId: `light.${index}`,
+      x: 200 + index,
+      y: 200 + index
+    }));
+    const dense = buildPlan3D({ ...layout, devices: stack });
+    expect(dense.devices).toHaveLength(8);
+    // 同一位置堆叠超出错位槽位后，剩余设备降级为悬停显示。
+    expect(dense.denseLabels).toBeGreaterThan(0);
+    expect(dense.denseLabels).toBeLessThan(8);
+    expect(dense.devices.filter((device) => device.labelMode === "hover")).toHaveLength(dense.denseLabels);
+    // 常驻标签使用左右交错 + 错行，同一位置不会出现两个完全重合的标签位置。
+    const always = dense.devices.filter((device) => device.labelMode === "always");
+    const positions = new Set(always.map((device) => `${device.label.x.toFixed(1)}:${device.label.y.toFixed(1)}`));
+    expect(positions.size).toBe(always.length);
+    expect(always.some((device) => device.labelSide === "left")).toBe(true);
+    expect(always.some((device) => device.labelSide === "right")).toBe(true);
+  });
+
+  it("稀疏布局的标签全部常驻，不被误降级", () => {
+    const scene = buildPlan3D(layout);
+    expect(scene.denseLabels).toBe(0);
+    expect(scene.devices.every((device) => device.labelMode === "always")).toBe(true);
+  });
+
+  it("设备按深度升序排列，命中区重叠时更近的设备渲染在后、优先命中", () => {
+    const scene = buildPlan3D(layout);
+    const depths = scene.devices.map((device) => device.depth);
+    expect(depths).toEqual([...depths].sort((left, right) => left - right));
+    expect(scene.devices[0].depth).toBeLessThan(scene.devices[1].depth);
+  });
+
   it("门窗在墙上切出洞口，门板与玻璃面单独成面", () => {
     const scene = buildPlan3D({
       ...layout,

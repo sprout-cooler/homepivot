@@ -14,6 +14,8 @@ import {
   roomBounds,
   roomLabelPoint,
   roomOutline,
+  sortRoomAreas,
+  summarizeRoomAreas,
   unionRectanglesToPolygon,
   unionRoomsToPolygon,
   type Entity,
@@ -183,6 +185,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [detecting, setDetecting] = useState(false);
   const [openingTool, setOpeningTool] = useState<"none" | "door" | "window">("none");
   const [selectedOpeningId, setSelectedOpeningId] = useState<string | null>(null);
+  const [areaSort, setAreaSort] = useState<"area" | "name">("area");
   const dragRef = useRef<DragState | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -955,6 +958,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const selectedRoom = selectedRooms.length === 1 ? selectedRooms[0] : null;
   const wallGraph = buildLayoutWalls(layout.rooms);
   const openingSet = resolveOpenings(layout.openings ?? [], wallGraph.walls, mpp);
+  const areaSummary = summarizeRoomAreas(layout.rooms, mpp);
+  const sortedAreas = sortRoomAreas(areaSummary.rooms, areaSort);
   const selectedOpening = (layout.openings ?? []).find((opening) => opening.id === selectedOpeningId) ?? null;
   const openingWarnings = [
     ...wallGraph.warnings,
@@ -1197,6 +1202,87 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         </div>
       )}
 
+      <section className="area-board" aria-label="全屋面积看板">
+        <div className="area-board-summary">
+          <p className="eyebrow">全屋面积</p>
+          <strong className="area-total">
+            {areaSummary.rooms.length === 0 ? "—" : `${areaSummary.totalM2.toFixed(1)} m²`}
+          </strong>
+          <div className="area-meta">
+            <span className={areaSummary.calibrated ? "chip chip-ok" : "chip chip-warn"}>
+              {areaSummary.calibrated ? "已标定" : "未标定 · 估算"}
+            </span>
+            <span className="muted small">
+              {areaSummary.rooms.length} 个房间
+              {areaSummary.largest ? ` · 最大 ${areaSummary.largest.name} ${areaSummary.largest.areaM2.toFixed(1)} m²` : ""}
+            </span>
+          </div>
+          <span className="muted small">
+            {areaSummary.calibrated
+              ? `按 ${areaSummary.metersPerPixel.toFixed(4)} 米/像素换算`
+              : `按名义比例 ${areaSummary.metersPerPixel.toFixed(2)} 米/像素估算，仅用于参考`}
+          </span>
+          {!areaSummary.calibrated && (
+            <div className="area-callout">
+              <p>未完成比例标定，上面是估算值。完成两点标定后按真实尺寸换算。</p>
+              {isAdmin && (
+                <button
+                  className="btn ghost small"
+                  onClick={() => {
+                    setViewMode("2d");
+                    if (!calibrating) {
+                      toggleCalibration();
+                    }
+                  }}
+                >
+                  <Icon name="layout" size={14} />
+                  {calibrating ? "正在标定中" : "去标定"}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="area-board-list">
+          <div className="area-board-head">
+            <span className="panel-group-label">房间清单</span>
+            <div className="panel-chips">
+              <button
+                className={areaSort === "area" ? "chip active" : "chip"}
+                aria-pressed={areaSort === "area"}
+                onClick={() => setAreaSort("area")}
+              >
+                按面积
+              </button>
+              <button
+                className={areaSort === "name" ? "chip active" : "chip"}
+                aria-pressed={areaSort === "name"}
+                onClick={() => setAreaSort("name")}
+              >
+                按名称
+              </button>
+            </div>
+          </div>
+          {sortedAreas.length === 0 ? (
+            <p className="muted small">还没有房间，添加房间或自动识别后这里会汇总面积。</p>
+          ) : (
+            <ol className="area-list">
+              {sortedAreas.map((entry) => (
+                <li key={entry.id}>
+                  <span className="area-name" title={entry.name}>{entry.name}</span>
+                  <span className="area-bar" aria-hidden="true">
+                    <i style={{ width: `${Math.max(2, Math.round(entry.share * 100))}%` }} />
+                  </span>
+                  <span className="area-value">
+                    {entry.areaM2.toFixed(1)} m²
+                    <em>{Math.round(entry.share * 100)}%</em>
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      </section>
+
       <div className="plan-shell">
         <div className="plan-legend">
           <span><i className="legend-dot room" aria-hidden="true" />房间区域</span>
@@ -1206,7 +1292,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           {viewMode === "2d" && layout.calibration && <span><i className="legend-dot calibration" aria-hidden="true" />比例标定</span>}
           <span className="muted">
             {viewMode === "3d"
-              ? "轴测视图：共享墙自动去重，墙厚与门窗洞口按标定换算；单击设备开关，双击或长按打开调控面板"
+              ? "轴测视图：共享墙自动去重，墙厚与门窗洞口按标定换算；单击设备开关，双击或长按（450ms）打开面板；墙体与房间文字不参与点击，设备命中区重叠时更靠近视点的设备优先"
               : layout.image && isAdmin
                 ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、双击边线加点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin

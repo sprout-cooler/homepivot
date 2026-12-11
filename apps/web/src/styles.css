@@ -1,4 +1,4 @@
-/* ==========================================================================
+﻿/* ==========================================================================
    HomePivot · 家枢 — nocturne habitat visual system
    ========================================================================== */
 
@@ -3004,4 +3004,210 @@ code {
 
 .opening-unattached.selected circle {
   fill: var(--danger);
+}
+
+/* ==========================================================================
+   0.3.2 · 3D 手感打磨与全屋面积看板
+   ========================================================================== */
+
+/* 纯展示层不参与命中，避免地面/墙体抢走设备点击。 */
+.plan-3d-faces,
+.plan-3d-labels {
+  pointer-events: none;
+}
+
+.plan-3d-dense-note {
+  margin: 0 6px 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.device-3d {
+  touch-action: none;
+}
+
+.device-3d-hit {
+  touch-action: none;
+}
+
+/* 密集区域标签默认隐藏，悬停、聚焦或选中时显示，避免互相覆盖。 */
+.device-3d.hover-label .device-3d-label {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.device-3d.hover-label:hover .device-3d-label,
+.device-3d.hover-label:focus-visible .device-3d-label,
+.device-3d.hover-label.selected .device-3d-label {
+  opacity: 1;
+}
+
+.device-panel {
+  transition: left 0.12s ease, top 0.12s ease;
+}
+
+.device-panel-arrow {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.device-panel-arrow.below {
+  margin-top: -6px;
+  border-right: none;
+  border-bottom: none;
+}
+
+.device-panel-arrow.above {
+  margin-top: 6px;
+  border-left: none;
+  border-top: none;
+}
+
+.device-panel-arrow.right {
+  margin-left: -6px;
+  border-top: none;
+  border-right: none;
+}
+
+.device-panel-arrow.left {
+  margin-left: 6px;
+  border-bottom: none;
+  border-left: none;
+}
+
+/* 全屋面积看板 */
+
+.area-board {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: 18px;
+  margin-bottom: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+}
+
+.area-board-summary {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding-right: 18px;
+  border-right: 1px solid var(--line);
+}
+
+.area-total {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.area-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.area-callout {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px dashed rgba(var(--warn-rgb), 0.4);
+  border-radius: 12px;
+  background: var(--warn-dim);
+}
+
+.area-callout p {
+  margin: 0;
+  color: var(--warn);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.area-board-list {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.area-board-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.area-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 208px;
+  overflow: auto;
+}
+
+.area-list li {
+  display: grid;
+  grid-template-columns: minmax(64px, 132px) minmax(40px, 1fr) 108px;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 2px;
+  font-size: 12px;
+}
+
+.area-name {
+  overflow: hidden;
+  color: var(--text-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.area-bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.area-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(var(--mint-rgb), 0.75), rgba(var(--accent-rgb), 0.8));
+}
+
+.area-value {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.area-value em {
+  color: var(--muted);
+  font-size: 11px;
+  font-style: normal;
+}
+
+@media (max-width: 860px) {
+  .area-board {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .area-board-summary {
+    padding-right: 0;
+    padding-bottom: 12px;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
 }

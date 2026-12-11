@@ -410,6 +410,72 @@ export function roomAreaSquareMeters(
   return area * metersPerPixel * metersPerPixel;
 }
 
+export interface RoomAreaEntry {
+  id: string;
+  name: string;
+  /** 房间面积（平方米）；估算模式下按名义比例换算。 */
+  areaM2: number;
+  /** 占全屋合计的比例 0–1；合计为 0 时为 0。 */
+  share: number;
+  vertexCount: number;
+}
+
+export interface RoomAreaSummary {
+  /** 全屋合计（平方米）。 */
+  totalM2: number;
+  /** 是否已完成比例标定；false 时数值为估算。 */
+  calibrated: boolean;
+  /** 换算使用的米/像素。 */
+  metersPerPixel: number;
+  rooms: RoomAreaEntry[];
+  /** 面积最大的房间，用于界面提示。 */
+  largest: RoomAreaEntry | null;
+}
+
+/**
+ * 按标定汇总全屋面积。
+ *
+ * 已标定时使用真实米/像素；未标定时回退到名义比例并标记 `calibrated: false`，
+ * 由界面明确说明是估算并引导完成标定，避免把像素当米展示。
+ */
+export function summarizeRoomAreas(
+  rooms: readonly LayoutRoom[],
+  metersPerPixel: number | null | undefined
+): RoomAreaSummary {
+  const calibrated = typeof metersPerPixel === "number" && Number.isFinite(metersPerPixel) && metersPerPixel > 0;
+  const mpp = calibrated ? (metersPerPixel as number) : FALLBACK_METERS_PER_PIXEL;
+  const measured = rooms
+    .map((room) => ({
+      id: room.id,
+      name: room.name,
+      areaM2: roomAreaSquareMeters(room, mpp) ?? 0,
+      vertexCount: Array.isArray(room.points) && room.points.length >= 3 ? room.points.length : 4
+    }))
+    .filter((entry) => entry.areaM2 > 0);
+  const totalM2 = measured.reduce((sum, entry) => sum + entry.areaM2, 0);
+  const entries: RoomAreaEntry[] = measured.map((entry) => ({
+    ...entry,
+    share: totalM2 > 0 ? entry.areaM2 / totalM2 : 0
+  }));
+  const largest = entries.reduce<RoomAreaEntry | null>(
+    (best, entry) => (!best || entry.areaM2 > best.areaM2 ? entry : best),
+    null
+  );
+  return { totalM2, calibrated, metersPerPixel: mpp, rooms: entries, largest };
+}
+
+/** 房间面积清单排序：面积从大到小或按名称本地化排序。 */
+export function sortRoomAreas(
+  entries: readonly RoomAreaEntry[],
+  sort: "area" | "name"
+): RoomAreaEntry[] {
+  const copy = [...entries];
+  if (sort === "name") {
+    return copy.sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
+  }
+  return copy.sort((left, right) => right.areaM2 - left.areaM2 || left.name.localeCompare(right.name, "zh-Hans-CN"));
+}
+
 /** 房间标签内部点：质心在多边形内时用质心，否则回退到内部采样点。 */
 export function roomLabelPoint(
   room: Pick<LayoutRoom, "x" | "y" | "width" | "height" | "points">

@@ -1,4 +1,4 @@
-import {
+﻿import {
   DEFAULT_WALL_HEIGHT_M,
   DEFAULT_WALL_THICKNESS_M,
   buildLayoutWalls,
@@ -68,6 +68,10 @@ export interface Plan3DDevice {
   /** 独立大命中区半径，触屏也容易点中。 */
   hitRadius: number;
   label: Plan3DPoint;
+  /** 标签相对设备的位置；密集时改为向左，避免压在相邻设备上。 */
+  labelSide: "right" | "left";
+  /** 标签展示策略：密集区域只在该设备悬停或选中时显示。 */
+  labelMode: "always" | "hover";
   depth: number;
 }
 
@@ -89,6 +93,8 @@ export interface Plan3DScene {
   deviceHeight: number;
   metersPerPixel: number | null;
   overlaps: LayoutRoomOverlap[];
+  /** 因密集而降级为悬停显示标签的设备数量。 */
+  denseLabels: number;
 }
 
 const COS30 = Math.sqrt(3) / 2;
@@ -306,6 +312,58 @@ function sortFaces(faces: Plan3DFace[]): Plan3DFace[] {
   return faces.sort((left, right) => left.depth - right.depth || left.id.localeCompare(right.id));
 }
 
+interface DeviceLabelBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function overlapsAny(box: DeviceLabelBox, placed: readonly DeviceLabelBox[]): boolean {
+  return placed.some((other) => (
+    box.x < other.x + other.width
+    && box.x + box.width > other.x
+    && box.y < other.y + other.height
+    && box.y + box.height > other.y
+  ));
+}
+
+/**
+ * 设备标签错位策略：优先放右侧，左右都占用时错行，仍放不下则降级为
+ * 悬停显示，避免标签互相覆盖；返回的 boxes 用于后续设备继续避让。
+ */
+export function layoutDeviceLabels(
+  tips: ReadonlyArray<Plan3DPoint>,
+  metrics: { width: number; height: number; gap: number; rowGap: number }
+): Array<{ label: Plan3DPoint; side: "right" | "left"; mode: "always" | "hover" }> {
+  const placed: DeviceLabelBox[] = [];
+  const result: Array<{ label: Plan3DPoint; side: "right" | "left"; mode: "always" | "hover" }> = [];
+  for (const tip of tips) {
+    const rows = [0, metrics.rowGap, metrics.rowGap * 2];
+    let chosen: { label: Plan3DPoint; side: "right" | "left"; mode: "always" | "hover" } | null = null;
+    for (const row of rows) {
+      for (const side of ["right", "left"] as const) {
+        const y = tip.y + metrics.gap + row;
+        const x = side === "right" ? tip.x + metrics.gap : tip.x - metrics.gap - metrics.width;
+        const box: DeviceLabelBox = { x, y: y - metrics.height + 3, width: metrics.width, height: metrics.height };
+        if (!overlapsAny(box, placed)) {
+          placed.push(box);
+          chosen = { label: { x: side === "right" ? tip.x + metrics.gap : tip.x - metrics.gap, y }, side, mode: "always" };
+          break;
+        }
+      }
+      if (chosen) {
+        break;
+      }
+    }
+    if (!chosen) {
+      chosen = { label: { x: tip.x + metrics.gap, y: tip.y + metrics.gap }, side: "right", mode: "hover" };
+    }
+    result.push(chosen);
+  }
+  return result;
+}
+
 export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
   const width = Number.isFinite(layout.width) && layout.width > 0 ? layout.width : 1000;
   const height = Number.isFinite(layout.height) && layout.height > 0 ? layout.height : 700;
@@ -399,24 +457,38 @@ export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
 
   sortFaces(faces);
 
-  const devices: Plan3DDevice[] = [...layout.devices]
-    .sort((left, right) => (left.x + left.y) - (right.x + right.y))
-    .map((device) => {
-      const base = projectPoint(device.x, device.y, 0);
-      const tip = projectPoint(device.x, device.y, deviceHeight);
-      trackPoint(bounds, base);
-      trackPoint(bounds, tip);
-      trackPoint(bounds, { x: tip.x + shortSide * 0.12, y: tip.y + 12 });
-      return {
-        entityId: device.entityId,
-        base,
-        tip,
-        haloRadius: Math.max(10, shortSide * 0.018),
-        hitRadius: Math.max(26, shortSide * 0.042),
-        label: { x: tip.x + 16, y: tip.y + 4 },
-        depth: device.x + device.y
-      };
-    });
+  const ordered = [...layout.devices].sort((left, right) => (left.x + left.y) - (right.x + right.y));
+  const labelMetrics = {
+    width: Math.max(56, shortSide * 0.16),
+    height: Math.max(13, shortSide * 0.026),
+    gap: Math.max(12, shortSide * 0.028),
+    rowGap: Math.max(15, shortSide * 0.03)
+  };
+  const projected = ordered.map((device) => ({
+    device,
+    base: projectPoint(device.x, device.y, 0),
+    tip: projectPoint(device.x, device.y, deviceHeight)
+  }));
+  const labels = layoutDeviceLabels(projected.map((item) => item.tip), labelMetrics);
+
+  const devices: Plan3DDevice[] = projected.map((item, index) => {
+    const depth = item.device.x + item.device.y;
+    trackPoint(bounds, item.base);
+    trackPoint(bounds, item.tip);
+    trackPoint(bounds, labels[index].label);
+    trackPoint(bounds, { x: item.tip.x, y: item.tip.y - labelMetrics.height });
+    return {
+      entityId: item.device.entityId,
+      base: item.base,
+      tip: item.tip,
+      haloRadius: Math.max(10, shortSide * 0.018),
+      hitRadius: Math.max(26, shortSide * 0.042),
+      label: labels[index].label,
+      labelSide: labels[index].side,
+      labelMode: labels[index].mode,
+      depth
+    };
+  });
 
   const unattachedOpenings: Plan3DUnattachedOpening[] = unattached.map((opening) => ({
     id: opening.id,
@@ -453,6 +525,7 @@ export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
     wallThickness,
     deviceHeight,
     metersPerPixel: mpp,
-    overlaps: graph.overlaps
+    overlaps: graph.overlaps,
+    denseLabels: devices.filter((device) => device.labelMode === "hover").length
   };
 }

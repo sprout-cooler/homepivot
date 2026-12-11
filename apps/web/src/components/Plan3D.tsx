@@ -17,6 +17,7 @@ import {
   windOptions,
   type CommandDraft
 } from "../device-control";
+import { computePanelPlacement, type PanelPlacement } from "../panel-placement";
 
 export interface CommandResult {
   status: string;
@@ -34,6 +35,9 @@ interface Plan3DProps {
 const SINGLE_CLICK_DELAY = 280;
 const LONG_PRESS_DELAY = 450;
 const MOVE_THRESHOLD = 8;
+/** 触屏最小命中半径（屏幕像素），保证 44px 以上的可点区域。 */
+const TOUCH_HIT_RADIUS = 24;
+const DEFAULT_PANEL_SIZE = { width: 286, height: 260 };
 
 function formatArea(area: number | null): string {
   return area === null ? "未标定" : `${area.toFixed(1)} m²`;
@@ -89,9 +93,12 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
   const [panelId, setPanelId] = useState<string | null>(null);
   const [optimistic, setOptimistic] = useState<Record<string, Entity>>({});
   const [pending, setPending] = useState<Record<string, boolean>>({});
-  const [overlay, setOverlay] = useState<{ left: number; top: number } | null>(null);
+  const [overlay, setOverlay] = useState<PanelPlacement | null>(null);
   const [compact, setCompact] = useState(false);
+  const [panelSize, setPanelSize] = useState(DEFAULT_PANEL_SIZE);
+  const [unitsPerPixel, setUnitsPerPixel] = useState(1);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const gestureRef = useRef<GestureState | null>(null);
   const pendingRef = useRef<Record<string, boolean>>({});
@@ -149,14 +156,35 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
     if (!container) {
       return;
     }
+    const viewWidth = Number(scene.viewBox.split(" ")[2]) || 1;
     const updateSize = (): void => {
       setCompact(container.clientWidth < 640);
+      // viewBox 单位 / 屏幕像素：用于把触屏命中半径换算成真实像素。
+      setUnitsPerPixel(viewWidth / Math.max(1, container.clientWidth));
     };
     updateSize();
     const observer = new ResizeObserver(updateSize);
     observer.observe(container);
     return () => observer.disconnect();
-  }, []);
+  }, [scene.viewBox]);
+
+  useLayoutEffect(() => {
+    const node = panelRef.current;
+    if (!node || compact) {
+      return;
+    }
+    const update = (): void => {
+      const width = node.offsetWidth;
+      const height = node.offsetHeight;
+      if (width > 0 && height > 0) {
+        setPanelSize((current) => (current.width === width && current.height === height ? current : { width, height }));
+      }
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [compact, panelId]);
 
   const positionPanel = useCallback(() => {
     const svg = svgRef.current;
@@ -179,17 +207,20 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
     point.y = device.tip.y;
     const screen = point.matrixTransform(matrix);
     const rect = container.getBoundingClientRect();
-    const width = container.clientWidth;
-    const panelWidth = 286;
-    const left = Math.min(Math.max(screen.x - rect.left - panelWidth / 2, 8), Math.max(8, width - panelWidth - 8));
-    const top = Math.max(screen.y - rect.top + device.haloRadius + 10, 8);
-    setOverlay({ left, top });
-  }, [panelId, scene]);
+    const scale = unitsPerPixel > 0 ? unitsPerPixel : 1;
+    const placement = computePanelPlacement({
+      anchor: { x: screen.x - rect.left, y: screen.y - rect.top },
+      anchorRadius: device.haloRadius / scale,
+      container: { width: container.clientWidth, height: container.clientHeight },
+      panel: panelSize,
+      maxHeight: Math.max(180, container.clientHeight * 0.62)
+    });
+    setOverlay(placement);
+  }, [panelId, scene, panelSize, unitsPerPixel]);
 
   useLayoutEffect(() => {
     positionPanel();
   }, [positionPanel, compact]);
-
   useEffect(() => {
     if (!panelId) {
       return;
@@ -285,6 +316,8 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
     if (event.pointerType !== "mouse") {
       gesture.longTimer = window.setTimeout(() => {
         gesture.longFired = true;
+        // 触屏没有 hover，长按是唯一的「查看看不见的设备」入口，给一次轻震动反馈。
+        navigator.vibrate?.(12);
         openPanel(device.entityId);
       }, LONG_PRESS_DELAY);
     }
@@ -383,12 +416,13 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
           setSelectedId(null);
         }}
       >
-        <g className="plan-3d-faces">
+        {/* 地面、墙面与房间文字纯展示：pointer-events: none，不抢设备命中。 */}
+        <g className="plan-3d-faces" aria-hidden="true">
           {scene.faces.map((face) => (
             <polygon key={face.id} className={face.className} points={face.points} />
           ))}
         </g>
-        <g className="plan-3d-labels">
+        <g className="plan-3d-labels" aria-hidden="true">
           {scene.rooms.map((room) => (
             <g key={room.id} pointerEvents="none">
               <text className="room-3d-label" x={room.label.x} y={room.label.y} textAnchor="middle">
@@ -406,14 +440,22 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
             const name = entity?.name ?? device.entityId;
             const active = selectedId === device.entityId || panelId === device.entityId;
             const tone = entity ? entity.state.toLowerCase() : "unknown";
+            const hitRadius = Math.max(device.hitRadius, TOUCH_HIT_RADIUS * unitsPerPixel);
+            const labelVisible = device.labelMode === "always" || active;
             return (
               <g
                 key={device.entityId}
-                className={`device-3d${active ? " selected" : ""}${tone === "on" || tone === "open" ? " active" : ""}`}
+                className={[
+                  "device-3d",
+                  active ? "selected" : "",
+                  tone === "on" || tone === "open" ? "active" : "",
+                  device.labelMode === "hover" ? "hover-label" : ""
+                ].filter(Boolean).join(" ")}
                 onPointerDown={(event) => onDevicePointerDown(event, device)}
                 onPointerMove={onDevicePointerMove}
                 onPointerUp={onDevicePointerUp}
                 onPointerCancel={onDevicePointerCancel}
+                onContextMenu={(event) => event.preventDefault()}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
@@ -438,9 +480,15 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
                   className="device-3d-hit"
                   cx={device.tip.x}
                   cy={device.tip.y}
-                  r={device.hitRadius}
+                  r={hitRadius}
                 />
-                <text className="device-3d-label" x={device.label.x} y={device.label.y}>
+                <text
+                  className="device-3d-label"
+                  x={device.labelSide === "right" ? device.label.x : device.label.x}
+                  y={device.label.y}
+                  textAnchor={device.labelSide === "right" ? "start" : "end"}
+                  opacity={labelVisible ? undefined : 0}
+                >
                   {name}
                 </text>
               </g>
@@ -459,14 +507,28 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage }: Plan
         </g>
       </svg>
 
+      {scene.denseLabels > 0 && (
+        <p className="plan-3d-dense-note">
+          设备较密集，{scene.denseLabels} 个标签改为悬停或选中时显示；触屏长按设备即可查看名称与面板。
+        </p>
+      )}
+
       {panelEntity && (
         <div
-          className={`device-panel${compact ? " drawer" : ""}`}
+          ref={panelRef}
+          className={`device-panel${compact ? " drawer" : ""}${overlay ? ` side-${overlay.side}` : ""}`}
           style={compact || !overlay ? undefined : { left: overlay.left, top: overlay.top }}
           role="dialog"
           aria-label={`${panelEntity.name} 调控面板`}
           onPointerDown={(event) => event.stopPropagation()}
         >
+          {!compact && overlay?.arrow && (
+            <span
+              className={`device-panel-arrow ${overlay.side}`}
+              style={{ left: overlay.arrow.x, top: overlay.arrow.y }}
+              aria-hidden="true"
+            />
+          )}
           <div className="device-panel-head">
             <div>
               <strong>{panelEntity.name}</strong>
