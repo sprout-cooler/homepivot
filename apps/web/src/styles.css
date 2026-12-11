@@ -2604,3 +2604,404 @@ code {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ==========================================================================
+   3D 交互、墙体开洞与门窗编辑
+   ========================================================================== */
+
+.legend-dot.opening {
+  border: 1px solid rgba(var(--sky-rgb), 0.6);
+  background: rgba(var(--sky-rgb), 0.35);
+}
+
+.plan-warnings,
+.plan-3d-warnings {
+  display: grid;
+  gap: 6px;
+  margin: 0 6px 10px;
+  padding: 10px 12px;
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.6;
+  border: 1px solid rgba(var(--warn-rgb), 0.28);
+  border-radius: 12px;
+  background: var(--warn-dim);
+}
+
+.plan-warnings p,
+.plan-3d-warnings p {
+  margin: 0;
+}
+
+.plan-3d-shell {
+  position: relative;
+}
+
+.plan-3d-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.room-3d-wall-top {
+  fill: rgba(var(--accent-rgb), 0.2);
+  stroke: var(--line-strong);
+  stroke-width: 0.6;
+}
+
+.room-3d-wall-sill {
+  fill: rgba(var(--mint-rgb), 0.1);
+  stroke: none;
+}
+
+.room-3d-wall-shared {
+  fill: rgba(var(--mint-rgb), 0.12);
+}
+
+.opening-3d-door {
+  fill: rgba(var(--accent-rgb), 0.55);
+  stroke: rgba(var(--accent-rgb), 0.85);
+  stroke-width: 1;
+}
+
+.opening-3d-glass {
+  fill: rgba(var(--sky-rgb), 0.22);
+  stroke: none;
+}
+
+.opening-3d-frame {
+  fill: none;
+  stroke: rgba(var(--sky-rgb), 0.7);
+  stroke-width: 1.2;
+}
+
+.opening-3d-unattached circle {
+  fill: var(--danger-dim);
+  stroke: var(--danger);
+  stroke-width: 1.4;
+  stroke-dasharray: 3 3;
+}
+
+.opening-3d-unattached text {
+  fill: var(--danger);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.device-3d {
+  cursor: pointer;
+  outline: none;
+}
+
+.device-3d-hit {
+  fill: transparent;
+  pointer-events: all;
+}
+
+.device-3d:focus-visible .device-3d-halo {
+  stroke: var(--mint);
+  stroke-width: 2;
+}
+
+.device-3d.active .device-3d-halo {
+  fill: rgba(var(--mint-rgb), 0.2);
+  stroke: rgba(var(--mint-rgb), 0.55);
+}
+
+.device-3d.active .device-3d-core {
+  fill: var(--mint);
+  filter: drop-shadow(0 0 8px rgba(var(--mint-rgb), 0.75));
+}
+
+.device-3d.selected .device-3d-halo {
+  stroke: var(--accent-bright);
+  stroke-width: 2;
+}
+
+.device-panel {
+  position: absolute;
+  z-index: 6;
+  width: 286px;
+  max-height: min(420px, 78%);
+  overflow: auto;
+  padding: 14px;
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--panel-solid);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+
+.device-panel.drawer {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: auto;
+  max-height: 62%;
+  border-radius: 16px 16px 0 0;
+}
+
+.device-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.device-panel-head div {
+  display: grid;
+  gap: 3px;
+}
+
+.device-panel-head strong {
+  font-size: 14px;
+}
+
+.device-panel-close {
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.device-panel-close:hover {
+  color: var(--text);
+}
+
+.device-panel-body {
+  display: grid;
+  gap: 12px;
+}
+
+.device-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.panel-slider {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.panel-slider input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.panel-slider.disabled {
+  opacity: 0.55;
+}
+
+.panel-slider em,
+.panel-note {
+  color: var(--muted);
+  font-size: 11px;
+  font-style: normal;
+  line-height: 1.5;
+}
+
+.panel-range-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.panel-current {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.panel-current strong {
+  color: var(--text);
+  font-size: 15px;
+}
+
+.panel-group {
+  display: grid;
+  gap: 7px;
+}
+
+.panel-group-label {
+  color: var(--muted);
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+}
+
+.panel-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.panel-chips .chip {
+  cursor: pointer;
+}
+
+.panel-chips .chip:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+.panel-chips .chip.active {
+  color: var(--accent-ink);
+  border-color: rgba(var(--accent-rgb), 0.5);
+  background: var(--accent-bright);
+}
+
+.panel-chips .chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.wind-compass {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  gap: 4px;
+  width: 156px;
+  height: 156px;
+}
+
+.wind-sector {
+  display: grid;
+  place-items: center;
+  min-height: 34px;
+  color: var(--text-soft);
+  font-size: 15px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-1);
+  cursor: pointer;
+}
+
+.wind-sector:hover:not(:disabled) {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  background: var(--surface-2);
+}
+
+.wind-sector.active {
+  color: var(--accent-ink);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  background: var(--accent-bright);
+}
+
+.wind-sector:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
+.wind-sector span {
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+.wind-center {
+  display: grid;
+  place-items: center;
+  grid-row: 2;
+  grid-column: 2;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.wind-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.wind-grid .wind-sector {
+  grid-template-rows: auto auto;
+  gap: 2px;
+  min-height: 44px;
+  padding: 6px 2px;
+}
+
+/* 2D 门窗挂载 */
+
+.wall-hit {
+  stroke: transparent;
+  stroke-width: 18;
+  stroke-linecap: round;
+  cursor: copy;
+  pointer-events: stroke;
+}
+
+.opening-pin {
+  cursor: grab;
+}
+
+.opening-pin:active {
+  cursor: grabbing;
+}
+
+.opening-mark {
+  stroke-width: 9;
+  stroke-linecap: butt;
+}
+
+.opening-pin.door .opening-mark {
+  stroke: rgba(var(--accent-rgb), 0.75);
+}
+
+.opening-pin.window .opening-mark {
+  stroke: rgba(var(--sky-rgb), 0.7);
+}
+
+.opening-handle {
+  fill: rgba(255, 255, 255, 0.55);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.opening-pin.door .opening-handle {
+  stroke: var(--accent);
+}
+
+.opening-pin.window .opening-handle {
+  stroke: var(--sky);
+}
+
+.opening-pin.selected .opening-handle {
+  fill: var(--accent-bright);
+  stroke: var(--accent-ink);
+  stroke-width: 2;
+}
+
+.opening-label {
+  fill: var(--text-soft);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.opening-unattached circle {
+  fill: var(--danger-dim);
+  stroke: var(--danger);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 3;
+  cursor: pointer;
+}
+
+.opening-unattached text {
+  fill: var(--danger);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.opening-unattached.selected circle {
+  fill: var(--danger);
+}

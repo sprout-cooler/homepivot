@@ -8,23 +8,183 @@ export interface HaConfig {
 
 export type StateListener = (entity: Entity) => void;
 
-const ALLOWED_ACTIONS: Record<string, { domain: string; service: string; expected: (params: Record<string, unknown>) => { state?: string; attribute?: [string, unknown] } }> = {
-  "light.turn_on": { domain: "light", service: "turn_on", expected: () => ({ state: "on" }) },
-  "light.turn_off": { domain: "light", service: "turn_off", expected: () => ({ state: "off" }) },
-  "fan.turn_on": { domain: "fan", service: "turn_on", expected: () => ({ state: "on" }) },
-  "fan.turn_off": { domain: "fan", service: "turn_off", expected: () => ({ state: "off" }) },
-  "cover.open_cover": { domain: "cover", service: "open_cover", expected: () => ({ state: "open" }) },
-  "cover.close_cover": { domain: "cover", service: "close_cover", expected: () => ({ state: "closed" }) },
+export interface ActionExpectation {
+  state?: string;
+  attributes?: Record<string, unknown>;
+}
+
+export interface ActionDescriptor {
+  domain: string;
+  service: string;
+  expected: (params: Record<string, unknown>) => ActionExpectation;
+}
+
+interface ParamRule {
+  type: "number" | "string";
+  min?: number;
+  max?: number;
+  integer?: boolean;
+}
+
+interface ActionSpec extends ActionDescriptor {
+  /** 允许的参数白名单；未列出的参数直接拒绝，避免把任意载荷透传给 Home Assistant。 */
+  params: Record<string, ParamRule>;
+}
+
+/** 亮度百分比换算到 HA 的 0–255 亮度。 */
+function brightnessFromPercent(percent: number): number {
+  return Math.round((percent / 100) * 255);
+}
+
+const ALLOWED_ACTIONS: Record<string, ActionSpec> = {
+  "light.turn_on": {
+    domain: "light",
+    service: "turn_on",
+    params: {
+      brightness_pct: { type: "number", min: 1, max: 100, integer: true },
+      color_temp_kelvin: { type: "number", min: 1000, max: 12000, integer: true }
+    },
+    expected: (params) => {
+      const attributes: Record<string, unknown> = {};
+      if (typeof params.brightness_pct === "number") {
+        attributes.brightness = brightnessFromPercent(params.brightness_pct);
+      }
+      if (typeof params.color_temp_kelvin === "number") {
+        attributes.color_temp_kelvin = params.color_temp_kelvin;
+      }
+      return { state: "on", attributes };
+    }
+  },
+  "light.turn_off": {
+    domain: "light",
+    service: "turn_off",
+    params: {},
+    expected: () => ({ state: "off" })
+  },
+  "fan.turn_on": {
+    domain: "fan",
+    service: "turn_on",
+    params: {
+      percentage: { type: "number", min: 1, max: 100, integer: true }
+    },
+    expected: (params) => ({
+      state: "on",
+      attributes: typeof params.percentage === "number" ? { percentage: params.percentage } : {}
+    })
+  },
+  "fan.turn_off": {
+    domain: "fan",
+    service: "turn_off",
+    params: {},
+    expected: () => ({ state: "off" })
+  },
+  "fan.set_percentage": {
+    domain: "fan",
+    service: "set_percentage",
+    params: {
+      percentage: { type: "number", min: 0, max: 100, integer: true }
+    },
+    expected: (params) => ({
+      attributes: { percentage: params.percentage },
+      ...(typeof params.percentage === "number" ? { state: params.percentage > 0 ? "on" : "off" } : {})
+    })
+  },
+  "cover.open_cover": {
+    domain: "cover",
+    service: "open_cover",
+    params: {},
+    expected: () => ({ state: "open" })
+  },
+  "cover.close_cover": {
+    domain: "cover",
+    service: "close_cover",
+    params: {},
+    expected: () => ({ state: "closed" })
+  },
   "climate.set_temperature": {
     domain: "climate",
     service: "set_temperature",
-    expected: (params) => ({ attribute: ["temperature", params.temperature] })
+    params: {
+      temperature: { type: "number", min: -10, max: 50 }
+    },
+    expected: (params) => ({ attributes: { temperature: params.temperature } })
+  },
+  "climate.set_fan_mode": {
+    domain: "climate",
+    service: "set_fan_mode",
+    params: {
+      fan_mode: { type: "string" }
+    },
+    expected: (params) => ({ attributes: { fan_mode: params.fan_mode } })
+  },
+  "climate.set_hvac_mode": {
+    domain: "climate",
+    service: "set_hvac_mode",
+    params: {
+      hvac_mode: { type: "string" }
+    },
+    // Home Assistant 把温控模式放在 state 上，而不是属性里。
+    expected: (params) => ({ state: typeof params.hvac_mode === "string" ? params.hvac_mode : undefined })
+  },
+  "climate.set_swing_mode": {
+    domain: "climate",
+    service: "set_swing_mode",
+    params: {
+      swing_mode: { type: "string" }
+    },
+    expected: (params) => ({ attributes: { swing_mode: params.swing_mode } })
   }
 };
 
-export function actionDescriptor(action: string): { domain: string; service: string; expected: (params: Record<string, unknown>) => { state?: string; attribute?: [string, unknown] } } | null {
-  return ALLOWED_ACTIONS[action] ?? null;
+function validateParams(action: string, params: Record<string, unknown>): Record<string, unknown> {
+  const spec = ALLOWED_ACTIONS[action];
+  if (!spec) {
+    throw new Error(`不支持的动作：${action}`);
+  }
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    throw new Error("动作参数必须是对象");
+  }
+  const unknownKey = Object.keys(params).find((key) => !(key in spec.params));
+  if (unknownKey) {
+    throw new Error(`动作 ${action} 不支持参数 ${unknownKey}`);
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, rule] of Object.entries(spec.params)) {
+    const value = params[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (rule.type === "number") {
+      const numeric = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(numeric)) {
+        throw new Error(`参数 ${key} 必须是数值`);
+      }
+      if (rule.integer && !Number.isInteger(numeric)) {
+        throw new Error(`参数 ${key} 必须是整数`);
+      }
+      if (rule.min !== undefined && numeric < rule.min) {
+        throw new Error(`参数 ${key} 不能小于 ${rule.min}`);
+      }
+      if (rule.max !== undefined && numeric > rule.max) {
+        throw new Error(`参数 ${key} 不能大于 ${rule.max}`);
+      }
+      result[key] = numeric;
+      continue;
+    }
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text || text.length > 64) {
+      throw new Error(`参数 ${key} 必须是有效字符串`);
+    }
+    result[key] = text;
+  }
+  return result;
 }
+
+export function actionDescriptor(action: string): ActionDescriptor | null {
+  const spec = ALLOWED_ACTIONS[action];
+  return spec ? { domain: spec.domain, service: spec.service, expected: spec.expected } : null;
+}
+
 
 /** 当前允许下发的动作服务列表，供规则草稿等能力校验。 */
 export function supportedServices(): string[] {
@@ -54,10 +214,62 @@ export class HaClient {
   private seedMock(): void {
     const now = new Date().toISOString();
     const seeds: Entity[] = [
-      { id: "light.living", domain: "light", name: "客厅灯", area: "客厅", state: "off", attributes: {}, updatedAt: now },
-      { id: "fan.bedroom", domain: "fan", name: "卧室风扇", area: "卧室", state: "off", attributes: {}, updatedAt: now },
-      { id: "cover.window", domain: "cover", name: "客厅窗帘", area: "客厅", state: "closed", attributes: {}, updatedAt: now },
-      { id: "climate.hall", domain: "climate", name: "走廊温控", area: "走廊", state: "heat", attributes: { temperature: 20 }, updatedAt: now }
+      {
+        id: "light.living",
+        domain: "light",
+        name: "客厅灯",
+        area: "客厅",
+        state: "off",
+        attributes: {
+          friendly_name: "客厅灯",
+          supported_color_modes: ["brightness", "color_temp"],
+          brightness: 0,
+          color_mode: "color_temp",
+          color_temp_kelvin: 4000,
+          min_color_temp_kelvin: 2000,
+          max_color_temp_kelvin: 6500
+        },
+        updatedAt: now
+      },
+      {
+        id: "fan.bedroom",
+        domain: "fan",
+        name: "卧室风扇",
+        area: "卧室",
+        state: "off",
+        attributes: { friendly_name: "卧室风扇", percentage: 0, percentage_step: 25 },
+        updatedAt: now
+      },
+      {
+        id: "cover.window",
+        domain: "cover",
+        name: "客厅窗帘",
+        area: "客厅",
+        state: "closed",
+        attributes: { friendly_name: "客厅窗帘", current_position: 0 },
+        updatedAt: now
+      },
+      {
+        id: "climate.hall",
+        domain: "climate",
+        name: "走廊温控",
+        area: "走廊",
+        state: "heat",
+        attributes: {
+          friendly_name: "走廊温控",
+          temperature: 20,
+          current_temperature: 21.5,
+          min_temp: 7,
+          max_temp: 35,
+          target_temp_step: 0.5,
+          hvac_modes: ["off", "heat", "cool", "auto"],
+          fan_modes: ["auto", "low", "medium", "high"],
+          fan_mode: "auto",
+          swing_modes: ["off", "vertical", "horizontal", "both"],
+          swing_mode: "off"
+        },
+        updatedAt: now
+      }
     ];
     for (const entity of seeds) {
       this.mockStates.set(entity.id, entity);
@@ -106,17 +318,18 @@ export class HaClient {
     if (!entityId.startsWith(`${descriptor.domain}.`)) {
       throw new Error(`动作与目标设备域不匹配：${action} / ${entityId}`);
     }
+    const safeParams = validateParams(action, params);
     if (this.config.mode === "mock") {
       const current = this.mockStates.get(entityId);
       if (!current) {
         throw new Error(`模拟设备不存在：${entityId}`);
       }
-      const expected = descriptor.expected(params);
+      const expected = descriptor.expected(safeParams);
       const next: Entity = {
         ...current,
         state: expected.state ?? current.state,
-        attributes: expected.attribute
-          ? { ...current.attributes, [expected.attribute[0]]: expected.attribute[1] }
+        attributes: expected.attributes
+          ? { ...current.attributes, ...expected.attributes }
           : current.attributes,
         updatedAt: new Date().toISOString()
       };
@@ -132,7 +345,7 @@ export class HaClient {
           Authorization: `Bearer ${this.config.token}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify({ entity_id: entityId, ...params })
+        body: JSON.stringify({ entity_id: entityId, ...safeParams })
       }
     );
     if (!response.ok) {

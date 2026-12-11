@@ -1,19 +1,45 @@
 import { describe, expect, it } from "vitest";
 import { buildPlan3D, projectPoint } from "../src/plan-3d";
+import { buildLayoutWalls, pointOnWall, type LayoutOpening, type LayoutRoom } from "../../../packages/shared/src/index";
+
+const rooms: LayoutRoom[] = [
+  { id: "living", name: "客厅", x: 100, y: 100, width: 300, height: 200 },
+  { id: "bedroom", name: "卧室", x: 400, y: 100, width: 200, height: 200 }
+];
 
 const layout = {
   width: 1000,
   height: 700,
-  calibration: { metersPerPixel: 0.05 },
-  rooms: [
-    { id: "living", name: "客厅", x: 100, y: 120, width: 400, height: 300 },
-    { id: "bedroom", name: "卧室", x: 600, y: 80, width: 260, height: 220 }
-  ],
+  calibration: { metersPerPixel: 0.01 },
+  rooms,
   devices: [
     { entityId: "light.living", x: 220, y: 200 },
-    { entityId: "sensor.bedroom", x: 700, y: 160 }
-  ]
+    { entityId: "sensor.bedroom", x: 500, y: 160 }
+  ],
+  openings: [] as LayoutOpening[]
 };
+
+const sharedWall = buildLayoutWalls(rooms).walls.find((wall) => wall.kind === "shared");
+
+function opening(kind: "door" | "window", id: string): LayoutOpening {
+  const wall = sharedWall;
+  if (!wall) {
+    throw new Error("缺少共享墙");
+  }
+  return {
+    id,
+    kind,
+    wallId: wall.id,
+    anchor: pointOnWall(wall, 0.5),
+    t: 0.5,
+    widthM: kind === "door" ? 0.9 : 1.2,
+    heightM: kind === "door" ? 2.1 : 1.2,
+    sillM: kind === "door" ? 0 : 0.9,
+    hinge: "start",
+    swing: "in",
+    updatedAt: "2026-12-11T00:00:00.000Z"
+  };
+}
 
 describe("3D 户型几何", () => {
   it("轴测投影保持确定性，z 越高屏幕越靠上", () => {
@@ -24,41 +50,68 @@ describe("3D 户型几何", () => {
     expect(projectPoint(0, 0)).toEqual({ x: 0, y: 0 });
   });
 
-  it("房间挤出墙体与轮廓，设备悬浮在落点上方", () => {
+  it("共享墙只生成一次，面片按深度升序排列", () => {
     const scene = buildPlan3D(layout);
-    expect(scene.rooms).toHaveLength(2);
-    expect(scene.wallHeight).toBeGreaterThan(0);
-    expect(scene.deviceHeight).toBeGreaterThan(scene.wallHeight);
-    expect(scene.metersPerPixel).toBeCloseTo(0.05, 6);
-
-    for (const room of scene.rooms) {
-      expect(room.walls).toHaveLength(4);
-      for (const wall of room.walls) {
-        expect(wall.points.split(" ")).toHaveLength(4);
-      }
-      expect(room.floor.split(" ")).toHaveLength(4);
-      expect(room.outline.split(" ")).toHaveLength(4);
+    // 两个相邻矩形去重后 7 段墙，每段两个侧面 + 一个顶面。
+    const wallFaces = scene.faces.filter((face) => face.className.startsWith("room-3d-wall ") || face.className === "room-3d-wall-top");
+    expect(wallFaces).toHaveLength(7 * 3);
+    for (let index = 1; index < scene.faces.length; index += 1) {
+      expect(scene.faces[index].depth).toBeGreaterThanOrEqual(scene.faces[index - 1].depth - 1e-9);
     }
-
+    expect(scene.rooms).toHaveLength(2);
+    expect(scene.faces.filter((face) => face.className === "room-3d-floor")).toHaveLength(2);
+    expect(scene.wallHeight).toBeCloseTo(270, 6);
+    expect(scene.wallThickness).toBeCloseTo(12, 6);
     expect(scene.devices).toHaveLength(2);
     for (const device of scene.devices) {
       expect(device.tip.y).toBeLessThan(device.base.y);
-      expect(device.haloRadius).toBeGreaterThan(0);
+      expect(device.hitRadius).toBeGreaterThan(device.haloRadius);
     }
   });
 
-  it("按深度排序房间并计算标定后的面积", () => {
-    const scene = buildPlan3D(layout);
-    // 客厅 x+y 更小，先绘制；卧室更靠近观察者，后绘制并覆盖客厅。
-    expect(scene.rooms[0].id).toBe("living");
-    expect(scene.rooms[1].id).toBe("bedroom");
-    expect(scene.rooms.find((room) => room.id === "living")?.areaM2).toBeCloseTo(300, 5);
+  it("门窗在墙上切出洞口，门板与玻璃面单独成面", () => {
+    const scene = buildPlan3D({
+      ...layout,
+      openings: [opening("door", "door-1"), opening("window", "window-1")]
+    });
+    expect(scene.faces.some((face) => face.className === "opening-3d-door")).toBe(true);
+    expect(scene.faces.some((face) => face.className === "opening-3d-glass")).toBe(true);
+    expect(scene.faces.some((face) => face.className === "opening-3d-frame")).toBe(true);
+    // 窗台下方与过梁上方保留墙板。
+    expect(scene.faces.some((face) => face.className === "room-3d-wall-sill")).toBe(true);
+    expect(scene.faces.some((face) => face.className === "room-3d-wall-top")).toBe(true);
+    expect(scene.unattached).toHaveLength(0);
   });
 
-  it("未标定时面积为 null，viewBox 保持有限数值", () => {
-    const scene = buildPlan3D({ ...layout, calibration: null, scale: null });
+  it("未附着门窗进入警告与提示标记", () => {
+    const scene = buildPlan3D({
+      ...layout,
+      openings: [{ ...opening("door", "door-lost"), wallId: "wall-missing", anchor: { x: 900, y: 600 } }]
+    });
+    expect(scene.unattached).toHaveLength(1);
+    expect(scene.warnings.some((warning) => warning.includes("未附着"))).toBe(true);
+  });
+
+  it("房间重叠时输出警告而不是强行生成穿模墙体", () => {
+    const scene = buildPlan3D({
+      width: 1000,
+      height: 700,
+      rooms: [
+        { id: "a", name: "客厅", x: 100, y: 100, width: 300, height: 200 },
+        { id: "b", name: "卧室", x: 300, y: 150, width: 300, height: 200 }
+      ],
+      devices: []
+    });
+    expect(scene.overlaps).toHaveLength(1);
+    expect(scene.warnings.some((warning) => warning.includes("重叠"))).toBe(true);
+  });
+
+  it("未标定时回退到像素展示尺寸，面积与米制参数为 null", () => {
+    const scene = buildPlan3D({ ...layout, calibration: null, scale: null, wallHeightM: 2.8 });
     expect(scene.metersPerPixel).toBeNull();
     expect(scene.rooms.every((room) => room.areaM2 === null)).toBe(true);
+    expect(scene.wallHeight).toBeGreaterThanOrEqual(40);
+    expect(scene.wallHeight).toBeLessThanOrEqual(90);
     const values = scene.viewBox.split(" ").map(Number);
     expect(values).toHaveLength(4);
     expect(values.every((value) => Number.isFinite(value))).toBe(true);
@@ -66,20 +119,11 @@ describe("3D 户型几何", () => {
     expect(values[3]).toBeGreaterThan(0);
   });
 
-  it("矩形房间挤出 4 面墙，自由形状按顶点数挤出 N 面墙", () => {
-    const rectangleScene = buildPlan3D({
+  it("自由形状按全部顶点生成墙面", () => {
+    const scene = buildPlan3D({
       width: 1000,
       height: 700,
-      calibration: { metersPerPixel: 0.05 },
-      rooms: [{ id: "rect", name: "矩形", x: 100, y: 100, width: 200, height: 150 }],
-      devices: []
-    });
-    expect(rectangleScene.rooms[0].walls).toHaveLength(4);
-
-    const polygonScene = buildPlan3D({
-      width: 1000,
-      height: 700,
-      calibration: { metersPerPixel: 0.05 },
+      calibration: { metersPerPixel: 0.01 },
       rooms: [{
         id: "l",
         name: "L 形",
@@ -98,11 +142,8 @@ describe("3D 户型几何", () => {
       }],
       devices: []
     });
-    expect(polygonScene.rooms[0].walls).toHaveLength(6);
-    expect(polygonScene.rooms[0].areaM2).toBeCloseTo(60000 * 0.05 * 0.05, 5);
-    expect(polygonScene.rooms[0].floor.split(" ")).toHaveLength(6);
-    expect(polygonScene.rooms[0].outline.split(" ")).toHaveLength(6);
-    const values = polygonScene.viewBox.split(" ").map(Number);
-    expect(values.every((value) => Number.isFinite(value))).toBe(true);
+    const wallFaces = scene.faces.filter((face) => face.className.startsWith("room-3d-wall "));
+    expect(wallFaces).toHaveLength(6 * 2);
+    expect(scene.rooms[0].areaM2).toBeCloseTo(60000 * 0.01 * 0.01, 5);
   });
 });

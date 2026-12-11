@@ -13,7 +13,7 @@ import {
 } from "./layout-image.js";
 
 const BACKUP_FORMAT = "homepivot-backup";
-const BACKUP_FEATURES = ["polygon-rooms"] as const;
+const BACKUP_FEATURES = ["polygon-rooms", "openings"] as const;
 
 function badRequest(code: string, message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400, code });

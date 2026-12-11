@@ -79,6 +79,37 @@ export interface LayoutCalibration {
   updatedAt: string;
 }
 
+/** 布局数据格式：1 为矩形/多边形户型，2 起包含门窗洞口。 */
+export const LAYOUT_FORMAT_OPENINGS = 2;
+/** 布局能力标记：门窗洞口。旧前端保存时缺少该标记会被服务端拒绝，避免静默丢数据。 */
+export const LAYOUT_FEATURE_OPENINGS = "openings";
+export const DEFAULT_WALL_HEIGHT_M = 2.7;
+export const DEFAULT_WALL_THICKNESS_M = 0.12;
+/** 未标定时门窗换算使用的名义比例，保证 3D 仍能画出洞口。 */
+export const FALLBACK_METERS_PER_PIXEL = 0.02;
+
+export interface LayoutOpening {
+  id: string;
+  kind: "door" | "window";
+  /** 所属派生墙 ID；墙图变化后按 anchor 重新就近挂载。 */
+  wallId: string;
+  /** 门窗中心在画布上的绝对坐标，用于墙图变化后重新锚定。 */
+  anchor: LayoutPoint;
+  /** 沿墙归一化位置 0–1。 */
+  t: number;
+  /** 洞口宽度（米）。 */
+  widthM: number;
+  /** 洞口高度（米）。 */
+  heightM: number;
+  /** 窗台离地高度（米）；门为 0。 */
+  sillM: number;
+  /** 门的铰链侧（沿墙方向起点/终点）。 */
+  hinge?: "start" | "end";
+  /** 门的开向：向房间内或向房间外。 */
+  swing?: "in" | "out";
+  updatedAt: string;
+}
+
 export interface FloorLayout {
   id: string;
   name: string;
@@ -98,6 +129,16 @@ export interface FloorLayout {
   calibration: LayoutCalibration | null;
   rooms: LayoutRoom[];
   devices: LayoutDevice[];
+  /** 门窗洞口；缺省视为空数组。 */
+  openings?: LayoutOpening[];
+  /** 墙高（米）；缺省按短边推算。 */
+  wallHeightM?: number;
+  /** 墙厚（米）；缺省 0.12。 */
+  wallThicknessM?: number;
+  /** 布局数据格式版本；缺省按 1 处理。 */
+  layoutFormat?: number;
+  /** 客户端声明的布局能力；服务端保存时据此校验。 */
+  features?: string[];
   updatedAt: string;
 }
 
@@ -846,6 +887,321 @@ export function unionRoomsToPolygon(rooms: readonly LayoutRoom[]): LayoutPoint[]
     return unionRectanglesToPolygon(rooms);
   }
   return unionPolygonsToPolygon(rooms.map((room) => roomOutline(room)));
+}
+
+/** 派生墙段：由房间轮廓去重切分得到，不单独持久化。 */
+export interface LayoutWall {
+  id: string;
+  a: LayoutPoint;
+  b: LayoutPoint;
+  /** 覆盖该墙段的房间；多于一个即为共享墙。 */
+  roomIds: string[];
+  kind: "exterior" | "shared";
+  /** 单位法向量，指向第一个房间的外侧。 */
+  normal: LayoutPoint;
+  length: number;
+}
+
+export interface LayoutRoomOverlap {
+  roomIds: [string, string];
+  names: [string, string];
+}
+
+export interface LayoutWallGraph {
+  walls: LayoutWall[];
+  overlaps: LayoutRoomOverlap[];
+  warnings: string[];
+}
+
+const WALL_SNAP = 1;
+const WALL_INSIDE_MARGIN = 0.75;
+
+function snapWallPoint(point: LayoutPoint): LayoutPoint {
+  return { x: Math.round(point.x / WALL_SNAP) * WALL_SNAP, y: Math.round(point.y / WALL_SNAP) * WALL_SNAP };
+}
+
+function distanceToSegment(point: LayoutPoint, start: LayoutPoint, end: LayoutPoint): number {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared <= GEOMETRY_EPSILON) {
+    return Math.hypot(point.x - start.x, point.y - start.y);
+  }
+  const t = Math.min(1, Math.max(0, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
+  return Math.hypot(point.x - (start.x + dx * t), point.y - (start.y + dy * t));
+}
+
+/** 点是否严格位于房间内部（离轮廓至少 margin 像素），用于识别重叠区域。 */
+function strictlyInsideRoom(point: LayoutPoint, room: LayoutRoom, outline: readonly LayoutPoint[]): boolean {
+  if (!pointInRoom(point, room)) {
+    return false;
+  }
+  for (let index = 0; index < outline.length; index += 1) {
+    if (distanceToSegment(point, outline[index], outline[(index + 1) % outline.length]) <= WALL_INSIDE_MARGIN) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 从房间轮廓派生墙段图。
+ *
+ * 1. 收集每个房间的边，按两两求交/投影切分成原子线段；
+ * 2. 端点按 1 像素量化后去重，覆盖房间数 > 1 的是共享墙，否则是外墙；
+ * 3. 落在其他房间内部的线段（房间重叠）不生成墙，改为警告；
+ * 4. 返回墙段、重叠对与可展示的警告文案。
+ *
+ * 墙体是派生结果，`LayoutRoom` 始终是唯一几何数据源。
+ */
+export function buildLayoutWalls(rooms: readonly LayoutRoom[]): LayoutWallGraph {
+  const outlines = rooms
+    .map((room) => ({ room, points: roomOutline(room) }))
+    .filter((entry) => entry.points.length >= 3);
+
+  interface Segment {
+    roomId: string;
+    a: LayoutPoint;
+    b: LayoutPoint;
+    splits: number[];
+  }
+  const segments: Segment[] = [];
+  for (const entry of outlines) {
+    for (let index = 0; index < entry.points.length; index += 1) {
+      const a = entry.points[index];
+      const b = entry.points[(index + 1) % entry.points.length];
+      if (Math.hypot(b.x - a.x, b.y - a.y) <= GEOMETRY_EPSILON) {
+        continue;
+      }
+      segments.push({ roomId: entry.room.id, a, b, splits: [] });
+    }
+  }
+
+  for (let first = 0; first < segments.length; first += 1) {
+    for (let second = first + 1; second < segments.length; second += 1) {
+      const one = segments[first];
+      const two = segments[second];
+      if (one.roomId === two.roomId) {
+        continue;
+      }
+      const rx = one.b.x - one.a.x;
+      const ry = one.b.y - one.a.y;
+      const sx = two.b.x - two.a.x;
+      const sy = two.b.y - two.a.y;
+      const denominator = rx * sy - ry * sx;
+      const qpx = two.a.x - one.a.x;
+      const qpy = two.a.y - one.a.y;
+      if (Math.abs(denominator) > GEOMETRY_EPSILON) {
+        const t = (qpx * sy - qpy * sx) / denominator;
+        const u = (qpx * ry - qpy * rx) / denominator;
+        if (t >= -GEOMETRY_EPSILON && t <= 1 + GEOMETRY_EPSILON && u >= -GEOMETRY_EPSILON && u <= 1 + GEOMETRY_EPSILON) {
+          one.splits.push(Math.min(1, Math.max(0, t)));
+          two.splits.push(Math.min(1, Math.max(0, u)));
+        }
+      } else if (Math.abs(qpx * ry - qpy * rx) <= GEOMETRY_EPSILON) {
+        // 共线：把彼此端点投影到对方线段上，补齐 T 型接点。
+        for (const point of [two.a, two.b]) {
+          const t = projectParam(point, one.a, one.b);
+          if (t !== null && t >= -GEOMETRY_EPSILON && t <= 1 + GEOMETRY_EPSILON) {
+            one.splits.push(Math.min(1, Math.max(0, t)));
+          }
+        }
+        for (const point of [one.a, one.b]) {
+          const u = projectParam(point, two.a, two.b);
+          if (u !== null && u >= -GEOMETRY_EPSILON && u <= 1 + GEOMETRY_EPSILON) {
+            two.splits.push(Math.min(1, Math.max(0, u)));
+          }
+        }
+      }
+    }
+  }
+
+  interface Atomic {
+    a: LayoutPoint;
+    b: LayoutPoint;
+    roomIds: Set<string>;
+  }
+  const atomic = new Map<string, Atomic>();
+  for (const segment of segments) {
+    const values = [0, 1, ...segment.splits].sort((left, right) => left - right);
+    for (let index = 0; index + 1 < values.length; index += 1) {
+      if (values[index + 1] - values[index] <= GEOMETRY_EPSILON) {
+        continue;
+      }
+      const a = snapWallPoint(lerpPoint(segment.a, segment.b, values[index]));
+      const b = snapWallPoint(lerpPoint(segment.a, segment.b, values[index + 1]));
+      if (a.x === b.x && a.y === b.y) {
+        continue;
+      }
+      const aKey = `${a.x},${a.y}`;
+      const bKey = `${b.x},${b.y}`;
+      const key = aKey < bKey ? `${aKey}|${bKey}` : `${bKey}|${aKey}`;
+      let entry = atomic.get(key);
+      if (!entry) {
+        entry = { a, b, roomIds: new Set<string>() };
+        atomic.set(key, entry);
+      }
+      entry.roomIds.add(segment.roomId);
+    }
+  }
+
+  const overlaps: LayoutRoomOverlap[] = [];
+  for (let first = 0; first < outlines.length; first += 1) {
+    for (let second = first + 1; second < outlines.length; second += 1) {
+      const one = outlines[first];
+      const two = outlines[second];
+      const overlap = one.points.some((point) => strictlyInsideRoom(point, two.room, two.points))
+        || two.points.some((point) => strictlyInsideRoom(point, one.room, one.points));
+      if (overlap) {
+        overlaps.push({ roomIds: [one.room.id, two.room.id], names: [one.room.name, two.room.name] });
+      }
+    }
+  }
+
+  const walls: LayoutWall[] = [];
+  for (const entry of atomic.values()) {
+    const mid = { x: (entry.a.x + entry.b.x) / 2, y: (entry.a.y + entry.b.y) / 2 };
+    // 落在其他房间内部的边（房间重叠造成）不生成墙，避免重叠区域出现穿模墙体。
+    const hidden = outlines.some((candidate) => (
+      !entry.roomIds.has(candidate.room.id)
+      && strictlyInsideRoom(mid, candidate.room, candidate.points)
+    ));
+    if (hidden) {
+      continue;
+    }
+    const roomIds = [...entry.roomIds];
+    const host = outlines.find((candidate) => candidate.room.id === roomIds[0]);
+    const dx = entry.b.x - entry.a.x;
+    const dy = entry.b.y - entry.a.y;
+    const length = Math.hypot(dx, dy);
+    let nx = dy / length;
+    let ny = -dx / length;
+    if (host && pointInRoom({ x: mid.x + nx * 2, y: mid.y + ny * 2 }, host.room)) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const aKey = `${entry.a.x},${entry.a.y}`;
+    const bKey = `${entry.b.x},${entry.b.y}`;
+    const id = aKey < bKey ? `wall-${aKey}-${bKey}` : `wall-${bKey}-${aKey}`;
+    walls.push({
+      id,
+      a: entry.a,
+      b: entry.b,
+      roomIds,
+      kind: roomIds.length > 1 ? "shared" : "exterior",
+      normal: { x: nx, y: ny },
+      length
+    });
+  }
+  walls.sort((left, right) => (
+    (left.a.x + left.a.y) - (right.a.x + right.a.y) || left.id.localeCompare(right.id)
+  ));
+
+  const warnings = overlaps.map((overlap) => (
+    `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域不生成墙体，请调整房间边界`
+  ));
+
+  return { walls, overlaps, warnings };
+}
+
+/** 找出离目标点最近的墙段；用于 2D 挂墙添加与门窗重新附着。 */
+export function nearestLayoutWall(
+  walls: readonly LayoutWall[],
+  point: LayoutPoint,
+  tolerance = 20
+): { wall: LayoutWall; t: number; distance: number } | null {
+  let best: { wall: LayoutWall; t: number; distance: number } | null = null;
+  for (const wall of walls) {
+    const projected = projectParam(point, wall.a, wall.b);
+    const t = Math.min(1, Math.max(0, projected === null ? 0 : projected));
+    const anchor = pointOnWall(wall, t);
+    const distance = Math.hypot(point.x - anchor.x, point.y - anchor.y);
+    if (distance > tolerance) {
+      continue;
+    }
+    if (!best || distance < best.distance) {
+      best = { wall, t, distance };
+    }
+  }
+  return best;
+}
+
+/** 墙上归一化位置对应的画布坐标。 */
+export function pointOnWall(wall: Pick<LayoutWall, "a" | "b">, t: number): LayoutPoint {
+  const value = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0));
+  return {
+    x: wall.a.x + (wall.b.x - wall.a.x) * value,
+    y: wall.a.y + (wall.b.y - wall.a.y) * value
+  };
+}
+
+export interface ResolvedLayoutOpening {
+  opening: LayoutOpening;
+  wall: LayoutWall;
+  /** 洞口中心距墙起点的像素距离。 */
+  distance: number;
+  width: number;
+  height: number;
+  sill: number;
+}
+
+export interface ResolvedOpeningSet {
+  resolved: ResolvedLayoutOpening[];
+  unattached: LayoutOpening[];
+}
+
+/** 门窗像素尺寸：有标定按米换算，否则使用名义比例回退。 */
+export function openingPixelMetrics(
+  opening: Pick<LayoutOpening, "widthM" | "heightM" | "sillM">,
+  metersPerPixel: number | null | undefined
+): { width: number; height: number; sill: number } {
+  const mpp = typeof metersPerPixel === "number" && Number.isFinite(metersPerPixel) && metersPerPixel > 0
+    ? metersPerPixel
+    : FALLBACK_METERS_PER_PIXEL;
+  return {
+    width: Math.max(6, opening.widthM / mpp),
+    height: Math.max(6, opening.heightM / mpp),
+    sill: Math.max(0, opening.sillM / mpp)
+  };
+}
+
+/**
+ * 把持久化的门窗挂到派生墙图上：优先按 wallId 命中，找不到或已失效时按 anchor
+ * 就近重新附着；仍找不到的进入 unattached，由界面明确提示。
+ */
+export function resolveOpenings(
+  openings: readonly LayoutOpening[] | null | undefined,
+  walls: readonly LayoutWall[],
+  metersPerPixel?: number | null,
+  tolerance = 24
+): ResolvedOpeningSet {
+  const resolved: ResolvedLayoutOpening[] = [];
+  const unattached: LayoutOpening[] = [];
+  for (const opening of Array.isArray(openings) ? openings : []) {
+    let wall = walls.find((candidate) => candidate.id === opening.wallId) ?? null;
+    if (!wall) {
+      const nearest = nearestLayoutWall(walls, opening.anchor, tolerance);
+      wall = nearest?.wall ?? null;
+    }
+    if (!wall) {
+      unattached.push(opening);
+      continue;
+    }
+    const projected = projectParam(opening.anchor, wall.a, wall.b);
+    const t = Math.min(1, Math.max(0, projected === null ? opening.t : projected));
+    const distance = t * wall.length;
+    const metrics = openingPixelMetrics(opening, metersPerPixel);
+    const width = Math.min(metrics.width, Math.max(6, wall.length * 0.92));
+    resolved.push({
+      opening,
+      wall,
+      distance,
+      width,
+      height: metrics.height,
+      sill: metrics.sill
+    });
+  }
+  return { resolved, unattached };
 }
 
 export interface RuleCondition {

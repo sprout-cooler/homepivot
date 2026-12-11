@@ -82,6 +82,11 @@ function defaultLayout(): FloorLayout {
     calibration: null,
     rooms: [],
     devices: [],
+    openings: [],
+    wallHeightM: 2.7,
+    wallThicknessM: 0.12,
+    layoutFormat: 2,
+    features: ["openings"],
     updatedAt: new Date().toISOString()
   };
 }
@@ -94,7 +99,12 @@ function normalizeLayout(raw: FloorLayout): FloorLayout {
     imageX: Number.isFinite(raw.imageX) ? raw.imageX : 0,
     imageY: Number.isFinite(raw.imageY) ? raw.imageY : 0,
     imageScale: Number.isFinite(raw.imageScale) ? raw.imageScale : 1,
-    calibration: raw.calibration ?? null
+    calibration: raw.calibration ?? null,
+    openings: Array.isArray(raw.openings) ? raw.openings : [],
+    wallHeightM: Number.isFinite(raw.wallHeightM) ? raw.wallHeightM : 2.7,
+    wallThicknessM: Number.isFinite(raw.wallThicknessM) ? raw.wallThicknessM : 0.12,
+    layoutFormat: Number.isFinite(raw.layoutFormat) ? raw.layoutFormat : 1,
+    features: Array.isArray(raw.features) ? raw.features.filter((item): item is string => typeof item === "string") : []
   };
 }
 
@@ -439,7 +449,31 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
 
   app.put("/api/v1/layout", async (request) => {
     const user = requireAdmin(context, request);
-    const layout = validateLayout(body(request));
+    const payload = body(request);
+    const incomingFeatures = Array.isArray(payload.features)
+      ? payload.features.filter((item): item is string => typeof item === "string")
+      : [];
+    const storedRow = context.store.db.prepare("SELECT data FROM layouts WHERE id = 'main'").get() as { data: string } | undefined;
+    const stored = storedRow ? parseJson<FloorLayout | null>(storedRow.data, null) : null;
+    const storedOpenings = Array.isArray(stored?.openings) ? stored.openings.length : 0;
+    if (storedOpenings > 0 && !incomingFeatures.includes("openings")) {
+      // 旧前端不认识 openings，保存时会把门窗静默抹掉；这里直接拒绝，让用户先升级。
+      throw Object.assign(
+        new Error("当前客户端不支持门窗数据，保存会丢失已有门窗，请升级页面后重试"),
+        { statusCode: 409, code: "LAYOUT_FEATURES_MISSING" }
+      );
+    }
+    const layout = (() => {
+      try {
+        return validateLayout({
+          ...payload,
+          features: [...new Set([...incomingFeatures, "openings"])],
+          layoutFormat: Math.max(2, Number.isFinite(payload.layoutFormat) ? Number(payload.layoutFormat) : 0)
+        });
+      } catch (error) {
+        throw badRequest("INVALID_LAYOUT", error instanceof Error ? error.message : "布局数据无效");
+      }
+    })();
     // 底图修订号只由服务端上传接口产生，这里不信任客户端提交的任意图片引用。
     layout.image = readLayoutImageMeta(context)?.revision ?? null;
     context.store.db.prepare(`

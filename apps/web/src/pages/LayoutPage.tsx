@@ -3,17 +3,25 @@ import { api } from "../api";
 import { apiUrl } from "../runtime";
 import { Icon, PageHeader } from "../components/ui";
 import { Plan3D } from "../components/Plan3D";
+import { useLive } from "../live-context";
 import {
+  buildLayoutWalls,
   createLayoutCalibration,
+  nearestLayoutWall,
+  pointOnWall,
+  resolveOpenings,
   roomAreaSquareMeters,
   roomBounds,
   roomLabelPoint,
   roomOutline,
   unionRectanglesToPolygon,
   unionRoomsToPolygon,
+  type Entity,
   type LayoutCalibration,
+  type LayoutOpening,
   type LayoutPoint,
-  type LayoutRoom
+  type LayoutRoom,
+  type LayoutWall
 } from "../../../../packages/shared/src/index";
 import {
   closestPointOnPolygonEdge,
@@ -29,7 +37,6 @@ import {
 } from "../room-editor";
 import { detectEnclosedRegionGroups, mapPixelRegionToCanvas, rgbaToWallMask } from "../floorplan-detect";
 
-interface Entity { id: string; name: string }
 interface DevicePoint { entityId: string; x: number; y: number }
 interface Layout {
   id: string;
@@ -45,11 +52,17 @@ interface Layout {
   calibration: LayoutCalibration | null;
   rooms: LayoutRoom[];
   devices: DevicePoint[];
+  openings?: LayoutOpening[];
+  wallHeightM?: number;
+  wallThicknessM?: number;
+  layoutFormat?: number;
+  features?: string[];
   updatedAt: string;
 }
 
 type DragState =
   | { kind: "device"; entityId: string }
+  | { kind: "opening-move"; openingId: string; wallId: string }
   | { kind: "image"; startX: number; startY: number; originX: number; originY: number }
   | {
     kind: "room-move";
@@ -87,7 +100,12 @@ function withDefaults(layout: Layout): Layout {
     imageX: Number.isFinite(layout.imageX) ? layout.imageX : 0,
     imageY: Number.isFinite(layout.imageY) ? layout.imageY : 0,
     imageScale: Number.isFinite(layout.imageScale) ? layout.imageScale : 1,
-    calibration: layout.calibration ?? null
+    calibration: layout.calibration ?? null,
+    openings: Array.isArray(layout.openings) ? layout.openings : [],
+    wallHeightM: Number.isFinite(layout.wallHeightM) ? layout.wallHeightM : 2.7,
+    wallThicknessM: Number.isFinite(layout.wallThicknessM) ? layout.wallThicknessM : 0.12,
+    layoutFormat: Number.isFinite(layout.layoutFormat) ? layout.layoutFormat : 2,
+    features: Array.isArray(layout.features) ? layout.features : ["openings"]
   };
 }
 
@@ -163,22 +181,62 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
   const [selectedVertex, setSelectedVertex] = useState<{ roomId: string; index: number } | null>(null);
   const [detecting, setDetecting] = useState(false);
+  const [openingTool, setOpeningTool] = useState<"none" | "door" | "window">("none");
+  const [selectedOpeningId, setSelectedOpeningId] = useState<string | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const { client } = useLive();
 
   const load = useCallback(async () => {
     try {
       const [l, e] = await Promise.all([api<Layout>("/layout"), api<Entity[]>("/entities")]);
       setLayout(withDefaults(l));
       setEntities(e);
-      setSelected(e[0]?.id ?? "");
+      setSelected((current) => current || (e[0]?.id ?? ""));
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "读取失败");
     }
   }, []);
 
+  const reloadEntities = useCallback(async () => {
+    try {
+      setEntities(await api<Entity[]>("/entities"));
+    } catch {
+      // 实时通道重连后的补齐失败静默处理，下一次状态事件或手动刷新会再拉。
+    }
+  }, []);
+
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    return client.onEvent((event) => {
+      if (event.type === "entity") {
+        const incoming = event.entity as Entity | undefined;
+        if (incoming) {
+          setEntities((current) => current.map((item) => (item.id === incoming.id ? { ...item, ...incoming } : item)));
+        }
+        return;
+      }
+      if (event.type === "resync") {
+        void reloadEntities();
+      }
+    });
+  }, [client, reloadEntities]);
+
+  async function runCommand(
+    entityId: string,
+    action: string,
+    params: Record<string, unknown>
+  ): Promise<{ status: string; detail: string }> {
+    return api<{ status: string; detail: string }>("/commands", {
+      method: "POST",
+      body: JSON.stringify({ entityId, action, params })
+    });
+  }
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -188,16 +246,22 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       }
       if (event.key === "Escape") {
         setSelectedVertex(null);
+        setSelectedOpeningId(null);
+        setOpeningTool("none");
         return;
       }
       if ((event.key === "Delete" || event.key === "Backspace") && selectedVertex) {
         event.preventDefault();
         deleteSelectedVertex();
       }
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedOpeningId) {
+        event.preventDefault();
+        deleteSelectedOpening();
+      }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedVertex, layout, isAdmin]);
+  }, [selectedVertex, selectedOpeningId, layout, isAdmin]);
 
   function pointFromEvent(event: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current;
@@ -242,6 +306,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     event.stopPropagation();
     const additive = event.ctrlKey || event.metaKey || event.shiftKey;
+    setSelectedOpeningId(null);
     if (additive) {
       setSelectedVertex(null);
       setSelectedRoomIds((current) => current.includes(room.id)
@@ -383,12 +448,101 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setMessage("已删除顶点；保存布局后服务端会再次校验多边形");
   }
 
+  function deleteSelectedOpening() {
+    if (!layout || !isAdmin || !selectedOpeningId) {
+      return;
+    }
+    setLayout({ ...layout, openings: (layout.openings ?? []).filter((opening) => opening.id !== selectedOpeningId) });
+    setSelectedOpeningId(null);
+    setMessage("已删除门窗，保存布局后生效");
+  }
+
+  function addOpeningAt(wall: LayoutWall, t: number): void {
+    if (!layout || !isAdmin || openingTool === "none") {
+      return;
+    }
+    const kind = openingTool;
+    const clamped = Math.min(0.98, Math.max(0.02, t));
+    const opening: LayoutOpening = {
+      id: `opening-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      kind,
+      wallId: wall.id,
+      anchor: pointOnWall(wall, clamped),
+      t: clamped,
+      widthM: kind === "door" ? 0.9 : 1.2,
+      heightM: kind === "door" ? 2.1 : 1.2,
+      sillM: kind === "door" ? 0 : 0.9,
+      hinge: "start",
+      swing: "in",
+      updatedAt: new Date().toISOString()
+    };
+    setLayout({ ...layout, openings: [...(layout.openings ?? []), opening] });
+    setSelectedOpeningId(opening.id);
+    setMessage(kind === "door" ? "已添加门：沿墙拖动可调整位置，按 Delete 删除" : "已添加窗：沿墙拖动可调整位置，按 Delete 删除");
+  }
+
+  function onWallHitPointerDown(event: React.PointerEvent<SVGLineElement>) {
+    if (!layout || !isAdmin || openingTool === "none") {
+      return;
+    }
+    event.stopPropagation();
+    const point = pointFromEvent(event);
+    const nearest = nearestLayoutWall(buildLayoutWalls(layout.rooms).walls, point, 40);
+    if (!nearest) {
+      setMessage("请点在墙体附近添加门窗");
+      return;
+    }
+    addOpeningAt(nearest.wall, nearest.t);
+  }
+
+  function onOpeningPointerDown(
+    event: React.PointerEvent<SVGGElement>,
+    opening: LayoutOpening,
+    wall: LayoutWall
+  ) {
+    if (!isAdmin) {
+      return;
+    }
+    event.stopPropagation();
+    setSelectedOpeningId(opening.id);
+    setOpeningTool("none");
+    dragRef.current = { kind: "opening-move", openingId: opening.id, wallId: wall.id };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
     const drag = dragRef.current;
     if (!drag) {
       return;
     }
     const point = pointFromEvent(event);
+    if (drag.kind === "opening-move") {
+      if (!layout) {
+        return;
+      }
+      const walls = buildLayoutWalls(layout.rooms).walls;
+      const nearest = nearestLayoutWall(walls, point, 40);
+      const wall = nearest?.wall ?? walls.find((item) => item.id === drag.wallId) ?? null;
+      if (!wall) {
+        return;
+      }
+      const t = Math.min(0.98, Math.max(0.02, nearest?.t ?? 0.5));
+      setLayout((prev) => prev
+        ? {
+          ...prev,
+          openings: (prev.openings ?? []).map((opening) => opening.id === drag.openingId
+            ? {
+              ...opening,
+              wallId: wall.id,
+              t,
+              anchor: pointOnWall(wall, t),
+              updatedAt: new Date().toISOString()
+            }
+            : opening)
+        }
+        : prev);
+      return;
+    }
     if (drag.kind === "device") {
       setLayout((prev) => prev
         ? {
@@ -461,6 +615,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!calibrating) {
       setSelectedRoomIds([]);
       setSelectedVertex(null);
+      setSelectedOpeningId(null);
       return;
     }
     const point = pointFromEvent(event);
@@ -719,7 +874,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       return;
     }
     try {
-      const saved = await api<Layout>("/layout", { method: "PUT", body: JSON.stringify(layout) });
+      const payload = {
+        ...layout,
+        openings: layout.openings ?? [],
+        layoutFormat: 2,
+        features: [...new Set([...(layout.features ?? []), "openings"])]
+      };
+      const saved = await api<Layout>("/layout", { method: "PUT", body: JSON.stringify(payload) });
       setLayout(withDefaults(saved));
       setMessage("布局已保存");
     } catch (err) {
@@ -792,6 +953,15 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const mpp = metersPerPixel(layout);
   const selectedRooms = layout.rooms.filter((room) => selectedRoomIds.includes(room.id));
   const selectedRoom = selectedRooms.length === 1 ? selectedRooms[0] : null;
+  const wallGraph = buildLayoutWalls(layout.rooms);
+  const openingSet = resolveOpenings(layout.openings ?? [], wallGraph.walls, mpp);
+  const selectedOpening = (layout.openings ?? []).find((opening) => opening.id === selectedOpeningId) ?? null;
+  const openingWarnings = [
+    ...wallGraph.warnings,
+    ...(openingSet.unattached.length > 0
+      ? [`有 ${openingSet.unattached.length} 个门窗未附着到墙体，请拖动到墙边重新挂载`]
+      : [])
+  ];
 
   return (
     <div className="stack">
@@ -861,6 +1031,53 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <button className="btn ghost small" onClick={mergeSelectedRooms}>
                 <Icon name="layout" size={15} />
                 合并选中 ({selectedRooms.length})
+              </button>
+            )}
+            <span className="toolbar-sep" aria-hidden="true" />
+            <label className="inline-field">
+              <span>墙高</span>
+              <input
+                className="calibration-input"
+                type="number"
+                min="1.8"
+                max="4.5"
+                step="0.1"
+                value={layout.wallHeightM ?? 2.7}
+                onChange={(event) => setLayout({ ...layout, wallHeightM: Number(event.target.value) })}
+              />
+              <span>米</span>
+            </label>
+            <label className="inline-field">
+              <span>墙厚</span>
+              <input
+                className="calibration-input"
+                type="number"
+                min="0.04"
+                max="0.6"
+                step="0.02"
+                value={layout.wallThicknessM ?? 0.12}
+                onChange={(event) => setLayout({ ...layout, wallThicknessM: Number(event.target.value) })}
+              />
+              <span>米</span>
+            </label>
+            <span className="toolbar-sep" aria-hidden="true" />
+            <button
+              className={openingTool === "door" ? "btn ghost small active" : "btn ghost small"}
+              aria-pressed={openingTool === "door"}
+              onClick={() => setOpeningTool(openingTool === "door" ? "none" : "door")}
+            >
+              加门
+            </button>
+            <button
+              className={openingTool === "window" ? "btn ghost small active" : "btn ghost small"}
+              aria-pressed={openingTool === "window"}
+              onClick={() => setOpeningTool(openingTool === "window" ? "none" : "window")}
+            >
+              加窗
+            </button>
+            {selectedOpening && (
+              <button className="btn ghost small danger" onClick={deleteSelectedOpening}>
+                删除门窗
               </button>
             )}
             <span className="toolbar-sep" aria-hidden="true" />
@@ -984,11 +1201,12 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         <div className="plan-legend">
           <span><i className="legend-dot room" aria-hidden="true" />房间区域</span>
           <span><i className="legend-dot device" aria-hidden="true" />设备节点</span>
+          {viewMode === "2d" && <span><i className="legend-dot opening" aria-hidden="true" />门窗洞口</span>}
           {viewMode === "2d" && layout.image && <span><i className="legend-dot image" aria-hidden="true" />导入底图</span>}
           {viewMode === "2d" && layout.calibration && <span><i className="legend-dot calibration" aria-hidden="true" />比例标定</span>}
           <span className="muted">
             {viewMode === "3d"
-              ? "轴测视图：房间墙体挤出，设备节点悬浮在落点上方"
+              ? "轴测视图：共享墙自动去重，墙厚与门窗洞口按标定换算；单击设备开关，双击或长按打开调控面板"
               : layout.image && isAdmin
                 ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、双击边线加点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
@@ -1001,13 +1219,29 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             多选合并会按房间轮廓求并集，内部拼块不会保留；自由形状房间选中后拖动顶点改形状，双击边线加点，选中顶点按 Delete 或点「删除顶点」移除，拖动会自动吸附网格并与相邻顶点对齐。
           </p>
         )}
+        {viewMode === "2d" && isAdmin && (
+          <p className="plan-hint">
+            点「加门」或「加窗」后在墙体附近点击即可挂载，沿墙拖动可调整位置，拖到另一面墙会自动重新附着；门窗宽度、高度与窗台高度使用米制参数，按比例标定换算到画布。未附着的门窗会在画布与 3D 中明确提示。
+          </p>
+        )}
+        {openingWarnings.length > 0 && (
+          <div className="plan-warnings" role="status">
+            {openingWarnings.map((warning) => <p key={warning}>{warning}</p>)}
+          </div>
+        )}
         {viewMode === "2d" && layout.image && isAdmin && (
           <p className="plan-hint">
             自动识别只对深色线条围成的闭合空白区域做矩形近似：门洞断线、低对比扫描、拍照倾斜或家具遮挡都会影响结果，识别后请拖动、缩放或删除修正。
           </p>
         )}
         {viewMode === "3d" ? (
-          <Plan3D layout={layout} entities={entities} />
+          <Plan3D
+            layout={layout}
+            entities={entities}
+            isAdmin={isAdmin}
+            onCommand={runCommand}
+            onMessage={setMessage}
+          />
         ) : (
         <svg
           ref={svgRef}
@@ -1144,6 +1378,53 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <circle className="device-core" cx={device.x} cy={device.y} r="10" />
               <text className="device-label" x={device.x + 18} y={device.y + 5}>
                 {entities.find((entity) => entity.id === device.entityId)?.name ?? device.entityId}
+              </text>
+            </g>
+          ))}
+          {isAdmin && openingTool !== "none" && wallGraph.walls.map((wall) => (
+            <line
+              key={`hit-${wall.id}`}
+              className="wall-hit"
+              x1={wall.a.x}
+              y1={wall.a.y}
+              x2={wall.b.x}
+              y2={wall.b.y}
+              onPointerDown={onWallHitPointerDown}
+            />
+          ))}
+          {openingSet.resolved.map(({ opening, wall, distance, width }) => {
+            const half = Math.min(width, wall.length) / 2;
+            const startT = Math.max(0, distance - half) / wall.length;
+            const endT = Math.min(wall.length, distance + half) / wall.length;
+            const start = pointOnWall(wall, startT);
+            const end = pointOnWall(wall, endT);
+            const mid = pointOnWall(wall, (startT + endT) / 2);
+            return (
+              <g
+                key={opening.id}
+                className={`opening-pin ${opening.kind}${selectedOpeningId === opening.id ? " selected" : ""}`}
+                onPointerDown={(event) => onOpeningPointerDown(event, opening, wall)}
+              >
+                <line className="opening-mark" x1={start.x} y1={start.y} x2={end.x} y2={end.y} />
+                <circle className="opening-handle" cx={mid.x} cy={mid.y} r={9} />
+                <text className="opening-label" x={mid.x} y={mid.y - 14} textAnchor="middle">
+                  {opening.kind === "door" ? "门" : "窗"}
+                </text>
+              </g>
+            );
+          })}
+          {openingSet.unattached.map((opening) => (
+            <g
+              key={opening.id}
+              className={`opening-unattached${selectedOpeningId === opening.id ? " selected" : ""}`}
+              onPointerDown={(event) => {
+                event.stopPropagation();
+                setSelectedOpeningId(opening.id);
+              }}
+            >
+              <circle cx={opening.anchor.x} cy={opening.anchor.y} r={11} />
+              <text x={opening.anchor.x + 15} y={opening.anchor.y + 4}>
+                未挂载{opening.kind === "door" ? "门" : "窗"}
               </text>
             </g>
           ))}

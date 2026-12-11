@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, LayoutCalibration, LayoutPoint, LayoutRoom, RuleCondition } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, LayoutOpening, LayoutPoint, LayoutRoom, RuleCondition } from "@homepivot/shared";
 import {
   createLayoutCalibration,
   isSimplePolygon,
@@ -50,6 +50,17 @@ export function conditionMatches(entity: Entity | null, condition: RuleCondition
   }
 }
 
+function attributeMatches(actual: unknown, expected: unknown): boolean {
+  if (typeof expected === "number") {
+    const numeric = typeof actual === "number" ? actual : Number(actual);
+    return Number.isFinite(numeric) && Math.abs(numeric - expected) <= 0.05;
+  }
+  if (typeof expected === "boolean") {
+    return actual === expected;
+  }
+  return String(actual) === String(expected);
+}
+
 export function readBackMatches(entity: Entity, action: string, params: Record<string, unknown>): boolean {
   const descriptor = actionDescriptor(action);
   if (!descriptor) {
@@ -59,8 +70,12 @@ export function readBackMatches(entity: Entity, action: string, params: Record<s
   if (expected.state && entity.state !== expected.state) {
     return false;
   }
-  if (expected.attribute) {
-    return entity.attributes[expected.attribute[0]] === expected.attribute[1];
+  if (expected.attributes) {
+    for (const [key, value] of Object.entries(expected.attributes)) {
+      if (!attributeMatches(entity.attributes[key], value)) {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -93,6 +108,7 @@ export function validateCalibration(input: unknown): LayoutCalibration | null {
 }
 
 const MAX_ROOM_VERTICES = 256;
+const MAX_OPENINGS = 200;
 const BOUNDS_EPSILON = 1e-6;
 
 function ensureInsideCanvas(
@@ -207,6 +223,10 @@ export function validateLayout(input: unknown): FloorLayout {
   }
   const calibration = validateCalibration(value.calibration);
   const legacyScale = Number.isFinite(value.scale) && (value.scale as number) > 0 ? (value.scale as number) : null;
+  const openings = validateOpenings(value.openings);
+  const features = Array.isArray(value.features)
+    ? [...new Set(value.features.filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => item.trim().slice(0, 40)))].slice(0, 20)
+    : [];
   return {
     id: value.id ?? "main",
     name: value.name,
@@ -221,6 +241,75 @@ export function validateLayout(input: unknown): FloorLayout {
     calibration,
     rooms,
     devices,
+    openings,
+    wallHeightM: clampNumber(value.wallHeightM, 1.8, 4.5, 2.7),
+    wallThicknessM: clampNumber(value.wallThicknessM, 0.04, 0.6, 0.12),
+    layoutFormat: Number.isFinite(value.layoutFormat) ? Math.max(1, Math.min(99, Math.round(value.layoutFormat as number))) : 1,
+    features,
     updatedAt: new Date().toISOString()
   };
+}
+
+function validateOpenings(input: unknown): LayoutOpening[] {
+  if (input === undefined || input === null) {
+    return [];
+  }
+  if (!Array.isArray(input)) {
+    throw new Error("门窗数据必须是数组");
+  }
+  if (input.length > MAX_OPENINGS) {
+    throw new Error(`门窗数量不能超过 ${MAX_OPENINGS} 个`);
+  }
+  const seen = new Set<string>();
+  return input.map((item) => {
+    if (typeof item !== "object" || item === null) {
+      throw new Error("门窗数据无效");
+    }
+    const opening = item as Record<string, unknown>;
+    const id = typeof opening.id === "string" ? opening.id.trim() : "";
+    if (!id || id.length > 64) {
+      throw new Error("门窗缺少有效 ID");
+    }
+    if (seen.has(id)) {
+      throw new Error(`门窗 ID 重复：${id}`);
+    }
+    seen.add(id);
+    const kind = opening.kind === "door" || opening.kind === "window" ? opening.kind : null;
+    if (!kind) {
+      throw new Error("门窗类型只能是 door 或 window");
+    }
+    const wallId = typeof opening.wallId === "string" ? opening.wallId.trim().slice(0, 128) : "";
+    if (!wallId) {
+      throw new Error("门窗缺少所属墙体");
+    }
+    const anchor = opening.anchor as Partial<LayoutPoint> | undefined;
+    const anchorX = Number(anchor?.x);
+    const anchorY = Number(anchor?.y);
+    if (!Number.isFinite(anchorX) || !Number.isFinite(anchorY)) {
+      throw new Error("门窗定位点无效");
+    }
+    const t = clampNumber(opening.t, 0, 1, 0.5);
+    const widthM = kind === "door"
+      ? clampNumber(opening.widthM, 0.5, 3, 0.9)
+      : clampNumber(opening.widthM, 0.3, 6, 1.2);
+    const heightM = kind === "door"
+      ? clampNumber(opening.heightM, 1.6, 3, 2.1)
+      : clampNumber(opening.heightM, 0.3, 4, 1.2);
+    const sillM = kind === "door" ? 0 : clampNumber(opening.sillM, 0, 3, 0.9);
+    const hinge = kind === "door" && opening.hinge === "end" ? "end" : "start";
+    const swing = opening.swing === "out" ? "out" : "in";
+    return {
+      id,
+      kind,
+      wallId,
+      anchor: { x: anchorX, y: anchorY },
+      t,
+      widthM,
+      heightM,
+      sillM,
+      hinge,
+      swing,
+      updatedAt: typeof opening.updatedAt === "string" && opening.updatedAt ? opening.updatedAt : new Date().toISOString()
+    } satisfies LayoutOpening;
+  });
 }

@@ -1,15 +1,25 @@
 import {
+  DEFAULT_WALL_HEIGHT_M,
+  DEFAULT_WALL_THICKNESS_M,
+  buildLayoutWalls,
+  resolveOpenings,
   roomAreaSquareMeters,
   roomLabelPoint,
   roomOutline,
-  type LayoutRoom
+  type LayoutOpening,
+  type LayoutRoom,
+  type LayoutRoomOverlap,
+  type LayoutWall,
+  type ResolvedLayoutOpening
 } from "../../../packages/shared/src/index";
 
 /**
  * 2D 户型到 3D 轴测图的纯几何转换。
  *
- * 这里不引入 three.js 等运行时依赖：把房间轮廓挤出成墙、把设备落点抬到悬浮高度，
- * 再用正交轴测投影成 SVG 多边形。配色与光照交给 CSS 变量，随亮/暗主题自动切换。
+ * 这里不引入 three.js 等运行时依赖：先由房间轮廓派生去重墙图（共享墙只生成一次），
+ * 再按墙厚挤出墙板、按门窗洞口切分墙板，最后用正交轴测投影成 SVG 多边形。
+ * 所有面片进入同一个按深度排序的列表，避免房间/墙体互相穿插。
+ * 配色与光照交给 CSS 变量，随亮/暗主题自动切换。
  */
 
 export interface Plan3DDeviceInput {
@@ -23,6 +33,9 @@ export interface Plan3DLayoutInput {
   height: number;
   rooms: LayoutRoom[];
   devices: Plan3DDeviceInput[];
+  openings?: LayoutOpening[] | null;
+  wallHeightM?: number | null;
+  wallThicknessM?: number | null;
   calibration?: { metersPerPixel: number } | null;
   scale?: number | null;
 }
@@ -33,17 +46,17 @@ export interface Plan3DPoint {
 }
 
 export interface Plan3DFace {
+  id: string;
   points: string;
   className: string;
+  /** 画家算法排序键：越小越远，先绘制。 */
+  depth: number;
 }
 
 export interface Plan3DRoom {
   id: string;
   name: string;
   areaM2: number | null;
-  floor: string;
-  walls: Plan3DFace[];
-  outline: string;
   label: Plan3DPoint;
 }
 
@@ -52,16 +65,30 @@ export interface Plan3DDevice {
   base: Plan3DPoint;
   tip: Plan3DPoint;
   haloRadius: number;
+  /** 独立大命中区半径，触屏也容易点中。 */
+  hitRadius: number;
   label: Plan3DPoint;
+  depth: number;
+}
+
+export interface Plan3DUnattachedOpening {
+  id: string;
+  kind: "door" | "window";
+  point: Plan3DPoint;
 }
 
 export interface Plan3DScene {
   viewBox: string;
+  faces: Plan3DFace[];
   rooms: Plan3DRoom[];
   devices: Plan3DDevice[];
+  unattached: Plan3DUnattachedOpening[];
+  warnings: string[];
   wallHeight: number;
+  wallThickness: number;
   deviceHeight: number;
   metersPerPixel: number | null;
+  overlaps: LayoutRoomOverlap[];
 }
 
 const COS30 = Math.sqrt(3) / 2;
@@ -78,7 +105,7 @@ function pointsString(points: Plan3DPoint[]): string {
   return points.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ");
 }
 
-/** 按边的走向复用四类墙面配色；多边形每条边都会生成一面墙。 */
+/** 按面朝向复用四类墙面配色，保证同一房间的墙体有明暗层次。 */
 function wallClassName(dx: number, dy: number): string {
   if (Math.abs(dx) >= Math.abs(dy)) {
     return dx >= 0 ? "room-3d-wall-north" : "room-3d-wall-south";
@@ -91,95 +118,317 @@ function metersPerPixel(layout: Plan3DLayoutInput): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function sceneBounds(layout: Plan3DLayoutInput, wallHeight: number, deviceHeight: number): {
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+interface Bounds {
   minX: number;
   minY: number;
   maxX: number;
   maxY: number;
-} {
-  const xs: number[] = [];
-  const ys: number[] = [];
-  const track = (point: Plan3DPoint): void => {
-    xs.push(point.x);
-    ys.push(point.y);
-  };
-  track(projectPoint(0, 0, 0));
-  track(projectPoint(layout.width, 0, wallHeight));
-  track(projectPoint(0, layout.height, wallHeight));
-  track(projectPoint(layout.width, layout.height, 0));
-  for (const room of layout.rooms) {
-    // 自由形状必须遍历全部顶点，不能只看外接框四角。
-    for (const point of roomOutline(room)) {
-      track(projectPoint(point.x, point.y, 0));
-      track(projectPoint(point.x, point.y, wallHeight));
-    }
-  }
-  for (const device of layout.devices) {
-    track(projectPoint(device.x, device.y, deviceHeight));
-  }
+}
+
+function trackPoint(bounds: Bounds, point: Plan3DPoint): void {
+  bounds.minX = Math.min(bounds.minX, point.x);
+  bounds.minY = Math.min(bounds.minY, point.y);
+  bounds.maxX = Math.max(bounds.maxX, point.x);
+  bounds.maxY = Math.max(bounds.maxY, point.y);
+}
+
+interface LocalPoint {
+  u: number;
+  offset: number;
+}
+
+function wallLocalToPlan(wall: LayoutWall, point: LocalPoint): Plan3DPoint {
+  const dx = wall.b.x - wall.a.x;
+  const dy = wall.b.y - wall.a.y;
+  const length = wall.length || 1;
   return {
-    minX: Math.min(...xs),
-    minY: Math.min(...ys),
-    maxX: Math.max(...xs),
-    maxY: Math.max(...ys)
+    x: wall.a.x + (dx / length) * point.u + wall.normal.x * point.offset,
+    y: wall.a.y + (dy / length) * point.u + wall.normal.y * point.offset
   };
+}
+
+function planDepth(points: Plan3DPoint[]): number {
+  return points.reduce((max, point) => Math.max(max, point.x + point.y), Number.NEGATIVE_INFINITY);
+}
+
+interface ScenePoint extends Plan3DPoint {
+  z: number;
+}
+
+function quadrilateral(a: ScenePoint, b: ScenePoint, c: ScenePoint, d: ScenePoint): string {
+  return pointsString([a, b, c, d].map((point) => projectPoint(point.x, point.y, point.z)));
+}
+
+interface WallPanel {
+  u0: number;
+  u1: number;
+  z0: number;
+  z1: number;
+}
+
+/**
+ * 把一面墙按洞口切分成若干矩形墙板：洞口左右保留整高墙板，
+ * 洞口上方保留过梁、下方保留窗台。洞口超出墙长的部分会被裁剪。
+ */
+function wallPanels(length: number, openings: ResolvedLayoutOpening[], wallHeight: number): WallPanel[] {
+  const sorted = [...openings]
+    .map((opening) => {
+      const half = opening.width / 2;
+      const center = clamp(opening.distance, half, Math.max(half, length - half));
+      const sill = clamp(opening.sill, 0, wallHeight);
+      const head = clamp(opening.sill + opening.height, sill + 6, wallHeight);
+      return { u0: clamp(center - half, 0, length), u1: clamp(center + half, 0, length), sill, head };
+    })
+    .filter((opening) => opening.u1 - opening.u0 > 1)
+    .sort((left, right) => left.u0 - right.u0);
+
+  const panels: WallPanel[] = [];
+  let cursor = 0;
+  for (const opening of sorted) {
+    const u0 = Math.max(opening.u0, cursor);
+    if (u0 > cursor + 0.5) {
+      panels.push({ u0: cursor, u1: u0, z0: 0, z1: wallHeight });
+    }
+    if (opening.sill > 0.5) {
+      panels.push({ u0, u1: opening.u1, z0: 0, z1: opening.sill });
+    }
+    if (wallHeight - opening.head > 0.5) {
+      panels.push({ u0, u1: opening.u1, z0: opening.head, z1: wallHeight });
+    }
+    cursor = Math.max(cursor, opening.u1);
+  }
+  if (length - cursor > 0.5) {
+    panels.push({ u0: cursor, u1: length, z0: 0, z1: wallHeight });
+  }
+  return panels;
+}
+
+function wallFaces(
+  wall: LayoutWall,
+  panels: WallPanel[],
+  thickness: number,
+  wallHeight: number
+): Plan3DFace[] {
+  const half = thickness / 2;
+  const faces: Plan3DFace[] = [];
+  panels.forEach((panel, index) => {
+    const corners = [
+      wallLocalToPlan(wall, { u: panel.u0, offset: -half }),
+      wallLocalToPlan(wall, { u: panel.u1, offset: -half }),
+      wallLocalToPlan(wall, { u: panel.u1, offset: half }),
+      wallLocalToPlan(wall, { u: panel.u0, offset: half })
+    ];
+    const bottom = corners.map((corner) => ({ ...corner, z: panel.z0 } as ScenePoint));
+    const top = corners.map((corner) => ({ ...corner, z: panel.z1 } as ScenePoint));
+    const depth = planDepth(corners);
+    const shared = wall.kind === "shared" ? " room-3d-wall-shared" : "";
+    const sideA = wallClassName(-wall.normal.x, -wall.normal.y);
+    const sideB = wallClassName(wall.normal.x, wall.normal.y);
+    const base = `${wall.id}-p${index}`;
+
+    faces.push({
+      id: `${base}-a`,
+      points: quadrilateral(bottom[0], bottom[1], top[1], top[0]),
+      className: `room-3d-wall ${sideA}${shared}`,
+      depth
+    });
+    faces.push({
+      id: `${base}-b`,
+      points: quadrilateral(bottom[3], bottom[2], top[2], top[3]),
+      className: `room-3d-wall ${sideB}${shared}`,
+      depth: depth + 0.001
+    });
+    if (panel.z1 >= wallHeight - 0.5) {
+      faces.push({
+        id: `${base}-top`,
+        points: quadrilateral(top[0], top[1], top[2], top[3]),
+        className: "room-3d-wall-top",
+        depth: depth + 0.002
+      });
+    }
+    if (panel.z0 > 0.5) {
+      faces.push({
+        id: `${base}-sill`,
+        points: quadrilateral(bottom[0], bottom[3], bottom[2], bottom[1]),
+        className: "room-3d-wall-sill",
+        depth
+      });
+    }
+  });
+  return faces;
+}
+
+function openingFaces(
+  opening: ResolvedLayoutOpening,
+  wall: LayoutWall,
+  wallHeight: number
+): Plan3DFace[] {
+  const half = opening.width / 2;
+  const center = clamp(opening.distance, half, Math.max(half, wall.length - half));
+  const sill = clamp(opening.sill, 0, wallHeight);
+  const head = clamp(opening.sill + opening.height, sill + 6, wallHeight);
+  const left = wallLocalToPlan(wall, { u: center - half, offset: 0 });
+  const right = wallLocalToPlan(wall, { u: center + half, offset: 0 });
+  const depth = Math.max(left.x + left.y, right.x + right.y) + 0.004;
+  const bottomLeft: ScenePoint = { ...left, z: sill };
+  const bottomRight: ScenePoint = { ...right, z: sill };
+  const topRight: ScenePoint = { ...right, z: head };
+  const topLeft: ScenePoint = { ...left, z: head };
+  if (opening.opening.kind === "door") {
+    return [{
+      id: `${opening.opening.id}-leaf`,
+      points: quadrilateral(bottomLeft, bottomRight, topRight, topLeft),
+      className: "opening-3d-door",
+      depth
+    }];
+  }
+  return [
+    {
+      id: `${opening.opening.id}-glass`,
+      points: quadrilateral(bottomLeft, bottomRight, topRight, topLeft),
+      className: "opening-3d-glass",
+      depth
+    },
+    {
+      id: `${opening.opening.id}-frame`,
+      points: quadrilateral(bottomLeft, bottomRight, topRight, topLeft),
+      className: "opening-3d-frame",
+      depth: depth + 0.001
+    }
+  ];
+}
+
+function sortFaces(faces: Plan3DFace[]): Plan3DFace[] {
+  return faces.sort((left, right) => left.depth - right.depth || left.id.localeCompare(right.id));
 }
 
 export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
   const width = Number.isFinite(layout.width) && layout.width > 0 ? layout.width : 1000;
   const height = Number.isFinite(layout.height) && layout.height > 0 ? layout.height : 700;
   const shortSide = Math.min(width, height);
-  const wallHeight = Math.max(40, Math.min(90, shortSide * 0.1));
-  const deviceHeight = wallHeight + Math.max(30, shortSide * 0.06);
   const mpp = metersPerPixel(layout);
 
-  // 深度越小（x+y 越小）在屏幕上越靠上，先画远处，保证近处房间覆盖远处。
-  const roomDepth = (room: LayoutRoom): number => {
-    const points = roomOutline(room);
-    return points.length === 0 ? room.x + room.y : Math.max(...points.map((point) => point.x + point.y));
-  };
-  const sortedRooms = [...layout.rooms].sort((a, b) => roomDepth(a) - roomDepth(b));
+  const wallHeightM = Number.isFinite(layout.wallHeightM) && (layout.wallHeightM as number) > 0
+    ? (layout.wallHeightM as number)
+    : DEFAULT_WALL_HEIGHT_M;
+  const wallThicknessM = Number.isFinite(layout.wallThicknessM) && (layout.wallThicknessM as number) > 0
+    ? (layout.wallThicknessM as number)
+    : DEFAULT_WALL_THICKNESS_M;
+  // 已标定时按米换算；未标定回退到按画布短边推算的展示尺寸。
+  const wallHeight = mpp
+    ? clamp(wallHeightM / mpp, 24, shortSide * 0.45)
+    : clamp(shortSide * 0.1, 40, 90);
+  const wallThickness = mpp
+    ? clamp(wallThicknessM / mpp, 2, 24)
+    : Math.max(4, shortSide * 0.008);
+  const deviceHeight = wallHeight + Math.max(30, shortSide * 0.06);
 
-  const rooms: Plan3DRoom[] = sortedRooms.map((room) => {
+  const graph = buildLayoutWalls(layout.rooms);
+  const { resolved, unattached } = resolveOpenings(layout.openings, graph.walls, mpp);
+  const openingsByWall = new Map<string, ResolvedLayoutOpening[]>();
+  for (const opening of resolved) {
+    const list = openingsByWall.get(opening.wall.id);
+    if (list) {
+      list.push(opening);
+    } else {
+      openingsByWall.set(opening.wall.id, [opening]);
+    }
+  }
+
+  const bounds: Bounds = {
+    minX: Number.POSITIVE_INFINITY,
+    minY: Number.POSITIVE_INFINITY,
+    maxX: Number.NEGATIVE_INFINITY,
+    maxY: Number.NEGATIVE_INFINITY
+  };
+
+  const faces: Plan3DFace[] = [];
+
+  const rooms: Plan3DRoom[] = layout.rooms.map((room) => {
     const corners = roomOutline(room);
-    const floorPoints = corners.map((corner) => projectPoint(corner.x, corner.y, 0));
-    const topPoints = corners.map((corner) => projectPoint(corner.x, corner.y, wallHeight));
-    const walls: Plan3DFace[] = corners.map((corner, index) => {
-      const next = (index + 1) % corners.length;
-      const following = corners[next];
-      return {
-        points: pointsString([floorPoints[index], floorPoints[next], topPoints[next], topPoints[index]]),
-        className: wallClassName(following.x - corner.x, following.y - corner.y)
-      };
+    const floor = corners.map((corner) => projectPoint(corner.x, corner.y, 0));
+    for (const point of floor) {
+      trackPoint(bounds, point);
+    }
+    const rim = corners.map((corner) => projectPoint(corner.x, corner.y, wallHeight));
+    for (const point of rim) {
+      trackPoint(bounds, point);
+    }
+    const depth = planDepth(corners);
+    faces.push({
+      id: `${room.id}-floor`,
+      points: pointsString(floor),
+      className: "room-3d-floor",
+      depth
+    });
+    faces.push({
+      id: `${room.id}-rim`,
+      points: pointsString(rim),
+      className: "room-3d-outline",
+      depth: depth + 0.003
     });
     const label = roomLabelPoint(room);
-    const center = projectPoint(label.x, label.y, wallHeight * 0.55);
     return {
       id: room.id,
       name: room.name,
       areaM2: roomAreaSquareMeters(room, mpp),
-      floor: pointsString(floorPoints),
-      walls,
-      outline: pointsString(topPoints),
-      label: center
+      label: projectPoint(label.x, label.y, wallHeight * 0.55)
     };
   });
 
+  for (const wall of graph.walls) {
+    const wallOpenings = openingsByWall.get(wall.id) ?? [];
+    const panels = wallPanels(wall.length, wallOpenings, wallHeight);
+    for (const face of wallFaces(wall, panels, wallThickness, wallHeight)) {
+      faces.push(face);
+    }
+    for (const opening of wallOpenings) {
+      for (const face of openingFaces(opening, wall, wallHeight)) {
+        faces.push(face);
+      }
+    }
+    for (const corner of [wall.a, wall.b]) {
+      trackPoint(bounds, projectPoint(corner.x, corner.y, wallHeight));
+      trackPoint(bounds, projectPoint(corner.x, corner.y, 0));
+    }
+  }
+
+  sortFaces(faces);
+
   const devices: Plan3DDevice[] = [...layout.devices]
-    .sort((a, b) => (a.x + a.y) - (b.x + b.y))
+    .sort((left, right) => (left.x + left.y) - (right.x + right.y))
     .map((device) => {
       const base = projectPoint(device.x, device.y, 0);
       const tip = projectPoint(device.x, device.y, deviceHeight);
+      trackPoint(bounds, base);
+      trackPoint(bounds, tip);
+      trackPoint(bounds, { x: tip.x + shortSide * 0.12, y: tip.y + 12 });
       return {
         entityId: device.entityId,
         base,
         tip,
-        haloRadius: Math.max(9, shortSide * 0.016),
-        label: { x: tip.x + 16, y: tip.y + 4 }
+        haloRadius: Math.max(10, shortSide * 0.018),
+        hitRadius: Math.max(26, shortSide * 0.042),
+        label: { x: tip.x + 16, y: tip.y + 4 },
+        depth: device.x + device.y
       };
     });
 
-  const bounds = sceneBounds({ ...layout, width, height }, wallHeight, deviceHeight);
+  const unattachedOpenings: Plan3DUnattachedOpening[] = unattached.map((opening) => ({
+    id: opening.id,
+    kind: opening.kind,
+    point: projectPoint(opening.anchor.x, opening.anchor.y, wallHeight * 0.5)
+  }));
+
+  trackPoint(bounds, projectPoint(0, 0, 0));
+  trackPoint(bounds, projectPoint(width, 0, wallHeight));
+  trackPoint(bounds, projectPoint(0, height, wallHeight));
+  trackPoint(bounds, projectPoint(width, height, 0));
+
   const padding = Math.max(40, shortSide * 0.08);
   const viewBox = [
     (bounds.minX - padding).toFixed(1),
@@ -188,5 +437,22 @@ export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
     (bounds.maxY - bounds.minY + padding * 2).toFixed(1)
   ].join(" ");
 
-  return { viewBox, rooms, devices, wallHeight, deviceHeight, metersPerPixel: mpp };
+  const warnings = [...graph.warnings];
+  if (unattached.length > 0) {
+    warnings.push(`有 ${unattached.length} 个门窗未附着到墙体，请在 2D 中拖动到墙边重新挂载`);
+  }
+
+  return {
+    viewBox,
+    faces,
+    rooms,
+    devices,
+    unattached: unattachedOpenings,
+    warnings,
+    wallHeight,
+    wallThickness,
+    deviceHeight,
+    metersPerPixel: mpp,
+    overlaps: graph.overlaps
+  };
 }
