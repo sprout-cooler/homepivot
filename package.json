@@ -1,6 +1,6 @@
 {
   "name": "homepivot",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -13,6 +13,7 @@
     "build": "npm run build -w @homepivot/web && npm run typecheck",
     "typecheck": "tsc -p apps/api/tsconfig.json --noEmit && tsc -p apps/web/tsconfig.json --noEmit",
     "test": "node scripts/run-tests.mjs",
+    "test:fnos-upgrade": "node scripts/test-fnos-upgrade.mjs",
     "test:watch": "vitest",
     "smoke:ws": "tsx scripts/smoke-ws.ts",
     "gate": "node scripts/check-package.mjs",

@@ -2,16 +2,44 @@
 set -u
 
 # fnOS 升级回调：拉取新版本镜像并用同一 compose 定义重建容器。
+#
+# 版本号来源（按优先级）：
+#   1. TRIM_APPVER          fnOS 官方注入的新版本号（来自新包 manifest）
+#   2. manifest             /var/apps/<app>/manifest、包根、target/../manifest 等候选路径
+#   3. upgrade_init 状态文件 兜底，防止 callback 环境缺少 TRIM_APPVER 且 manifest 不可读
+#   4. APP_VERSION          兼容本项目早期脚本
+#   5. compose 镜像默认 tag   新包已解压到 target，可作为最后兜底
+#   6. target/package.json   runtime 包版本
+#
 # 数据目录位于 ${TRIM_PKGVAR}/homepivot，由 fnOS 跨版本保留；
 # 本脚本只会删除同名容器（docker rm -f），绝不删除或清空 TRIM_PKGVAR 下的数据。
 
+APP_NAME="${TRIM_APPNAME:-homepivot}"
 CONTAINER_NAME="homepivot-api"
-APP_DIR="${TRIM_APPDEST:-/var/apps/homepivot}"
-VAR_DIR="${TRIM_PKGVAR:-/var/apps/homepivot/var}"
+APP_DIR="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 DATA_DIR="${VAR_DIR}/homepivot"
 LOG_FILE="${TRIM_TEMP_LOGFILE:-/tmp/homepivot-upgrade.log}"
+STATE_FILE="${VAR_DIR}/upgrade.env"
 IMAGE_NAME="kwink/homepivot"
+PKG_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd || echo "/var/apps/${APP_NAME}")"
 COMPOSE_FILE="${APP_DIR}/docker/docker-compose.yaml"
+
+# 生命周期脚本可能由包用户运行，PATH 不一定包含 fnOS 的 Docker CLI。
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+export PATH
+DOCKER="${DOCKER:-}"
+if [ -z "$DOCKER" ]; then
+  DOCKER="$(command -v docker 2>/dev/null || true)"
+fi
+if [ -z "$DOCKER" ]; then
+  for candidate in /usr/bin/docker /usr/local/bin/docker /snap/bin/docker; do
+    if [ -x "$candidate" ]; then
+      DOCKER="$candidate"
+      break
+    fi
+  done
+fi
 
 log() {
   echo "[homepivot][upgrade] $*" >> "$LOG_FILE" 2>/dev/null || true
@@ -23,33 +51,114 @@ fail() {
   exit 1
 }
 
-mkdir -p "$DATA_DIR" || fail "无法创建数据目录 $DATA_DIR"
+state_value() {
+  [ -f "$STATE_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1 | tr -d '\r'
+}
 
-VERSION="${APP_VERSION:-}"
-if [ -z "$VERSION" ] && [ -f "$APP_DIR/manifest" ]; then
-  VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*//p' "$APP_DIR/manifest" | head -n 1 | tr -d '\r')"
+manifest_version() {
+  [ -n "${1:-}" ] && [ -f "$1" ] || return 0
+  sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*//p' "$1" | head -n 1 | tr -d '[:space:]\r'
+}
+
+compose_version() {
+  [ -f "$COMPOSE_FILE" ] || return 0
+  sed -n 's/.*kwink\/homepivot:\${[A-Za-z_][A-Za-z0-9_]*:-\([^}]*\)}.*/\1/p' "$COMPOSE_FILE" | head -n 1 | tr -d '[:space:]\r'
+}
+
+package_version() {
+  [ -f "${APP_DIR}/package.json" ] || return 0
+  sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${APP_DIR}/package.json" | head -n 1 | tr -d '[:space:]\r'
+}
+
+MANIFEST_CANDIDATES=(
+  "${PKG_ROOT}/manifest"
+  "/var/apps/${APP_NAME}/manifest"
+  "${APP_DIR}/manifest"
+  "${APP_DIR}/../manifest"
+  "./manifest"
+  "../manifest"
+)
+
+log "执行上下文：cwd=$(pwd 2>/dev/null || echo '?') script=$0"
+log "路径：TRIM_APPDEST=${TRIM_APPDEST:-<unset>} TRIM_PKGVAR=${TRIM_PKGVAR:-<unset>} PKG_ROOT=${PKG_ROOT}"
+log "版本环境：TRIM_APPVER=${TRIM_APPVER:-<unset>} TRIM_OLD_APPVER=${TRIM_OLD_APPVER:-<unset>} APP_VERSION=${APP_VERSION:-<unset>}"
+
+VERSION=""
+VERSION_SOURCE=""
+
+if [ -n "${TRIM_APPVER:-}" ]; then
+  VERSION="$TRIM_APPVER"
+  VERSION_SOURCE="TRIM_APPVER"
 fi
-[ -n "$VERSION" ] || fail "无法从 manifest 或 APP_VERSION 确定新版本号"
 
-[ -d "$DATA_DIR" ] || fail "数据目录不存在：$DATA_DIR"
-[ -f "$COMPOSE_FILE" ] || fail "缺少 compose 文件：$COMPOSE_FILE"
+if [ -z "$VERSION" ]; then
+  for candidate in "${MANIFEST_CANDIDATES[@]}"; do
+    VERSION="$(manifest_version "$candidate")"
+    if [ -n "$VERSION" ]; then
+      VERSION_SOURCE="manifest:${candidate}"
+      break
+    fi
+  done
+fi
 
-log "开始升级到 ${VERSION}；数据目录 ${DATA_DIR} 保持不动"
+if [ -z "$VERSION" ]; then
+  VERSION="$(state_value TRIM_APPVER)"
+  [ -n "$VERSION" ] && VERSION_SOURCE="upgrade_init 状态文件"
+fi
+
+if [ -z "$VERSION" ] && [ -n "${APP_VERSION:-}" ]; then
+  VERSION="$APP_VERSION"
+  VERSION_SOURCE="APP_VERSION"
+fi
+
+if [ -z "$VERSION" ]; then
+  VERSION="$(compose_version)"
+  [ -n "$VERSION" ] && VERSION_SOURCE="compose:${COMPOSE_FILE}"
+fi
+
+if [ -z "$VERSION" ]; then
+  VERSION="$(package_version)"
+  [ -n "$VERSION" ] && VERSION_SOURCE="package.json:${APP_DIR}/package.json"
+fi
+
+if [ -z "$VERSION" ]; then
+  log "版本解析失败，输出诊断信息："
+  log "  TRIM_APPNAME=${TRIM_APPNAME:-<unset>}"
+  log "  STATE_FILE=${STATE_FILE} exists=$([ -f "$STATE_FILE" ] && echo yes || echo no)"
+  log "  COMPOSE_FILE=${COMPOSE_FILE} exists=$([ -f "$COMPOSE_FILE" ] && echo yes || echo no)"
+  for candidate in "${MANIFEST_CANDIDATES[@]}"; do
+    log "  manifest 候选=${candidate} exists=$([ -f "$candidate" ] && echo yes || echo no)"
+  done
+  log "  /var/apps/${APP_NAME} 内容：$(ls -1 "/var/apps/${APP_NAME}" 2>/dev/null | tr '\n' ' ')"
+  log "  target 内容：$(ls -1 "$APP_DIR" 2>/dev/null | tr '\n' ' ')"
+  fail "无法确定新版本号：TRIM_APPVER/APP_VERSION 为空，且未找到可读取的 manifest、compose 镜像 tag 或 package.json。诊断信息已写入 ${LOG_FILE}"
+fi
+
+if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([._-][0-9A-Za-z]+)*$'; then
+  fail "解析到的新版本号格式无效：${VERSION}（来源：${VERSION_SOURCE}）"
+fi
+
+[ -n "$DOCKER" ] || fail "找不到 docker 命令，请确认 fnOS Docker 服务已安装并在 PATH 中"
+[ -d "$DATA_DIR" ] || fail "数据目录不存在：${DATA_DIR}（升级已中止，未删除任何数据）"
+[ -f "$COMPOSE_FILE" ] || fail "缺少 compose 文件：${COMPOSE_FILE}"
+
+log "开始升级 ${TRIM_OLD_APPVER:-?} -> ${VERSION}（来源：${VERSION_SOURCE}）；数据目录 ${DATA_DIR} 保持不动"
 
 # compose 中的 ${TRIM_APPDEST} / ${TRIM_PKGVAR} / ${APP_VERSION} 依赖这些环境变量。
 export TRIM_APPDEST="$APP_DIR"
 export TRIM_PKGVAR="$VAR_DIR"
 export APP_VERSION="$VERSION"
 
-if ! docker pull "${IMAGE_NAME}:${VERSION}" >> "$LOG_FILE" 2>&1; then
-  fail "拉取镜像 ${IMAGE_NAME}:${VERSION} 失败；旧容器与数据保持不动"
+if ! "$DOCKER" pull "${IMAGE_NAME}:${VERSION}" >> "$LOG_FILE" 2>&1; then
+  fail "拉取镜像 ${IMAGE_NAME}:${VERSION} 失败；旧容器与数据保持不动。请检查 fnOS 的 Docker 服务、镜像加速与网络代理"
 fi
 
 # 只移除容器，不删除任何数据卷。新容器会重新挂载 ${TRIM_PKGVAR}/homepivot。
-docker rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
+"$DOCKER" rm -f "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
 
-if docker compose version >/dev/null 2>&1; then
-  COMPOSE=(docker compose)
+if "$DOCKER" compose version >/dev/null 2>&1; then
+  COMPOSE=("$DOCKER" compose)
 elif command -v docker-compose >/dev/null 2>&1; then
   COMPOSE=(docker-compose)
 else
@@ -57,13 +166,13 @@ else
 fi
 
 if ! "${COMPOSE[@]}" -f "$COMPOSE_FILE" --project-name homepivot up -d --remove-orphans >> "$LOG_FILE" 2>&1; then
-  fail "重建容器失败；数据目录 ${DATA_DIR} 未受影响，可查看 $LOG_FILE"
+  fail "重建容器失败；数据目录 ${DATA_DIR} 未受影响，可查看 ${LOG_FILE}"
 fi
 
 for _ in $(seq 1 30); do
-  if docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true; then
-    [ -d "$DATA_DIR" ] || fail "升级后数据目录消失：$DATA_DIR"
-    log "升级完成：${IMAGE_NAME}:${VERSION}，容器 ${CONTAINER_NAME} 已运行"
+  if "$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true; then
+    [ -d "$DATA_DIR" ] || fail "升级后数据目录消失：${DATA_DIR}"
+    log "升级完成：${IMAGE_NAME}:${VERSION}（${TRIM_OLD_APPVER:-?} -> ${VERSION}），容器 ${CONTAINER_NAME} 已运行"
     echo "HomePivot 已升级到 ${VERSION}，数据目录 ${DATA_DIR} 已保留" >&2
     exit 0
   fi

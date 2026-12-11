@@ -1,2 +1,28 @@
 #!/bin/bash
+set -u
+
+# fnOS 升级前准备：记录本次升级的版本与安装路径，供 upgrade_callback 兜底读取。
+# fnOS 的官方环境变量是 TRIM_APPVER（新版本）与 TRIM_OLD_APPVER（旧版本）；
+# APP_VERSION 是本项目早期误用的变量，这里一并记录，便于兼容旧现场。
+
+APP_NAME="${TRIM_APPNAME:-homepivot}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+STATE_FILE="${VAR_DIR}/upgrade.env"
+LOG_FILE="${TRIM_TEMP_LOGFILE:-/tmp/homepivot-upgrade.log}"
+PKG_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd || echo "/var/apps/${APP_NAME}")"
+
+mkdir -p "$VAR_DIR" 2>/dev/null || true
+mkdir -p "${VAR_DIR}/homepivot" 2>/dev/null || true
+
+{
+  printf 'TRIM_OLD_APPVER=%s\n' "${TRIM_OLD_APPVER:-}"
+  printf 'TRIM_APPVER=%s\n' "${TRIM_APPVER:-}"
+  printf 'APP_VERSION=%s\n' "${APP_VERSION:-}"
+  printf 'TRIM_APPDEST=%s\n' "${TRIM_APPDEST:-}"
+  printf 'PKG_ROOT=%s\n' "$PKG_ROOT"
+} > "$STATE_FILE" 2>/dev/null || true
+
+echo "[homepivot][upgrade] init old=${TRIM_OLD_APPVER:-?} new=${TRIM_APPVER:-?} appdir=${TRIM_APPDEST:-?} pkg=${PKG_ROOT}" \
+  >> "$LOG_FILE" 2>/dev/null || true
+
 exit 0
