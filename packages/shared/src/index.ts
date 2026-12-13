@@ -2250,6 +2250,34 @@ export interface NotificationList {
   unread: number;
 }
 
+export type BackupSchedule = "off" | "daily" | "weekly" | "interval";
+
+export interface BackupSettings {
+  schedule: BackupSchedule;
+  intervalHours: number;
+  retention: number;
+  /** null 表示使用数据卷内默认目录 `<dataDir>/backups`。 */
+  directory: string | null;
+}
+
+export interface BackupFileInfo {
+  name: string;
+  path: string;
+  size: number;
+  version: string;
+  createdAt: string;
+  kind: "auto" | "manual";
+}
+
+export interface BackupOverview {
+  settings: BackupSettings;
+  /** 实际使用的备份目录（默认目录会被解析为绝对路径）。 */
+  directory: string;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  items: BackupFileInfo[];
+}
+
 export interface HaSettings {
   url: string;
   token: string;

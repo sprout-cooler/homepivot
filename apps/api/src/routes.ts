@@ -642,6 +642,36 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     return importBackup(context, body(request), user.username);
   });
 
+  app.get("/api/v1/backups", async (request) => {
+    requireAdmin(context, request);
+    return context.backupOverview();
+  });
+
+  app.put("/api/v1/backups/settings", async (request) => {
+    const user = requireAdmin(context, request);
+    return context.saveBackupSettings(body(request), user.username);
+  });
+
+  app.post("/api/v1/backups", async (request) => {
+    const user = requireAdmin(context, request);
+    return context.createBackup("manual", user.username);
+  });
+
+  app.post("/api/v1/backups/:name/restore", async (request) => {
+    const user = requireAdmin(context, request);
+    const payload = body(request);
+    if (payload.confirm !== "restore") {
+      throw badRequest("CONFIRM_REQUIRED", "恢复备份需要二次确认");
+    }
+    return context.restoreBackup((request.params as { name: string }).name, user.username);
+  });
+
+  app.delete("/api/v1/backups/:name", async (request) => {
+    const user = requireAdmin(context, request);
+    context.deleteBackup((request.params as { name: string }).name, user.username);
+    return { ok: true };
+  });
+
   app.get("/api/v1/rules", async (request) => {
     requireUser(context, request);
     const rows = context.store.db.prepare("SELECT * FROM rules ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;

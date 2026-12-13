@@ -42,6 +42,40 @@ interface DiagnosticsReport {
   logs: { file: string; size: number; files: string[] };
 }
 
+type BackupSchedule = "off" | "daily" | "weekly" | "interval";
+
+interface BackupFileInfo {
+  name: string;
+  path: string;
+  size: number;
+  version: string;
+  createdAt: string;
+  kind: "auto" | "manual";
+}
+
+interface BackupOverview {
+  settings: {
+    schedule: BackupSchedule;
+    intervalHours: number;
+    retention: number;
+    directory: string | null;
+  };
+  directory: string;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  items: BackupFileInfo[];
+}
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
 interface AiSettings {
   provider: string;
   baseUrl: string;
@@ -111,6 +145,11 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
   const [message, setMessage] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState("");
+  const [backup, setBackup] = useState<BackupOverview | null>(null);
+  const [backupSchedule, setBackupSchedule] = useState<BackupSchedule>("off");
+  const [backupInterval, setBackupInterval] = useState("24");
+  const [backupRetention, setBackupRetention] = useState("7");
+  const [backupDirectory, setBackupDirectory] = useState("");
   const [ai, setAi] = useState<AiSettings | null>(null);
   const [aiProvider, setAiProvider] = useState("openai-compatible");
   const [aiBaseUrl, setAiBaseUrl] = useState("");
@@ -146,6 +185,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       return;
     }
     void loadHaStatus();
+    void loadBackups();
     api<AiSettings>("/settings/ai").then((value) => {
       setAi(value);
       setAiProvider(value.provider);
@@ -302,6 +342,105 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       setLocationMessage("位置设置已保存，日出日落规则将按此时区计算");
     } catch (err) {
       setLocationMessage(err instanceof Error ? err.message : "保存失败");
+    }
+  }
+
+  function applyBackupOverview(value: BackupOverview) {
+    setBackup(value);
+    setBackupSchedule(value.settings.schedule);
+    setBackupInterval(String(value.settings.intervalHours));
+    setBackupRetention(String(value.settings.retention));
+    setBackupDirectory(value.settings.directory ?? "");
+  }
+
+  async function loadBackups() {
+    try {
+      applyBackupOverview(await api<BackupOverview>("/backups"));
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "读取备份列表失败");
+    }
+  }
+
+  async function saveBackupSettings() {
+    setBackupBusy(true);
+    setBackupMessage("");
+    try {
+      const saved = await api<BackupOverview>("/backups/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          schedule: backupSchedule,
+          intervalHours: Number(backupInterval),
+          retention: Number(backupRetention),
+          directory: backupDirectory.trim()
+        })
+      });
+      applyBackupOverview(saved);
+      setBackupMessage("备份设置已保存");
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "保存备份设置失败");
+      await loadBackups();
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function createBackupNow() {
+    setBackupBusy(true);
+    setBackupMessage("");
+    try {
+      const file = await api<BackupFileInfo>("/backups", { method: "POST", body: "{}" });
+      setBackupMessage(`备份已创建：${file.name}`);
+      await loadBackups();
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "创建备份失败");
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function restoreBackupItem(file: BackupFileInfo) {
+    const first = window.confirm(
+      `恢复备份会用备份内容覆盖当前本地账号、户型（含底图）、规则与连接设置，并注销所有会话。\n建议先导出当前备份。是否继续？`
+    );
+    if (!first) {
+      return;
+    }
+    const second = window.confirm(`再次确认：立即用「${file.name}」覆盖当前数据？此操作不可撤销。`);
+    if (!second) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMessage("");
+    try {
+      const result = await api<{ imported: { users: number; layouts: number; rules: number; image: boolean } }>(
+        `/backups/${encodeURIComponent(file.name)}/restore`,
+        { method: "POST", body: JSON.stringify({ confirm: "restore" }) }
+      );
+      setBackupMessage(
+        `恢复完成：账号 ${result.imported.users}、户型 ${result.imported.layouts}、规则 ${result.imported.rules}${result.imported.image ? "、含底图" : ""}。请重新登录。`
+      );
+      window.setTimeout(() => window.location.reload(), 1500);
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "恢复备份失败");
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function deleteBackupItem(file: BackupFileInfo) {
+    if (!window.confirm(`删除备份「${file.name}」？`)) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMessage("");
+    try {
+      await api(`/backups/${encodeURIComponent(file.name)}`, { method: "DELETE" });
+      setBackupMessage("备份已删除");
+      await loadBackups();
+    } catch (err) {
+      setBackupMessage(err instanceof Error ? err.message : "删除备份失败");
+    } finally {
+      setBackupBusy(false);
     }
   }
 
@@ -740,16 +879,55 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
           <div className="panel-head">
             <div>
               <h2>备份与迁移</h2>
-              <p>导出连接设置、本地账号（含密码摘要）、户型布局和规则；导入前会校验备份的 schema 版本。</p>
+              <p>自动备份在服务端按周期执行，不依赖浏览器在线；备份包含本地账号密码摘要，请存放在 NAS 私有目录。</p>
             </div>
             <span className="panel-icon">
               <Icon name="save" size={18} />
             </span>
           </div>
+
+          <div className="backup-settings-grid">
+            <label className="field">
+              <span>自动备份周期</span>
+              <select value={backupSchedule} onChange={(event) => setBackupSchedule(event.target.value as BackupSchedule)}>
+                <option value="off">关闭</option>
+                <option value="daily">每天</option>
+                <option value="weekly">每周</option>
+                <option value="interval">自定义间隔</option>
+              </select>
+            </label>
+            {backupSchedule === "interval" && (
+              <label className="field">
+                <span>间隔小时（1–168）</span>
+                <input type="number" min="1" max="168" value={backupInterval} onChange={(event) => setBackupInterval(event.target.value)} />
+              </label>
+            )}
+            <label className="field">
+              <span>保留份数（1–50）</span>
+              <input type="number" min="1" max="50" value={backupRetention} onChange={(event) => setBackupRetention(event.target.value)} />
+            </label>
+            <label className="field backup-directory-field">
+              <span>保存目录</span>
+              <input
+                value={backupDirectory}
+                placeholder="留空使用数据卷内 backups 目录"
+                onChange={(event) => setBackupDirectory(event.target.value)}
+              />
+            </label>
+          </div>
+          <p className="notice-inline warn">
+            备份文件包含本地账号密码摘要，建议保存在 NAS 私有目录，不要放在公开共享目录或网盘同步目录。
+          </p>
           <div className="backup-actions">
-            <button className="btn ghost small" disabled={backupBusy} onClick={() => void exportBackup()}>
+            <button className="btn small" disabled={backupBusy} onClick={() => void saveBackupSettings()}>
+              保存备份设置
+            </button>
+            <button className="btn ghost small" disabled={backupBusy} onClick={() => void createBackupNow()}>
               <Icon name="save" size={15} />
-              导出备份
+              立即备份
+            </button>
+            <button className="btn ghost small" disabled={backupBusy} onClick={() => void exportBackup()}>
+              导出 JSON
             </button>
             <input
               ref={importRef}
@@ -759,16 +937,53 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
               onChange={(event) => void onImportSelected(event)}
             />
             <button className="btn ghost small" disabled={backupBusy} onClick={() => importRef.current?.click()}>
-              导入备份
+              导入 JSON
             </button>
             {backupMessage && (
-              <span className={backupMessage.includes("完成") || backupMessage.includes("已导出") ? "notice-inline ok" : "notice-inline error"}>
+              <span className={/已保存|已创建|已删除|完成|已导出/.test(backupMessage) ? "notice-inline ok" : "notice-inline error"}>
                 {backupMessage}
               </span>
             )}
           </div>
+
+          <div className="backup-list">
+            <div className="backup-list-head">
+              <strong>备份列表</strong>
+              <small>
+                目录 <code>{backup?.directory ?? "读取中…"}</code>
+                {backup?.lastRunAt ? ` · 上次 ${formatTime(backup.lastRunAt)}` : ""}
+                {backup?.nextRunAt ? ` · 下次自动备份 ${formatTime(backup.nextRunAt)}` : ""}
+              </small>
+            </div>
+            {backup && backup.items.length > 0 ? (
+              <div className="backup-rows">
+                {backup.items.map((file) => (
+                  <div className="backup-row" key={file.name}>
+                    <div className="backup-row-main">
+                      <strong>{formatTime(file.createdAt)}</strong>
+                      <small>
+                        {file.kind === "auto" ? "自动备份" : "手动备份"} · 来源版本 {file.version} · {formatSize(file.size)}
+                      </small>
+                      <code>{file.path}</code>
+                    </div>
+                    <div className="backup-row-actions">
+                      <button className="btn ghost small" disabled={backupBusy} onClick={() => void restoreBackupItem(file)}>
+                        恢复
+                      </button>
+                      <button className="btn ghost small danger" disabled={backupBusy} onClick={() => void deleteBackupItem(file)}>
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="muted small">暂无备份。可点「立即备份」创建，或启用自动备份。</p>
+            )}
+          </div>
+
           <small className="muted">
-            导入会替换当前本地账号、户型（含底图）与规则，并注销全部会话；网关账号由 fnOS 维护，不受影响。
+            恢复会覆盖当前本地账号、户型（含底图）、规则与连接设置，并注销全部会话，需二次确认；网关账号由 fnOS 维护，不受影响。
           </small>
         </section>
       )}

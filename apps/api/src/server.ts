@@ -10,6 +10,17 @@ const gatewayMode = Boolean(gatewayPrefix || socketPath || process.env.HOMEPIVOT
 
 const context = createContext({ dataDir, gatewayPrefix, socketPath, gatewayMode });
 startRuleScheduler(context);
+// 备份调度在服务端运行，不依赖前端在线；每分钟检查一次是否到期。
+const runBackupCheck = (): void => {
+  try {
+    context.runDueBackup();
+  } catch (error) {
+    context.logger.error("backup", error instanceof Error ? error.message : String(error));
+  }
+};
+const backupTimer = setInterval(runBackupCheck, 60_000);
+backupTimer.unref();
+setTimeout(runBackupCheck, 5_000).unref();
 const app = await buildApp(context);
 context.logger.info("boot", "HomePivot 服务启动", { dataDir, gatewayPrefix: gatewayPrefix || null });
 

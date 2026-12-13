@@ -15,6 +15,9 @@ import {
 } from "@homepivot/domain";
 import type {
   AiSettings,
+  BackupFileInfo,
+  BackupOverview,
+  BackupSettings,
   CommandTicket,
   Entity,
   HaSettings,
@@ -31,6 +34,18 @@ import type {
 } from "@homepivot/shared";
 import { ruleFromRow } from "./rules.js";
 import { aggregateSceneStatus, describeSceneStatus, normalizeSceneInput, sceneFromRow, sceneRunFromRow } from "./scenes.js";
+import { buildBackup, importBackup, type BackupImportResult } from "./backup.js";
+import {
+  computeNextRunAt,
+  defaultBackupDirectory,
+  deleteBackupFile,
+  listBackupFiles,
+  normalizeBackupSettings,
+  pruneBackups,
+  readBackupFile,
+  validateBackupDirectory,
+  writeBackupFile
+} from "./backup-files.js";
 import { StructuredLogger } from "./logger.js";
 import { APP_VERSION } from "./version.js";
 
@@ -74,6 +89,10 @@ export interface HaSelfCheckReport extends HaConnectionReport {
   ok: boolean;
 }
 
+export interface BackupConfig extends BackupSettings {
+  lastRunAt: string | null;
+}
+
 export interface AppContext {
   store: Store;
   ha: HaClient;
@@ -105,6 +124,13 @@ export interface AppContext {
   markNotificationsRead(actor: string): number;
   clearNotifications(actor: string): void;
   notify(kind: NotificationKind, title: string, detail: string, entityId?: string | null): NotificationEvent;
+  backupConfig(): BackupConfig;
+  backupOverview(): BackupOverview;
+  saveBackupSettings(input: Record<string, unknown>, actor: string): BackupOverview;
+  createBackup(kind: "auto" | "manual", actor: string): BackupFileInfo;
+  restoreBackup(name: string, actor: string): BackupImportResult;
+  deleteBackup(name: string, actor: string): void;
+  runDueBackup(now?: Date): BackupFileInfo | null;
   broadcast(payload: unknown): void;
   addSocket(socket: unknown): void;
   removeSocket(socket: unknown): void;
@@ -238,6 +264,14 @@ const DEFAULT_SYNC_STATUS: HaSyncStatus = {
   registryReason: null,
   haVersion: null,
   lastError: null
+};
+
+const DEFAULT_BACKUP_CONFIG: BackupConfig = {
+  schedule: "off",
+  intervalHours: 24,
+  retention: 7,
+  directory: null,
+  lastRunAt: null
 };
 
 function safeHost(raw: string): string | null {
@@ -752,6 +786,102 @@ export function createContext(options: AppOptions): AppContext {
       };
       context.broadcast({ type: "notification", notification: event });
       return event;
+    },
+    backupConfig() {
+      return { ...DEFAULT_BACKUP_CONFIG, ...store.getSetting<BackupConfig>("backup", DEFAULT_BACKUP_CONFIG) };
+    },
+    backupOverview() {
+      const config = context.backupConfig();
+      const directory = config.directory ?? defaultBackupDirectory(options.dataDir);
+      return {
+        settings: {
+          schedule: config.schedule,
+          intervalHours: config.intervalHours,
+          retention: config.retention,
+          directory: config.directory
+        },
+        directory,
+        lastRunAt: config.lastRunAt,
+        nextRunAt: computeNextRunAt(config, config.lastRunAt),
+        items: listBackupFiles(directory)
+      };
+    },
+    saveBackupSettings(input, actor) {
+      const current = context.backupConfig();
+      // 先完成全部校验与可写探针，再落库；失败时保留原配置。
+      const base = normalizeBackupSettings(input, current);
+      const directory = input.directory === undefined
+        ? current.directory
+        : String(input.directory ?? "").trim()
+          ? validateBackupDirectory(String(input.directory), options.dataDir)
+          : null;
+      const next: BackupConfig = { ...base, directory, lastRunAt: current.lastRunAt };
+      if (next.schedule !== "off" && !next.lastRunAt) {
+        next.lastRunAt = now();
+      }
+      store.setSetting("backup", next);
+      store.audit(
+        actor,
+        "backup",
+        "settings",
+        `更新备份设置：周期 ${next.schedule}、保留 ${next.retention} 份、目录 ${directory ?? "默认"}`
+      );
+      logger.info("backup", "备份设置已更新", { schedule: next.schedule, retention: next.retention });
+      return context.backupOverview();
+    },
+    createBackup(kind, actor) {
+      const config = context.backupConfig();
+      const directory = config.directory ?? defaultBackupDirectory(options.dataDir);
+      const bundle = buildBackup(context);
+      const file = writeBackupFile(directory, bundle, kind);
+      const removed = pruneBackups(directory, config.retention);
+      store.audit(
+        actor,
+        "backup",
+        kind,
+        `创建${kind === "auto" ? "自动" : "手动"}备份 ${file.name}${removed.length > 0 ? `，清理 ${removed.length} 份旧备份` : ""}`
+      );
+      logger.info("backup", "备份已创建", { file: file.name, kind, removed: removed.length });
+      return file;
+    },
+    restoreBackup(name, actor) {
+      const config = context.backupConfig();
+      const directory = config.directory ?? defaultBackupDirectory(options.dataDir);
+      const raw = readBackupFile(directory, name);
+      const result = importBackup(context, raw, actor);
+      store.audit(
+        actor,
+        "backup",
+        "restore",
+        `从 ${name} 恢复：账号 ${result.imported.users}、户型 ${result.imported.layouts}、规则 ${result.imported.rules}${result.imported.image ? "、含底图" : ""}`
+      );
+      logger.warn("backup", "已从备份恢复数据", { file: name });
+      return result;
+    },
+    deleteBackup(name, actor) {
+      const config = context.backupConfig();
+      const directory = config.directory ?? defaultBackupDirectory(options.dataDir);
+      deleteBackupFile(directory, name);
+      store.audit(actor, "backup", "delete", `删除备份 ${name}`);
+      logger.info("backup", "备份已删除", { file: name });
+    },
+    runDueBackup(at = new Date()) {
+      const config = context.backupConfig();
+      if (config.schedule === "off") {
+        return null;
+      }
+      if (!config.lastRunAt) {
+        // 首次启用周期备份时从当前时间起算，避免一升级就立刻产出备份。
+        store.setSetting("backup", { ...config, lastRunAt: at.toISOString() });
+        return null;
+      }
+      const nextRunAt = computeNextRunAt(config, config.lastRunAt);
+      if (!nextRunAt || at.getTime() < Date.parse(nextRunAt)) {
+        return null;
+      }
+      const file = context.createBackup("auto", "system");
+      store.setSetting("backup", { ...config, lastRunAt: at.toISOString() });
+      return file;
     },
     broadcast(payload) {
       const message = JSON.stringify(payload);
