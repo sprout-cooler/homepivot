@@ -16,6 +16,9 @@ export interface UserAccount {
   createdAt: string;
 }
 
+/** 实体来源：Home Assistant 实体注册表里的集成域名（platform），只读派生值。 */
+export type EntitySource = string;
+
 export interface Entity {
   id: string;
   domain: string;
@@ -24,6 +27,8 @@ export interface Entity {
   state: string;
   attributes: Record<string, unknown>;
   updatedAt: string;
+  /** 来源集成域名；注册表不可用或缺项时为 "unknown"。不写入布局与备份。 */
+  source?: EntitySource;
 }
 
 export type CommandStatus = "accepted" | "confirmed" | "rejected" | "failed" | "unconfirmed";

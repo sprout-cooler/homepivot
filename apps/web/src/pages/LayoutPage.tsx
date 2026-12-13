@@ -4,6 +4,7 @@ import { apiUrl } from "../runtime";
 import { Icon, PageHeader } from "../components/ui";
 import { Plan3D } from "../components/Plan3D";
 import { useLive } from "../live-context";
+import { filterBySource, groupBySource, listSources, sourceLabel } from "../entity-sources";
 import {
   classifyRoomOverlaps,
   createLayoutCalibration,
@@ -320,6 +321,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [layout, setLayout] = useState<Layout | null>(null);
   const [entities, setEntities] = useState<Entity[]>([]);
   const [selected, setSelected] = useState("");
+  const [deviceSource, setDeviceSource] = useState("all");
   const [message, setMessage] = useState("");
   const [uploading, setUploading] = useState(false);
   const [viewMode, setViewMode] = useState<"2d" | "3d">("2d");
@@ -365,6 +367,9 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const historyRef = useRef<LayoutHistory<Layout>>(createHistory<Layout>());
   const [historyVersion, setHistoryVersion] = useState(0);
   const { client } = useLive();
+  // 设备选择器按来源分组；来源筛选只影响下拉选项，不改变已保存的设备落点。
+  const deviceSourceOptions = listSources(entities);
+  const deviceGroups = groupBySource(filterBySource(entities, deviceSource));
 
   const load = useCallback(async () => {
     try {
@@ -2115,9 +2120,35 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             )}
             <span className="toolbar-sep" aria-hidden="true" />
             <label className="inline-field">
+              <span>来源</span>
+              <select
+                value={deviceSource}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setDeviceSource(next);
+                  const options = filterBySource(entities, next);
+                  if (options.length > 0 && !options.some((entity) => entity.id === selected)) {
+                    setSelected(options[0].id);
+                  }
+                }}
+              >
+                <option value="all">全部来源</option>
+                {deviceSourceOptions.map((option) => (
+                  <option key={option.source} value={option.source}>{option.label}（{option.count}）</option>
+                ))}
+              </select>
+            </label>
+            <label className="inline-field">
               <span>设备</span>
               <select value={selected} onChange={(event) => setSelected(event.target.value)}>
-                {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
+                {deviceGroups.length === 0 && <option value="">该来源下暂无设备</option>}
+                {deviceGroups.map((group) => (
+                  <optgroup key={group.source} label={`${group.label}（${group.items.length}）`}>
+                    {group.items.map((entity) => (
+                      <option key={entity.id} value={entity.id}>{entity.name}</option>
+                    ))}
+                  </optgroup>
+                ))}
               </select>
             </label>
             <button className="btn ghost small" onClick={addDevice}>
@@ -3244,6 +3275,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <div className="inspector-title">
                 <strong>{entities.find((entity) => entity.id === selectedDevice.entityId)?.name ?? selectedDevice.entityId}</strong>
                 <span className="chip chip-muted">设备落点</span>
+                <span className="chip chip-muted">{sourceLabel(selectedDeviceEntity?.source)}</span>
               </div>
               <div className="inspector-grid">
                 <label className="inspector-field">

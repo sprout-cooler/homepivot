@@ -1,4 +1,55 @@
-import type { Entity } from "@homepivot/shared";
+import type { Entity, EntitySource } from "@homepivot/shared";
+
+/** 实体注册表不可用或缺少该实体时的来源占位值。 */
+export const UNKNOWN_SOURCE = "unknown";
+
+/**
+ * 从 entity_id 前缀推断来源。
+ * 只覆盖不写入实体注册表的 HA 内置集成（sun / person / group），其余回退 unknown，
+ * 避免把实体域（light、sensor）误当成来源。
+ */
+export function inferEntitySource(entityId: string): EntitySource {
+  const prefix = String(entityId ?? "").split(".")[0] ?? "";
+  switch (prefix) {
+    case "sun":
+      return "sun";
+    case "person":
+      return "person";
+    case "group":
+      return "group";
+    default:
+      return UNKNOWN_SOURCE;
+  }
+}
+
+/** 解析 WebSocket `config/entity_registry/list` 返回，得到 entity_id → 集成域名。 */
+export function parseEntityRegistry(payload: unknown): Map<string, EntitySource> {
+  const registry = new Map<string, EntitySource>();
+  if (!Array.isArray(payload)) {
+    return registry;
+  }
+  for (const item of payload) {
+    if (typeof item !== "object" || item === null) {
+      continue;
+    }
+    const record = item as Record<string, unknown>;
+    const entityId = typeof record.entity_id === "string" ? record.entity_id.trim() : "";
+    const platform = typeof record.platform === "string" ? record.platform.trim() : "";
+    if (!entityId || !platform) {
+      continue;
+    }
+    registry.set(entityId, platform);
+  }
+  return registry;
+}
+
+/** 按注册表解析来源，缺项时按 entity_id 前缀推断。 */
+export function resolveEntitySource(
+  entityId: string,
+  registry: ReadonlyMap<string, EntitySource>
+): EntitySource {
+  return registry.get(entityId) ?? inferEntitySource(entityId);
+}
 
 export interface HaConfig {
   url: string;
@@ -196,6 +247,8 @@ export class HaClient {
   private listeners = new Set<StateListener>();
   private mockStates = new Map<string, Entity>();
   private socket: WebSocket | null = null;
+  /** 实体注册表缓存：entity_id → 集成域名，同步时刷新，注册表不可用时保持旧值。 */
+  private registry = new Map<string, EntitySource>();
 
   constructor(config: HaConfig) {
     this.config = config;
@@ -229,7 +282,8 @@ export class HaClient {
           min_color_temp_kelvin: 2000,
           max_color_temp_kelvin: 6500
         },
-        updatedAt: now
+        updatedAt: now,
+        source: "xiaomi_miio"
       },
       {
         id: "fan.bedroom",
@@ -238,7 +292,8 @@ export class HaClient {
         area: "卧室",
         state: "off",
         attributes: { friendly_name: "卧室风扇", percentage: 0, percentage_step: 25 },
-        updatedAt: now
+        updatedAt: now,
+        source: "mqtt"
       },
       {
         id: "cover.window",
@@ -247,7 +302,8 @@ export class HaClient {
         area: "客厅",
         state: "closed",
         attributes: { friendly_name: "客厅窗帘", current_position: 0 },
-        updatedAt: now
+        updatedAt: now,
+        source: "tuya"
       },
       {
         id: "climate.hall",
@@ -268,7 +324,8 @@ export class HaClient {
           swing_modes: ["off", "vertical", "horizontal", "both"],
           swing_mode: "off"
         },
-        updatedAt: now
+        updatedAt: now,
+        source: "zha"
       }
     ];
     for (const entity of seeds) {
@@ -286,6 +343,84 @@ export class HaClient {
     if (!response.ok) {
       throw new Error(`Home Assistant 返回 ${response.status}`);
     }
+  }
+
+  /**
+   * 拉取实体注册表并按 entity_id 建立来源映射。
+   * 注册表不可用（无权限、超时、连接失败）时保留上一次缓存并返回 false，不抛错中断同步。
+   */
+  async refreshEntityRegistry(timeoutMs = 8000): Promise<boolean> {
+    if (this.config.mode === "mock") {
+      this.registry = new Map(
+        [...this.mockStates].map(([id, entity]) => [id, entity.source ?? UNKNOWN_SOURCE])
+      );
+      return true;
+    }
+    try {
+      this.registry = await this.requestEntityRegistry(timeoutMs);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 通过一次性 WebSocket 会话请求 `config/entity_registry/list`。 */
+  private requestEntityRegistry(timeoutMs: number): Promise<Map<string, EntitySource>> {
+    const url = this.config.url.replace(/\/$/, "");
+    if (!url || !this.config.token) {
+      return Promise.reject(new Error("实体注册表需要 HA 地址与令牌"));
+    }
+    const wsUrl = url.replace(/^http/, "ws") + "/api/websocket";
+    return new Promise<Map<string, EntitySource>>((resolve, reject) => {
+      const socket = new WebSocket(wsUrl);
+      let settled = false;
+      const finish = (error: Error | null, registry?: Map<string, EntitySource>): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        try {
+          socket.close();
+        } catch {
+          // 关闭失败不影响结果。
+        }
+        if (error || !registry) {
+          reject(error ?? new Error("实体注册表读取失败"));
+          return;
+        }
+        resolve(registry);
+      };
+      const timer = setTimeout(() => finish(new Error("实体注册表读取超时")), timeoutMs);
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ type: "auth", access_token: this.config.token }));
+      };
+      socket.onmessage = (event) => {
+        let message: { type?: string; id?: number; result?: unknown };
+        try {
+          message = JSON.parse(String(event.data ?? "")) as typeof message;
+        } catch {
+          return;
+        }
+        if (message.type === "auth_ok") {
+          socket.send(JSON.stringify({ id: 2, type: "config/entity_registry/list" }));
+          return;
+        }
+        if (message.type === "auth_invalid") {
+          finish(new Error("实体注册表鉴权失败"));
+          return;
+        }
+        if (message.id === 2) {
+          if (message.type === "result") {
+            finish(null, parseEntityRegistry(message.result));
+          } else {
+            finish(new Error("实体注册表读取失败"));
+          }
+        }
+      };
+      socket.onerror = () => finish(new Error("实体注册表连接失败"));
+      socket.onclose = () => finish(new Error("实体注册表连接已关闭"));
+    });
   }
 
   async fetchStates(): Promise<Entity[]> {
@@ -306,7 +441,8 @@ export class HaClient {
       area: typeof item.attributes.area_id === "string" ? item.attributes.area_id : null,
       state: item.state,
       attributes: item.attributes,
-      updatedAt: item.last_updated
+      updatedAt: item.last_updated,
+      source: resolveEntitySource(item.entity_id, this.registry)
     }));
   }
 
@@ -422,7 +558,8 @@ export class HaClient {
         area: typeof data.new_state.attributes.area_id === "string" ? data.new_state.attributes.area_id : null,
         state: data.new_state.state,
         attributes: data.new_state.attributes,
-        updatedAt: data.new_state.last_updated
+        updatedAt: data.new_state.last_updated,
+        source: resolveEntitySource(data.entity_id, this.registry)
       };
       this.emit(entity);
     };

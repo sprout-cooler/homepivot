@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
+import { entitySource, filterBySource, groupBySource, listSources } from "../entity-sources";
 import { EmptyState, Icon, PageHeader, StatusChip, domainIcon } from "../components/ui";
 
 interface Settings {
@@ -29,6 +30,7 @@ interface Entity {
   domain: string;
   area: string | null;
   state: string;
+  source?: string;
 }
 
 const domainLabels: Record<string, string> = {
@@ -57,6 +59,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [activeDomain, setActiveDomain] = useState("all");
+  const [activeSource, setActiveSource] = useState("all");
   const [message, setMessage] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState("");
@@ -124,7 +127,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
 
   const visible = useMemo(() => {
     const keyword = query.trim().toLowerCase();
-    return entities.filter((entity) => {
+    return filterBySource(entities, activeSource).filter((entity) => {
       if (activeDomain !== "all" && entity.domain !== activeDomain) {
         return false;
       }
@@ -137,7 +140,36 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
         (entity.area ?? "").toLowerCase().includes(keyword)
       );
     });
-  }, [entities, activeDomain, query]);
+  }, [entities, activeDomain, activeSource, query]);
+
+  const visibleGroups = useMemo(() => groupBySource(visible), [visible]);
+
+  // 来源按钮的计数跟随类型筛选与搜索，保证数字与右侧列表一致。
+  const sourceOptions = useMemo(() => listSources(
+    entities.filter((entity) => {
+      if (activeDomain !== "all" && entity.domain !== activeDomain) {
+        return false;
+      }
+      const keyword = query.trim().toLowerCase();
+      return !keyword
+        || entity.name.toLowerCase().includes(keyword)
+        || entity.id.toLowerCase().includes(keyword)
+        || (entity.area ?? "").toLowerCase().includes(keyword);
+    })
+  ), [entities, activeDomain, query]);
+
+  useEffect(() => {
+    // 切换类型后当前来源已不存在时，自动回到「全部来源」。
+    if (activeSource === "all") {
+      return;
+    }
+    const available = entities.some(
+      (entity) => (activeDomain === "all" || entity.domain === activeDomain) && entitySource(entity) === activeSource
+    );
+    if (!available) {
+      setActiveSource("all");
+    }
+  }, [entities, activeDomain, activeSource]);
 
   function toggleTarget(id: string) {
     setSelected((current) =>
@@ -352,6 +384,30 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
                   </button>
                 ))}
               </div>
+              <div className="filter-bar source-filter-bar" role="group" aria-label="按来源筛选可控制实体">
+                <button
+                  type="button"
+                  className={activeSource === "all" ? "filter active" : "filter"}
+                  aria-pressed={activeSource === "all"}
+                  onClick={() => setActiveSource("all")}
+                >
+                  全部来源
+                </button>
+                {sourceOptions.map((option) => (
+                  <button
+                    key={option.source}
+                    type="button"
+                    className={activeSource === option.source ? "filter active" : "filter"}
+                    aria-pressed={activeSource === option.source}
+                    title={option.source}
+                    onClick={() => setActiveSource(option.source)}
+                  >
+                    <Icon name="plug" size={15} />
+                    {option.label}
+                    <span>{option.count}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           ) : (
             <EmptyState
@@ -367,31 +423,40 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
 
           {visible.length > 0 && (
             <div className="target-list" role="group" aria-label="可控制的实体">
-              {visible.map((entity) => {
-                const checked = selected.includes(entity.id);
-                return (
-                  <label
-                    key={entity.id}
-                    className={checked ? "target-item selected" : "target-item"}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleTarget(entity.id)}
-                    />
-                    <span className="target-icon">
-                      <Icon name={domainIcon(entity.domain)} size={16} />
-                    </span>
-                    <span className="target-meta">
-                      <strong>{entity.name}</strong>
-                      <code title={entity.id}>{entity.id}</code>
-                    </span>
-                    <span className="target-domain">
-                      {domainLabels[entity.domain] ?? entity.domain}
-                    </span>
-                  </label>
-                );
-              })}
+              {visibleGroups.map((group) => (
+                <section className="target-group" key={group.source} aria-label={`来源 ${group.label}`}>
+                  <p className="target-group-title">
+                    <span className="source-badge">{group.label}</span>
+                    {group.source !== "unknown" && <code className="source-domain">{group.source}</code>}
+                    <span>{group.items.length}</span>
+                  </p>
+                  {group.items.map((entity) => {
+                    const checked = selected.includes(entity.id);
+                    return (
+                      <label
+                        key={entity.id}
+                        className={checked ? "target-item selected" : "target-item"}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleTarget(entity.id)}
+                        />
+                        <span className="target-icon">
+                          <Icon name={domainIcon(entity.domain)} size={16} />
+                        </span>
+                        <span className="target-meta">
+                          <strong>{entity.name}</strong>
+                          <code title={entity.id}>{entity.id}</code>
+                        </span>
+                        <span className="target-domain">
+                          {domainLabels[entity.domain] ?? entity.domain}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </section>
+              ))}
             </div>
           )}
 
