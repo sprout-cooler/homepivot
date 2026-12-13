@@ -2436,60 +2436,6 @@ code {
   font-size: 11.5px;
 }
 
-/* 实体来源：设备页与白名单的分组、来源标签 */
-.source-groups {
-  display: grid;
-  gap: 26px;
-}
-
-.source-group {
-  display: grid;
-  gap: 12px;
-}
-
-.source-group-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding-left: 2px;
-}
-
-.source-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  color: var(--accent-bright);
-  font-size: 12px;
-  font-weight: 600;
-  border: 1px solid rgba(var(--accent-rgb), 0.22);
-  border-radius: 999px;
-  background: var(--accent-dim);
-}
-
-.source-domain {
-  padding: 0;
-  color: var(--muted);
-  font-size: 11px;
-  border: 0;
-  background: none;
-}
-
-.target-group {
-  display: grid;
-  gap: 4px;
-}
-
-.target-group-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 6px 2px 2px;
-  color: var(--muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
 .form-actions {
   display: flex;
   flex-wrap: wrap;

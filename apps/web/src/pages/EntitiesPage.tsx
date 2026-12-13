@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useLive } from "../live-context";
-import { filterBySource, groupBySource, listSources, sourceLabel } from "../entity-sources";
 import {
   EmptyState,
   Icon,
@@ -18,7 +17,6 @@ interface Entity {
   domain: string;
   state: string;
   attributes: Record<string, unknown>;
-  source?: string;
 }
 interface Ticket { id: string; status: string; detail: string }
 
@@ -75,7 +73,6 @@ export function EntitiesPage({ isAdmin }: { isAdmin: boolean }) {
   const [entities, setEntities] = useState<Entity[]>([]);
   const [message, setMessage] = useState("");
   const [activeDomain, setActiveDomain] = useState("all");
-  const [activeSource, setActiveSource] = useState("all");
   const { client, status } = useLive();
 
   const load = useCallback(async () => {
@@ -127,28 +124,9 @@ export function EntitiesPage({ isAdmin }: { isAdmin: boolean }) {
   }, [entities]);
 
   const visible = useMemo(
-    () => filterBySource(
-      activeDomain === "all" ? entities : entities.filter((entity) => entity.domain === activeDomain),
-      activeSource
-    ),
-    [entities, activeDomain, activeSource]
-  );
-
-  const domainFiltered = useMemo(
     () => (activeDomain === "all" ? entities : entities.filter((entity) => entity.domain === activeDomain)),
     [entities, activeDomain]
   );
-
-  // 来源筛选按钮的计数跟随类型筛选，避免出现「当前类型下没有的原始来源」。
-  const sourceOptions = useMemo(() => listSources(domainFiltered), [domainFiltered]);
-  const groups = useMemo(() => groupBySource(visible), [visible]);
-
-  useEffect(() => {
-    // 切换类型后若当前来源已不存在，自动回到「全部来源」。
-    if (activeSource !== "all" && !sourceOptions.some((option) => option.source === activeSource)) {
-      setActiveSource("all");
-    }
-  }, [activeSource, sourceOptions]);
 
   async function sync() {
     try {
@@ -235,87 +213,48 @@ export function EntitiesPage({ isAdmin }: { isAdmin: boolean }) {
             ))}
           </div>
 
-          <div className="filter-bar source-filter-bar" role="group" aria-label="按设备来源筛选">
-            <button
-              className={activeSource === "all" ? "filter active" : "filter"}
-              aria-pressed={activeSource === "all"}
-              onClick={() => setActiveSource("all")}
-            >
-              全部来源
-              <span>{domainFiltered.length}</span>
-            </button>
-            {sourceOptions.map((option) => (
-              <button
-                key={option.source}
-                className={activeSource === option.source ? "filter active" : "filter"}
-                aria-pressed={activeSource === option.source}
-                title={option.source}
-                onClick={() => setActiveSource(option.source)}
-              >
-                <Icon name="plug" size={15} />
-                {option.label}
-                <span>{option.count}</span>
-              </button>
-            ))}
-          </div>
-
           {visible.length === 0 ? (
             <div className="panel">
-              <EmptyState icon="device" title="该筛选条件下暂无设备" hint="切换设备类型或来源，或等待下一次状态同步。" />
+              <EmptyState icon="device" title="该类型下暂无设备" hint="切换其他类型，或等待下一次状态同步。" />
             </div>
           ) : (
-            <div className="source-groups">
-              {groups.map((group) => (
-                <section className="source-group" key={group.source} aria-label={`来源 ${group.label}`}>
-                  <header className="source-group-head">
-                    <span className="source-badge">{group.label}</span>
-                    {group.source !== "unknown" && <code className="source-domain">{group.source}</code>}
-                    <span className="muted small">{group.items.length} 个设备</span>
-                  </header>
-                  <div className="device-grid">
-                    {group.items.map((entity) => (
-                      <article className={`device-card domain-${entity.domain}`} key={entity.id}>
-                        <div className="device-top">
-                          <span className="device-avatar">
-                            <Icon name={domainIcon(entity.domain)} size={20} />
-                          </span>
-                          <StatusChip tone={stateTone(entity.state)}>
-                            {stateLabels[entity.state.toLowerCase()] ?? entity.state}
-                          </StatusChip>
-                        </div>
-                        <div className="device-name">
-                          <h3>{entity.name}</h3>
-                          <p>
-                            {entity.area ?? "未分配区域"} · {domainLabels[entity.domain] ?? entity.domain}
-                            {" · "}
-                            {sourceLabel(entity.source)}
-                          </p>
-                        </div>
-                        <code className="entity-id" title={entity.id}>{entity.id}</code>
-                        <div className="device-actions">
-                          {(actions[entity.domain] ?? []).map((action) => (
-                            <button
-                              key={action}
-                              className="btn ghost small"
-                              disabled={!isAdmin}
-                              onClick={() => void control(entity, action)}
-                            >
-                              {actionLabels[action] ?? action.replace(/_/g, " ")}
-                            </button>
-                          ))}
-                          {entity.domain === "climate" && isAdmin && (
-                            <button className="btn ghost small" onClick={() => void control(entity, "set_temperature")}>
-                              设定温度
-                            </button>
-                          )}
-                          {(actions[entity.domain] ?? []).length === 0 && entity.domain !== "climate" && (
-                            <span className="muted small">只读实体</span>
-                          )}
-                        </div>
-                      </article>
-                    ))}
+            <div className="device-grid">
+              {visible.map((entity) => (
+                <article className={`device-card domain-${entity.domain}`} key={entity.id}>
+                  <div className="device-top">
+                    <span className="device-avatar">
+                      <Icon name={domainIcon(entity.domain)} size={20} />
+                    </span>
+                    <StatusChip tone={stateTone(entity.state)}>
+                      {stateLabels[entity.state.toLowerCase()] ?? entity.state}
+                    </StatusChip>
                   </div>
-                </section>
+                  <div className="device-name">
+                    <h3>{entity.name}</h3>
+                    <p>{entity.area ?? "未分配区域"} · {domainLabels[entity.domain] ?? entity.domain}</p>
+                  </div>
+                  <code className="entity-id" title={entity.id}>{entity.id}</code>
+                  <div className="device-actions">
+                    {(actions[entity.domain] ?? []).map((action) => (
+                      <button
+                        key={action}
+                        className="btn ghost small"
+                        disabled={!isAdmin}
+                        onClick={() => void control(entity, action)}
+                      >
+                        {actionLabels[action] ?? action.replace(/_/g, " ")}
+                      </button>
+                    ))}
+                    {entity.domain === "climate" && isAdmin && (
+                      <button className="btn ghost small" onClick={() => void control(entity, "set_temperature")}>
+                        设定温度
+                      </button>
+                    )}
+                    {(actions[entity.domain] ?? []).length === 0 && entity.domain !== "climate" && (
+                      <span className="muted small">只读实体</span>
+                    )}
+                  </div>
+                </article>
               ))}
             </div>
           )}

@@ -233,17 +233,7 @@ export function createContext(options: AppOptions): AppContext {
       return next;
     },
     async syncEntities() {
-      // 先刷新实体注册表：注册表不可用时保留旧来源并按 entity_id 前缀回退，不中断同步。
-      await ha.refreshEntityRegistry();
       const entities = await ha.fetchStates();
-      const sources: Record<string, string> = {};
-      for (const entity of entities) {
-        if (entity.source) {
-          sources[entity.id] = entity.source;
-        }
-      }
-      // 来源是只读派生值，单独存 settings，不写实体表/布局，也不进入备份。
-      store.setSetting("entitySources", sources);
       for (const entity of entities) {
         context.upsertEntity(entity, "ha-sync");
       }

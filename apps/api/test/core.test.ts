@@ -87,30 +87,6 @@ describe("HomePivot P0 核心闭环", () => {
     expect(blocked.json().status).toBe("rejected");
   });
 
-  it("实体来源随同步落库，状态变化后仍然保留", async () => {
-    const { app } = await setup();
-    await app.inject({ method: "POST", url: "/api/v1/entities/sync", headers: adminHeaders });
-
-    const first = await app.inject({ method: "GET", url: "/api/v1/entities", headers: adminHeaders });
-    const sources = new Map((first.json() as Array<{ id: string; source: string }>).map((item) => [item.id, item.source]));
-    expect(sources.get("light.living")).toBe("xiaomi_miio");
-    expect(sources.get("fan.bedroom")).toBe("mqtt");
-    expect(sources.get("cover.window")).toBe("tuya");
-    expect(sources.get("climate.hall")).toBe("zha");
-
-    await app.inject({
-      method: "POST",
-      url: "/api/v1/mock/entities/light.living/state",
-      headers: adminHeaders,
-      payload: { state: "on" }
-    });
-    const second = await app.inject({ method: "GET", url: "/api/v1/entities", headers: adminHeaders });
-    const light = (second.json() as Array<{ id: string; source: string; state: string }>)
-      .find((item) => item.id === "light.living");
-    expect(light?.state).toBe("on");
-    expect(light?.source).toBe("xiaomi_miio");
-  });
-
   it("规则默认仅建议，授权后才会自动执行", async () => {
     const { app } = await setup();
     await app.inject({ method: "POST", url: "/api/v1/entities/sync", headers: adminHeaders });

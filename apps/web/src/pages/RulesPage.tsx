@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { useLive } from "../live-context";
-import { filterBySource, groupBySource, listSources } from "../entity-sources";
 import {
   EmptyState,
   Icon,
@@ -12,7 +11,7 @@ import {
   type Tone
 } from "../components/ui";
 
-interface Entity { id: string; name: string; domain: string; source?: string }
+interface Entity { id: string; name: string; domain: string }
 interface RuleCondition { entityId: string; operator: string; value: string | number }
 interface RuleTimeTrigger { kind: "clock" | "sun"; at: string; offsetMinutes?: number }
 interface Rule {
@@ -95,7 +94,6 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const [runs, setRuns] = useState<RuleRun[]>([]);
   const [name, setName] = useState("");
   const [conditions, setConditions] = useState<FormCondition[]>([{ entityId: "", operator: "eq", value: "on" }]);
-  const [entitySource, setEntitySource] = useState("all");
   const [triggerType, setTriggerType] = useState<"state" | "time">("state");
   const [timeKind, setTimeKind] = useState<"clock" | "sun">("clock");
   const [clockAt, setClockAt] = useState("07:30");
@@ -311,24 +309,6 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
   const entityName = (id: string) => entities.find((entity) => entity.id === id)?.name ?? id;
   const ruleName = (id: string) => rules.find((rule) => rule.id === id)?.name ?? id;
 
-  // 条件与动作共用同一个来源筛选；已选实体即使被筛掉也保留为单独选项，避免静默改值。
-  const sourceOptions = listSources(entities);
-  const entityGroups = groupBySource(filterBySource(entities, entitySource));
-  function entityOptions(currentId: string) {
-    const present = entityGroups.some((group) => group.items.some((entity) => entity.id === currentId));
-    return (
-      <>
-        {currentId && !present && <option value={currentId}>{entityName(currentId)}</option>}
-        {entityGroups.length === 0 && <option value="">该来源下暂无实体</option>}
-        {entityGroups.map((group) => (
-          <optgroup key={group.source} label={`${group.label}（${group.items.length}）`}>
-            {group.items.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
-          </optgroup>
-        ))}
-      </>
-    );
-  }
-
   return (
     <div className="stack">
       <PageHeader
@@ -402,7 +382,10 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                       condition: { ...draft.condition, entityId: event.target.value }
                     })}
                   >
-                    {entityOptions(draft.condition.entityId)}
+                    {!entities.some((entity) => entity.id === draft.condition.entityId) && (
+                      <option value={draft.condition.entityId}>{draft.condition.entityId}</option>
+                    )}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
                   </select>
                 </label>
                 <label className="field">
@@ -441,7 +424,10 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                       action: { ...draft.action, entityId: event.target.value }
                     })}
                   >
-                    {entityOptions(draft.action.entityId)}
+                    {!entities.some((entity) => entity.id === draft.action.entityId) && (
+                      <option value={draft.action.entityId}>{draft.action.entityId}</option>
+                    )}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
                   </select>
                 </label>
                 <label className="field">
@@ -508,19 +494,6 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                 </select>
               </label>
 
-              <label className="field">
-                <span>实体来源筛选</span>
-                <select value={entitySource} onChange={(event) => setEntitySource(event.target.value)}>
-                  <option value="all">全部来源</option>
-                  {sourceOptions.map((option) => (
-                    <option key={option.source} value={option.source}>
-                      {option.label}（{option.count}）
-                    </option>
-                  ))}
-                </select>
-                <small>只影响条件与动作下拉的分组，不会改动已选实体。</small>
-              </label>
-
               {triggerType === "time" && (
                 <div className="field-row">
                   <label className="field">
@@ -563,7 +536,8 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                         value={condition.entityId}
                         onChange={(event) => updateCondition(index, { entityId: event.target.value })}
                       >
-                        {entityOptions(condition.entityId)}
+                        {entities.length === 0 && <option value="">暂无实体</option>}
+                        {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
                       </select>
                     </label>
                     <label className="field">
@@ -602,7 +576,8 @@ export function RulesPage({ isAdmin }: { isAdmin: boolean }) {
                 <label className="field">
                   <span>执行实体</span>
                   <select value={actionId} onChange={(event) => setActionId(event.target.value)}>
-                    {entityOptions(actionId)}
+                    {entities.length === 0 && <option value="">暂无实体</option>}
+                    {entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
                   </select>
                 </label>
                 <label className="field">

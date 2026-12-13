@@ -419,8 +419,6 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
   app.get("/api/v1/entities", async (request) => {
     requireUser(context, request);
     const rows = context.store.db.prepare("SELECT * FROM entities ORDER BY id").all() as Array<Record<string, unknown>>;
-    // 来源随实体返回，仅用于界面分组与筛选；缺项按 unknown 处理，不影响实体 ID 与已有引用。
-    const sources = context.store.getSetting<Record<string, string>>("entitySources", {});
     return rows.map((row) => ({
       id: String(row.id),
       domain: String(row.domain),
@@ -428,8 +426,7 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
       area: row.area ? String(row.area) : null,
       state: String(row.state),
       attributes: parseJson(row.attributes, {}),
-      updatedAt: String(row.updated_at),
-      source: sources[String(row.id)] ?? "unknown"
+      updatedAt: String(row.updated_at)
     } satisfies Entity));
   });
 
