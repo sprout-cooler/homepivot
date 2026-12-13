@@ -205,6 +205,7 @@ HomePivot 家枢是运行在 fnOS 上（也支持 Docker 部署）的家庭设�
 - `infra/docker`：普通 Docker 部署文件。
 - `scripts`：构建、检查、假网关与发布辅助脚本。
 - `docs`：架构、接口、数据和验证文档。
+- [docs/floorplan-architecture.md](docs/floorplan-architecture.md)：户型（2D 平面 + 3D 视图）数据模型演进、踩坑记录、不变量、交互约定与验证方法；改户型前先读。
 - `releases`：最终安装包与构建记录。
 
 ## 开发命令
