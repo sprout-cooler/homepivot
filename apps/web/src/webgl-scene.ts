@@ -13,12 +13,14 @@ import {
   wallEndExtensions,
   wallPanelsFor,
   wallPointAt,
-  wallVisibleHeights,
+  wallTopAt,
+  wallTopHeights,
   type SceneModel,
   type SceneOpening,
   type ScenePoint,
   type SceneWall,
-  type WallEndExtension
+  type WallEndExtension,
+  type WallTop
 } from "./scene-model";
 import { MAX_SHADOW_LIGHTS, deviceLightTarget, kelvinToRgb } from "./lighting";
 
@@ -239,10 +241,22 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   }
 
   const shellGroup = new THREE.Group();
+  const shellWallGroup = new THREE.Group();
   const furnitureGroup = new THREE.Group();
   const deviceGroup = new THREE.Group();
   const lightGroup = new THREE.Group();
-  scene.add(shellGroup, furnitureGroup, deviceGroup, lightGroup);
+  scene.add(shellGroup, shellWallGroup, furnitureGroup, deviceGroup, lightGroup);
+  // 墙身材质按颜色缓存：剖切高度变化时只重建几何，材质与着色器保持复用。
+  const materialCache = new Map<string, THREE.Material>();
+  function cachedMaterial<T extends THREE.Material>(key: string, create: () => T): T {
+    const existing = materialCache.get(key) as T | undefined;
+    if (existing) {
+      return existing;
+    }
+    const created = create();
+    materialCache.set(key, created);
+    return created;
+  }
 
   const hemisphere = new THREE.HemisphereLight(0x8ea6ff, 0x0b0e17, 0.42);
   const moon = new THREE.DirectionalLight(0xa9c0ff, 0.6);
@@ -265,7 +279,9 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   let azimuth = Math.PI / 4;
   let pitch = 0.95;
   let distance = 24;
-  let cutawaySector = Number.NaN;
+  /** 当前已应用的墙顶高度；剖切变化超过半像素才重建墙体几何。 */
+  let appliedTops = new Map<string, WallTop>();
+  let lastWallBuildAt = 0;
   const focus = new THREE.Vector3();
 
   let disposed = false;
@@ -362,44 +378,82 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   }
 
   /**
-   * 墙段挤出：盒子顶面换成深色墙帽，剖切后的墙体像被刀切开一样有厚度；
-   * 阳角两端各补半个墙厚，转角才不会漏缝（共线续接处不补，避免墙耳）。
+   * 单块墙板的挤出体：顶面沿墙线斜切（两端高度不同），底面平整。
+   * 法线按面写死分组，顶面单独一组用墙帽材质，剖切斜口也有厚度。
    */
-  function addWall(wall: SceneWall, visibleHeight: number, extension: WallEndExtension): void {
-    const thicknessPx = Math.max(0.02, model.wallThickness);
-    const thickness = thicknessPx * model.unitScale;
-    const panels = wallPanelsFor(wall, visibleHeight);
+  function wallPanelGeometry(
+    lengthM: number,
+    heightStartM: number,
+    heightEndM: number,
+    thicknessM: number
+  ): THREE.BufferGeometry {
+    const half = Math.max(0.005, thicknessM / 2);
+    const x0 = -lengthM / 2;
+    const x1 = lengthM / 2;
+    const positions: number[] = [];
+    const quad = (a: number[], b: number[], c: number[], d: number[]): void => {
+      positions.push(...a, ...b, ...c, ...a, ...c, ...d);
+    };
+    const b0 = [x0, 0, -half];
+    const b1 = [x1, 0, -half];
+    const b2 = [x1, 0, half];
+    const b3 = [x0, 0, half];
+    const t0 = [x0, heightStartM, -half];
+    const t1 = [x1, heightEndM, -half];
+    const t2 = [x1, heightEndM, half];
+    const t3 = [x0, heightStartM, half];
+    // 两个侧面、底面与两个端面共用墙身材质。
+    quad(b0, t0, t1, b1);
+    quad(b2, t2, t3, b3);
+    quad(b0, b1, b2, b3);
+    quad(b3, t3, t0, b0);
+    quad(b1, t1, t2, b2);
+    const sideCount = positions.length / 3;
+    // 顶面单独一组，换成深色墙帽。
+    quad(t0, t3, t2, t1);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    geometry.addGroup(0, sideCount, 0);
+    geometry.addGroup(sideCount, positions.length / 3 - sideCount, 1);
+    return geometry;
+  }
+
+  /**
+   * 墙段挤出：墙厚取该墙自己的厚度（共享墙更薄），剖切后的墙体像被刀切开一样
+   * 有厚度；转角与 T 接按邻墙半厚外扩，收口处不留缺口也不长出墙耳。
+   */
+  function addWall(wall: SceneWall, top: WallTop, extension: WallEndExtension): void {
+    const thickness = wall.thickness * model.unitScale;
+    const panels = wallPanelsFor(wall, top);
     const rotation = -Math.atan2(wall.b.y - wall.a.y, wall.b.x - wall.a.x);
-    const side = new THREE.MeshStandardMaterial({
-      color: wallSideColor(wall, visibleHeight),
-      roughness: 0.95,
-      metalness: 0.02
-    });
-    const cap = new THREE.MeshStandardMaterial({
+    const side = cachedMaterial(`wall-side:${wallSideColor(wall, Math.max(top.start, top.end))}`, () => (
+      new THREE.MeshStandardMaterial({
+        color: wallSideColor(wall, Math.max(top.start, top.end)),
+        roughness: 0.95,
+        metalness: 0.02
+      })
+    ));
+    const cap = cachedMaterial(`wall-cap:${model.palette.wallTop}`, () => new THREE.MeshStandardMaterial({
       color: model.palette.wallTop,
       roughness: 0.82,
       metalness: 0.04
-    });
-    const materials = [side, side, cap, side, side, side];
+    }));
+    const materials = [side, cap];
     for (const panel of panels) {
-      let u0 = panel.u0;
-      let u1 = panel.u1;
-      if (panels[0] === panel && extension.start) {
-        u0 -= thicknessPx / 2;
-      }
-      if (panels[panels.length - 1] === panel && extension.end) {
-        u1 += thicknessPx / 2;
-      }
+      const u0 = panel.u0 <= 0.5 ? panel.u0 - extension.start : panel.u0;
+      const u1 = panel.u1 >= wall.length - 0.5 ? panel.u1 + extension.end : panel.u1;
       const length = Math.max(0.01, (u1 - u0) * model.unitScale);
-      const height = Math.max(0.01, (panel.z1 - panel.z0) * model.unitScale);
+      const heightStart = Math.max(0.005, (panel.z1 - panel.z0) * model.unitScale);
+      const heightEnd = Math.max(0.005, ((panel.z1End ?? panel.z1) - panel.z0) * model.unitScale);
       const center = wallPointAt(wall, (u0 + u1) / 2, 0);
       const world = toWorld(center.x, center.y);
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(length, height, thickness), materials);
-      mesh.position.set(world.x, (panel.z0 + panel.z1) / 2 * model.unitScale, world.z);
+      const mesh = new THREE.Mesh(wallPanelGeometry(length, heightStart, heightEnd, thickness), materials);
+      mesh.position.set(world.x, panel.z0 * model.unitScale, world.z);
       mesh.rotation.y = rotation;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
-      shellGroup.add(mesh);
+      shellWallGroup.add(mesh);
     }
   }
 
@@ -433,7 +487,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     shellGroup.add(mesh);
   }
 
-  function openingTransform(wall: SceneWall, opening: SceneOpening): {
+  function openingTransform(wall: SceneWall, opening: SceneOpening, localTop: number): {
     group: THREE.Group;
     width: number;
     sill: number;
@@ -449,16 +503,16 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       group,
       width: Math.max(0.01, (opening.u1 - opening.u0) * model.unitScale),
       sill: opening.sill * model.unitScale,
-      head: opening.head * model.unitScale
+      head: Math.min(opening.head, localTop) * model.unitScale
     };
   }
 
-  function addWindow(wall: SceneWall, opening: SceneOpening): void {
-    const { group, width, sill, head } = openingTransform(wall, opening);
+  function addWindow(wall: SceneWall, opening: SceneOpening, localTop: number): void {
+    const { group, width, sill, head } = openingTransform(wall, opening, localTop);
     const height = Math.max(0.01, head - sill);
     const glass = new THREE.Mesh(
       new THREE.BoxGeometry(width - 0.03, height - 0.03, GLASS_THICKNESS),
-      new THREE.MeshPhysicalMaterial({
+      cachedMaterial(`glass:${model.theme}`, () => new THREE.MeshPhysicalMaterial({
         color: model.palette.glass,
         emissive: model.palette.glass,
         emissiveIntensity: model.theme === "light" ? 0.08 : 0.26,
@@ -466,17 +520,17 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         opacity: model.theme === "light" ? 0.32 : 0.2,
         roughness: 0.06,
         metalness: 0.1
-      })
+      }))
     );
     glass.position.y = sill + height / 2;
     group.add(glass);
 
-    const frameMaterial = new THREE.MeshStandardMaterial({
+    const frameMaterial = cachedMaterial(`frame:${model.palette.frame}`, () => new THREE.MeshStandardMaterial({
       color: model.palette.frame,
       roughness: 0.45,
       metalness: 0.18
-    });
-    const barDepth = Math.max(0.05, model.wallThickness * model.unitScale * 0.9);
+    }));
+    const barDepth = Math.max(0.05, wall.thickness * model.unitScale * 0.9);
     const horizontal = new THREE.BoxGeometry(width, FRAME_BAR, barDepth);
     const top = new THREE.Mesh(horizontal, frameMaterial);
     top.position.set(0, head - FRAME_BAR / 2, 0);
@@ -491,18 +545,19 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       bar.castShadow = true;
       group.add(bar);
     }
-    shellGroup.add(group);
+    shellWallGroup.add(group);
   }
 
-  function addOpenings(wall: SceneWall, visibleHeight: number): void {
+  function addOpenings(wall: SceneWall, top: WallTop): void {
     // 门洞只留墙上的缺口：剖切后门扇会挡住视线，参考实现也只在远侧保留门扇。
     for (const opening of wall.openings) {
-      const head = Math.min(opening.head, visibleHeight);
-      if (head - opening.sill < 0.5 || opening.sill >= visibleHeight - 0.5) {
+      const localTop = wallTopAt(top, wall, (opening.u0 + opening.u1) / 2);
+      const head = Math.min(opening.head, localTop);
+      if (head - opening.sill < 0.5 || opening.sill >= localTop - 0.5) {
         continue;
       }
       if (opening.kind === "window") {
-        addWindow(wall, opening);
+        addWindow(wall, opening, localTop);
       }
     }
   }
@@ -608,6 +663,25 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     }
   }
 
+  function buildWallShell(): void {
+    // 只重建墙体（几何随剖切高度变化），地面与家具保持不动。
+    shellWallGroup.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+      }
+    });
+    shellWallGroup.clear();
+    const tops = wallTopHeights(model.walls, model.cutaway, model.bounds);
+    const extensions = wallEndExtensions(model.walls);
+    for (const wall of model.walls) {
+      const top = tops.get(wall.id) ?? { start: wall.height, end: wall.height };
+      addWall(wall, top, extensions.get(wall.id) ?? { start: 0, end: 0 });
+      addOpenings(wall, top);
+    }
+    appliedTops = tops;
+    renderer.shadowMap.needsUpdate = true;
+  }
+
   function buildShell(): void {
     disposeObject(shellGroup);
     shellGroup.clear();
@@ -615,15 +689,9 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     for (const [index, room] of model.rooms.entries()) {
       addFloor(room.outline, index, floorKindForRoom(room.name));
     }
-    const heights = wallVisibleHeights(model.walls, model.cutaway, model.bounds);
-    const extensions = wallEndExtensions(model.walls);
-    for (const wall of model.walls) {
-      const visibleHeight = heights.get(wall.id) ?? wall.height;
-      addWall(wall, visibleHeight, extensions.get(wall.id) ?? { start: false, end: false });
-      addOpenings(wall, visibleHeight);
-    }
+    appliedTops = new Map();
+    buildWallShell();
     buildFurnitureGroup();
-    renderer.shadowMap.needsUpdate = true;
   }
 
   function buildDevices(): void {
@@ -1037,19 +1105,34 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     frameHandle = window.requestAnimationFrame(animate);
     const dt = lastFrame === 0 ? 0.016 : Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
-    // 剖切方向按 22.5° 扇区取中心角：拖动时高度平滑变化，停下时不重建几何。
-    const sector = Math.round(azimuth / (Math.PI / 8));
-    if (sector !== cutawaySector) {
-      cutawaySector = sector;
-      const angle = (sector * Math.PI) / 8;
-      model = {
-        ...model,
-        cutaway: {
-          ...model.cutaway,
-          cameraDir: { x: Math.sin(angle), y: Math.cos(angle) }
+    // 剖切方向跟随当前方位角：墙顶高度是节点位置的连续函数，方位角每变一点
+    // 高度就跟着斜切一点；只有高度变化超过半像素才重建墙体几何，避免每帧重建。
+    const cameraDir = { x: Math.sin(azimuth), y: Math.cos(azimuth) };
+    if (now - lastWallBuildAt > 24) {
+      const next = wallTopHeights(
+        model.walls,
+        { ...model.cutaway, cameraDir },
+        model.bounds
+      );
+      let changed = appliedTops.size !== next.size;
+      if (!changed) {
+        for (const [id, top] of next) {
+          const applied = appliedTops.get(id);
+          if (
+            !applied
+            || Math.abs(applied.start - top.start) > 0.5
+            || Math.abs(applied.end - top.end) > 0.5
+          ) {
+            changed = true;
+            break;
+          }
         }
-      };
-      buildShell();
+      }
+      if (changed) {
+        lastWallBuildAt = now;
+        model = { ...model, cutaway: { ...model.cutaway, cameraDir } };
+        buildWallShell();
+      }
     }
     applyCamera();
     easeLights(dt);
@@ -1089,7 +1172,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       entityMap = new Map(entities.map((entity) => [entity.id, entity]));
       const spanChanged = Math.abs(houseSpan() - previousSpan) > previousSpan * 0.12;
       frameModel(spanChanged);
-      cutawaySector = Number.NaN;
+      appliedTops = new Map();
       buildShell();
       buildDevices();
       applyTheme();
@@ -1127,6 +1210,16 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       canvas.removeEventListener("pointercancel", onPointerCancel);
       canvas.removeEventListener("wheel", onWheel);
       disposeObject(shellGroup);
+      shellWallGroup.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.geometry.dispose();
+        }
+      });
+      shellWallGroup.clear();
+      for (const material of materialCache.values()) {
+        material.dispose();
+      }
+      materialCache.clear();
       disposeObject(furnitureGroup);
       disposeObject(deviceGroup);
       disposeObject(lightGroup);

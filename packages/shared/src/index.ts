@@ -1012,6 +1012,8 @@ export interface LayoutWall {
   /** 单位法向量，指向第一个房间的外侧。 */
   normal: LayoutPoint;
   length: number;
+  /** 该墙段自身的墙厚（米）；缺省跟随布局 wallThicknessM。 */
+  thicknessM?: number | null;
 }
 
 export interface LayoutRoomOverlap {
@@ -1394,7 +1396,10 @@ export function hydrateLayoutWalls(
       roomIds: [...edge.roomIds],
       kind: edge.roomIds.length > 1 ? "shared" : "exterior",
       normal: { x: nx, y: ny },
-      length
+      length,
+      thicknessM: Number.isFinite(edge.thicknessM) && (edge.thicknessM as number) > 0
+        ? (edge.thicknessM as number)
+        : null
     });
   }
   walls.sort((left, right) => (

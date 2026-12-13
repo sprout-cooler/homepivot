@@ -3,14 +3,16 @@ import {
   wallEndExtensions,
   wallPanelsFor,
   wallPointAt,
-  wallVisibleHeights,
+  wallTopAt,
+  wallTopHeights,
   type SceneDeviceInput,
   type SceneOpening,
   type SceneLayoutInput,
   type ScenePanel,
   type ScenePoint,
   type SceneWall,
-  type WallEndExtension
+  type WallEndExtension,
+  type WallTop
 } from "./scene-model";
 import type { LayoutRoomOverlap } from "../../../packages/shared/src/index";
 
@@ -119,24 +121,32 @@ function quadrilateral(a: ScenePointZ, b: ScenePointZ, c: ScenePointZ, d: SceneP
 function wallFaces(
   wall: SceneWall,
   panels: ScenePanel[],
-  thickness: number,
-  height: number,
   extension: WallEndExtension
 ): Plan3DFace[] {
-  const half = thickness / 2;
+  const half = wall.thickness / 2;
   const faces: Plan3DFace[] = [];
   panels.forEach((panel, index) => {
-    // 阳角补半墙厚，和 WebGL 的端头收口保持一致。
-    const u0 = index === 0 && extension.start ? panel.u0 - half : panel.u0;
-    const u1 = index === panels.length - 1 && extension.end ? panel.u1 + half : panel.u1;
+    // 阳角/T 接补到邻墙远侧面，和 WebGL 的端头收口保持一致。
+    const u0 = panel.u0 <= 0.5 ? panel.u0 - extension.start : panel.u0;
+    const u1 = panel.u1 >= wall.length - 0.5 ? panel.u1 + extension.end : panel.u1;
+    const z0 = panel.z0;
+    // 顶面沿墙线斜切：两端各取墙板自己的 z1 / z1End。
+    const z1 = panel.z1;
+    const z1End = panel.z1End ?? z1;
     const corners = [
       wallPointAt(wall, u0, -half),
       wallPointAt(wall, u1, -half),
       wallPointAt(wall, u1, half),
       wallPointAt(wall, u0, half)
     ];
-    const bottom = corners.map((corner) => ({ ...corner, z: panel.z0 } as ScenePointZ));
-    const top = corners.map((corner) => ({ ...corner, z: panel.z1 } as ScenePointZ));
+    const bottom = corners.map((corner) => ({ ...corner, z: z0 } as ScenePointZ));
+    // 收口段沿用墙板端部高度（与斜切顶面在端点处等高），不会多出墙耳。
+    const topCorners = [
+      { ...corners[0], z: z1 },
+      { ...corners[1], z: z1End },
+      { ...corners[2], z: z1End },
+      { ...corners[3], z: z1 }
+    ] as ScenePointZ[];
     const depth = planDepth(corners);
     const shared = wall.kind === "shared" ? " room-3d-wall-shared" : "";
     const sideA = wallClassName(-wall.normal.x, -wall.normal.y);
@@ -145,25 +155,24 @@ function wallFaces(
 
     faces.push({
       id: `${base}-a`,
-      points: quadrilateral(bottom[0], bottom[1], top[1], top[0]),
+      points: quadrilateral(bottom[0], bottom[1], topCorners[1], topCorners[0]),
       className: `room-3d-wall ${sideA}${shared}`,
       depth
     });
     faces.push({
       id: `${base}-b`,
-      points: quadrilateral(bottom[3], bottom[2], top[2], top[3]),
+      points: quadrilateral(bottom[3], bottom[2], topCorners[2], topCorners[3]),
       className: `room-3d-wall ${sideB}${shared}`,
       depth: depth + 0.001
     });
-    if (panel.z1 >= height - 0.5) {
-      faces.push({
-        id: `${base}-top`,
-        points: quadrilateral(top[0], top[1], top[2], top[3]),
-        className: "room-3d-wall-top",
-        depth: depth + 0.002
-      });
-    }
-    if (panel.z0 > 0.5) {
+    // 剖切后的墙顶始终补一个盖面，斜切处也有厚度。
+    faces.push({
+      id: `${base}-top`,
+      points: quadrilateral(topCorners[0], topCorners[1], topCorners[2], topCorners[3]),
+      className: "room-3d-wall-top",
+      depth: depth + 0.002
+    });
+    if (z0 > 0.5) {
       faces.push({
         id: `${base}-sill`,
         points: quadrilateral(bottom[0], bottom[3], bottom[2], bottom[1]),
@@ -175,9 +184,9 @@ function wallFaces(
   return faces;
 }
 
-function openingFaces(opening: SceneOpening, wall: SceneWall, height: number): Plan3DFace[] {
-  const sill = Math.min(opening.sill, height);
-  const head = Math.min(opening.head, height);
+function openingFaces(opening: SceneOpening, wall: SceneWall, top: WallTop): Plan3DFace[] {
+  const sill = Math.min(opening.sill, Math.max(top.start, top.end));
+  const head = Math.min(opening.head, wallTopAt(top, wall, (opening.u0 + opening.u1) / 2));
   if (head - sill < 0.5) {
     return [];
   }
@@ -375,25 +384,16 @@ export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = 
     };
   });
 
-  const heights = wallVisibleHeights(model.walls, model.cutaway, model.bounds);
+  const tops = wallTopHeights(model.walls, model.cutaway, model.bounds);
   const extensions = wallEndExtensions(model.walls);
   for (const wall of model.walls) {
-    const visibleHeight = heights.get(wall.id) ?? wall.height;
-    const panels = wallPanelsFor(wall, visibleHeight);
-    for (const face of wallFaces(
-      wall,
-      panels,
-      model.wallThickness,
-      visibleHeight,
-      extensions.get(wall.id) ?? { start: false, end: false }
-    )) {
+    const top = tops.get(wall.id) ?? { start: wall.height, end: wall.height };
+    const panels = wallPanelsFor(wall, top);
+    for (const face of wallFaces(wall, panels, extensions.get(wall.id) ?? { start: 0, end: 0 })) {
       faces.push(face);
     }
     for (const opening of wall.openings) {
-      if (opening.sill >= visibleHeight - 0.5) {
-        continue;
-      }
-      for (const face of openingFaces(opening, wall, visibleHeight)) {
+      for (const face of openingFaces(opening, wall, top)) {
         faces.push(face);
       }
     }

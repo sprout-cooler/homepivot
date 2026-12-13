@@ -2,7 +2,8 @@ import {
   DEFAULT_WALL_HEIGHT_M,
   DEFAULT_WALL_THICKNESS_M,
   FALLBACK_METERS_PER_PIXEL,
-  buildLayoutWalls,
+  findRoomOverlaps,
+  layoutWallsFor,
   pointInRoom,
   resolveOpenings,
   roomAreaSquareMeters,
@@ -13,8 +14,11 @@ import {
   type LayoutOpening,
   type LayoutPoint,
   type LayoutRoom,
-  type LayoutRoomOverlap
+  type LayoutRoomOverlap,
+  type LayoutWallEdge,
+  type LayoutWallNode
 } from "../../../packages/shared/src/index";
+import { wallThicknessFor } from "./plan-render";
 import { furnitureCatalogEntry, furnitureColor } from "./furniture-catalog";
 
 /**
@@ -38,6 +42,9 @@ export interface SceneLayoutInput {
   height: number;
   rooms: LayoutRoom[];
   devices: SceneDeviceInput[];
+  /** 持久化墙图：墙段、节点与每段墙厚，是 3D 墙体的唯一几何来源。 */
+  wallNodes?: LayoutWallNode[] | null;
+  walls?: LayoutWallEdge[] | null;
   openings?: LayoutOpening[] | null;
   furniture?: LayoutFurniture[] | null;
   wallHeightM?: number | null;
@@ -51,12 +58,21 @@ export interface ScenePoint {
   y: number;
 }
 
-/** 墙板矩形：沿墙方向的像素区间 + 高度区间。 */
+/** 墙板区间：沿墙方向的像素区间 + 底高 + 两端顶面高度。 */
 export interface ScenePanel {
   u0: number;
   u1: number;
   z0: number;
+  /** 顶面在 u0 处的高度。 */
   z1: number;
+  /** 顶面在 u1 处的高度；缺省与 z1 相同（平顶）。 */
+  z1End?: number;
+}
+
+/** 一段墙的顶面高度：沿墙线从 start 线性过渡到 end。 */
+export interface WallTop {
+  start: number;
+  end: number;
 }
 
 /** 已挂载到墙上的门窗洞口，坐标为沿墙像素区间与高度区间。 */
@@ -81,8 +97,12 @@ export interface SceneWall {
   length: number;
   kind: "exterior" | "shared";
   roomIds: string[];
+  /** 该墙的可见墙厚（画布像素）：外墙全厚、共享墙 0.62 倍，与 2D 墙带一致。 */
+  thickness: number;
   /** 完整墙高（画布像素）；实际可见高度由剖切决定。 */
   height: number;
+  /** 剖切后的顶面高度，沿墙线线性过渡。 */
+  top: WallTop;
   openings: SceneOpening[];
 }
 
@@ -267,92 +287,17 @@ export function buildCutaway(
   return { curbHeight, interiorHeight, cameraDir: normalizeDirection(cameraDir) };
 }
 
-/** 同一条墙线上首尾相接的一段墙链；剖切高度必须整链一致，否则会留下断头墙片。 */
-export interface WallChain {
-  walls: SceneWall[];
-  /** 链中点（画布坐标），用于判断墙链落在剖切面的哪一侧。 */
-  midpoint: ScenePoint;
-}
-
-function chainMidpoint(ux: number, uy: number, offset: number, t0: number, t1: number): ScenePoint {
-  const mid = (t0 + t1) / 2;
-  // 直线上的垂足 plus 链中点：n = (-uy, ux)，垂足 = offset * n。
-  return { x: -uy * offset + ux * mid, y: ux * offset + uy * mid };
+function wallNodeKey(point: ScenePoint): string {
+  return `${Math.round(point.x * 2)},${Math.round(point.y * 2)}`;
 }
 
 /**
- * 把共线且首尾相接的墙合并成墙链。
+ * 每个墙角节点在剖切方向上的「远近度」：0 为离相机最近，1 为最远。
  *
- * 房间边界被交叉点切成很多原子墙段，如果逐段判断剖切高度，同一条墙上会出现
- * 半截整高、半截矮墙的落差，在 3D 里就是悬空的断头墙片，所以这里先归链。
+ * 剖切面是过户型中心、垂直于相机方向的平面；远近度只由节点位置决定，是随
+ * 方位角连续变化的平滑量。
  */
-export function wallChains(walls: readonly SceneWall[]): WallChain[] {
-  const groups = new Map<string, {
-    ux: number;
-    uy: number;
-    offset: number;
-    entries: Array<{ wall: SceneWall; t0: number; t1: number }>;
-  }>();
-  for (const wall of walls) {
-    const length = Math.hypot(wall.b.x - wall.a.x, wall.b.y - wall.a.y);
-    if (length <= 1e-6) {
-      continue;
-    }
-    let ux = (wall.b.x - wall.a.x) / length;
-    let uy = (wall.b.y - wall.a.y) / length;
-    // 方向统一到同一侧，反向书写的墙段才能落到同一条直线上。
-    if (ux < -1e-3 || (Math.abs(ux) <= 1e-3 && uy < 0)) {
-      ux = -ux;
-      uy = -uy;
-    }
-    const offset = ux * wall.a.y - uy * wall.a.x;
-    const key = `${Math.round(ux * 200)},${Math.round(uy * 200)},${Math.round(offset * 2)}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = { ux, uy, offset, entries: [] };
-      groups.set(key, group);
-    }
-    const t0 = ux * wall.a.x + uy * wall.a.y;
-    const t1 = ux * wall.b.x + uy * wall.b.y;
-    group.entries.push({ wall, t0: Math.min(t0, t1), t1: Math.max(t0, t1) });
-  }
-
-  const chains: WallChain[] = [];
-  for (const group of groups.values()) {
-    group.entries.sort((left, right) => left.t0 - right.t0);
-    let walls: SceneWall[] = [];
-    let start = 0;
-    let end = Number.NEGATIVE_INFINITY;
-    for (const entry of group.entries) {
-      if (walls.length > 0 && entry.t0 - end <= 1) {
-        walls.push(entry.wall);
-        end = Math.max(end, entry.t1);
-      } else {
-        if (walls.length > 0) {
-          chains.push({ walls, midpoint: chainMidpoint(group.ux, group.uy, group.offset, start, end) });
-        }
-        walls = [entry.wall];
-        start = entry.t0;
-        end = entry.t1;
-      }
-    }
-    if (walls.length > 0) {
-      chains.push({ walls, midpoint: chainMidpoint(group.ux, group.uy, group.offset, start, end) });
-    }
-  }
-  return chains;
-}
-
-/**
- * 剖切后的墙体可见高度。
- *
- * 剖切面是过户型中心、垂直于相机方向的平面。墙链按中心在剖切面上的位置
- * 得到 0..1 的「远近度」：近侧统一削到 curbHeight，远侧外墙保持整高、
- * 内墙限高到 interiorHeight，中间用一段平滑过渡，避免整高墙和矮墙直接
- * 贴在一起留下悬空断头，也避免相机跨过临界角时墙体高度突跳。
- * 同一条墙线上的墙段永远是同一个高度，切口沿墙线闭合。
- */
-export function wallVisibleHeights(
+function wallNodeDepths(
   walls: readonly SceneWall[],
   cutaway: SceneCutaway,
   bounds: SceneBounds
@@ -368,40 +313,97 @@ export function wallVisibleHeights(
   const nearEdge = Math.min(...corners);
   const span = Math.max(1e-6, Math.max(...corners) - nearEdge);
 
-  const heights = new Map<string, number>();
-  for (const chain of wallChains(walls)) {
-    // distance：0 为离相机最远，1 为最近。
-    const distance = (project(chain.midpoint.x, chain.midpoint.y) - nearEdge) / span;
-    // 近侧（>60%）保持矮墙，远侧（<30%）到达限高，中间 30% 平滑过渡。
-    const t = clamp((0.6 - distance) / 0.3, 0, 1);
-    const blend = t * t * (3 - 2 * t);
-    const shared = chain.walls.some((wall) => wall.kind === "shared");
-    for (const wall of chain.walls) {
-      const far = shared ? cutaway.interiorHeight : wall.height;
-      const height = cutaway.curbHeight + (far - cutaway.curbHeight) * blend;
-      heights.set(wall.id, Math.min(wall.height, height));
+  const depths = new Map<string, number>();
+  for (const wall of walls) {
+    for (const point of [wall.a, wall.b]) {
+      const key = wallNodeKey(point);
+      if (depths.has(key)) {
+        continue;
+      }
+      // distance：0 为离相机最远，1 为最近；近侧（>60%）削到矮墙，
+      // 远侧（<30%）保留限高，中间 30% 平滑过渡。
+      const distance = (project(point.x, point.y) - nearEdge) / span;
+      const t = clamp((0.6 - distance) / 0.3, 0, 1);
+      depths.set(key, t * t * (3 - 2 * t));
     }
   }
-  return heights;
-}
-
-export interface WallEndExtension {
-  start: boolean;
-  end: boolean;
+  return depths;
 }
 
 /**
- * 每段墙两端是否需要向外补半个墙厚。
+ * 墙体朝向相机的程度：1 为正面朝向相机（需要被削掉），0 为侧向或背向（保留整高）。
  *
- * 只补「阳角」：同一端点上还接着另一段不共线的墙时，两段墙各补半厚，
- * 转角才是实心的；共线续接的端点不补，避免整高墙在矮墙上方留下凸出的墙耳。
+ * 娃娃屋剖切只削「挡在相机和室内之间」的那面墙；侧墙如果也按位置削，就会在
+ * 某些方位角整段塌成矮墙，看起来像墙凭空消失。这里用墙面法向与相机方向的
+ * 夹角做连续过渡，既不会整段突跳，也不会削掉不该削的墙。
+ */
+function wallFrontness(wall: Pick<SceneWall, "normal" | "kind">, cutaway: SceneCutaway): number {
+  if (wall.kind === "shared") {
+    // 内墙两侧都是室内，法向没有「朝外」的含义，只按位置远近削。
+    return 1;
+  }
+  const facing = wall.normal.x * cutaway.cameraDir.x + wall.normal.y * cutaway.cameraDir.y;
+  return clamp((facing - 0.2) / 0.45, 0, 1);
+}
+
+/**
+ * 每段墙的顶面高度（起点/终点分别取所在节点的高度）。
+ *
+ * 顶高 = 该墙限高 - 需要削掉的量 × 朝向程度；内墙再按 interiorHeight 封顶。
+ * 同一墙线上的墙段共用节点远近度与法向，因此整条墙线高度连续、没有台阶。
+ */
+export function wallTopHeights(
+  walls: readonly SceneWall[],
+  cutaway: SceneCutaway,
+  bounds: SceneBounds
+): Map<string, WallTop> {
+  const depths = wallNodeDepths(walls, cutaway, bounds);
+  const tops = new Map<string, WallTop>();
+  for (const wall of walls) {
+    const limit = wall.kind === "shared" ? Math.min(wall.height, cutaway.interiorHeight) : wall.height;
+    const frontness = wallFrontness(wall, cutaway);
+    const heightAt = (point: ScenePoint): number => {
+      const depth = depths.get(wallNodeKey(point)) ?? 1;
+      const target = cutaway.curbHeight + (limit - cutaway.curbHeight) * depth;
+      return limit - (limit - target) * frontness;
+    };
+    tops.set(wall.id, { start: heightAt(wall.a), end: heightAt(wall.b) });
+  }
+  return tops;
+}
+
+/** 墙顶在沿墙位置 u 处的高度；u 超出墙长时按端点高度夹取。 */
+export function wallTopAt(
+  top: number | WallTop,
+  wall: Pick<SceneWall, "length">,
+  u: number
+): number {
+  if (typeof top === "number") {
+    return top;
+  }
+  const length = wall.length > 1e-6 ? wall.length : 0;
+  const t = length > 0 ? clamp(u / length, 0, 1) : 0;
+  return top.start + (top.end - top.start) * t;
+}
+
+/** 墙端向外补的长度（画布像素）；0 表示不补。 */
+export interface WallEndExtension {
+  start: number;
+  end: number;
+}
+
+/**
+ * 每段墙两端需要向外补的长度。
+ *
+ * 端点是「阳角」或「T 接」时补到邻墙的远侧面（邻墙半厚），转角与 T 接因此
+ * 闭合且不出现凸出的墙耳；共线续接的端点不补（墙体本来就连着），悬空端点
+ * 也不补，避免在墙头多出一截。
  */
 export function wallEndExtensions(walls: readonly SceneWall[]): Map<string, WallEndExtension> {
   const byPoint = new Map<string, SceneWall[]>();
-  const keyOf = (point: ScenePoint): string => `${Math.round(point.x * 2)},${Math.round(point.y * 2)}`;
   for (const wall of walls) {
     for (const point of [wall.a, wall.b]) {
-      const key = keyOf(point);
+      const key = wallNodeKey(point);
       const list = byPoint.get(key);
       if (list) {
         list.push(wall);
@@ -418,19 +420,23 @@ export function wallEndExtensions(walls: readonly SceneWall[]): Map<string, Wall
     const length = Math.hypot(dx, dy) || 1;
     const ux = dx / length;
     const uy = dy / length;
-    const corner = (point: ScenePoint): boolean => {
-      const others = byPoint.get(keyOf(point)) ?? [];
-      return others.some((other) => {
-        if (other.id === wall.id) {
-          return false;
-        }
+    const extensionAt = (point: ScenePoint): number => {
+      const others = (byPoint.get(wallNodeKey(point)) ?? []).filter((other) => other.id !== wall.id);
+      let collinear = false;
+      let reach = 0;
+      for (const other of others) {
         const ox = other.b.x - other.a.x;
         const oy = other.b.y - other.a.y;
         const otherLength = Math.hypot(ox, oy) || 1;
-        return Math.abs(ux * (oy / otherLength) - uy * (ox / otherLength)) > 0.05;
-      });
+        if (Math.abs(ux * (oy / otherLength) - uy * (ox / otherLength)) <= 0.05) {
+          collinear = true;
+          continue;
+        }
+        reach = Math.max(reach, other.thickness / 2);
+      }
+      return collinear ? 0 : reach;
     };
-    result.set(wall.id, { start: corner(wall.a), end: corner(wall.b) });
+    result.set(wall.id, { start: extensionAt(wall.a), end: extensionAt(wall.b) });
   }
   return result;
 }
@@ -452,44 +458,53 @@ export function wallPointAt(
 
 /**
  * 把墙按洞口切成墙板：洞口左右保留整高，洞口上方保留过梁、下方保留窗台。
- * 高度按传入的可见墙高裁剪，剖切后的矮墙不会留下悬空的过梁。
+ * 顶面高度沿墙线插值（top 可以是单值，也可以是两端不同的斜切），过梁与窗台
+ * 都按洞口两端的实际墙顶裁剪，剖切后的矮墙不会留下悬空的过梁。
  */
 export function wallPanelsFor(
   wall: Pick<SceneWall, "length" | "openings">,
-  height: number
+  top: number | WallTop
 ): ScenePanel[] {
+  const topAt = (u: number): number => wallTopAt(top, wall, u);
   const sorted = wall.openings
     .map((opening) => {
-      const sill = clamp(opening.sill, 0, height);
-      const head = clamp(opening.head, sill + 6, height);
-      return {
-        u0: clamp(opening.u0, 0, wall.length),
-        u1: clamp(opening.u1, 0, wall.length),
-        sill,
-        head
-      };
+      const u0 = clamp(Math.min(opening.u0, opening.u1), 0, wall.length);
+      const u1 = clamp(Math.max(opening.u0, opening.u1), 0, wall.length);
+      // 洞口按两端较低的一侧裁剪，斜切墙上也不会露出高过墙顶的门窗。
+      const localTop = Math.min(topAt(u0), topAt(u1));
+      const sill = clamp(opening.sill, 0, localTop);
+      const head = clamp(opening.head, sill, Math.max(sill, localTop));
+      return { u0, u1, sill, head };
     })
     .filter((opening) => opening.u1 - opening.u0 > 1)
     .sort((left, right) => left.u0 - right.u0);
 
   const panels: ScenePanel[] = [];
+  const push = (u0: number, u1: number, z0: number): void => {
+    if (u1 - u0 <= 0.5) {
+      return;
+    }
+    const z1 = topAt(u0);
+    const z1End = topAt(u1);
+    if (Math.max(z1, z1End) - z0 <= 0.5) {
+      return;
+    }
+    panels.push({ u0, u1, z0, z1, z1End });
+  };
+
   let cursor = 0;
   for (const opening of sorted) {
     const u0 = Math.max(opening.u0, cursor);
     if (u0 > cursor + 0.5) {
-      panels.push({ u0: cursor, u1: u0, z0: 0, z1: height });
+      push(cursor, u0, 0);
     }
     if (opening.sill > 0.5) {
-      panels.push({ u0, u1: opening.u1, z0: 0, z1: opening.sill });
+      panels.push({ u0, u1: opening.u1, z0: 0, z1: opening.sill, z1End: opening.sill });
     }
-    if (height - opening.head > 0.5) {
-      panels.push({ u0, u1: opening.u1, z0: opening.head, z1: height });
-    }
+    push(u0, opening.u1, opening.head);
     cursor = Math.max(cursor, opening.u1);
   }
-  if (wall.length - cursor > 0.5) {
-    panels.push({ u0: cursor, u1: wall.length, z0: 0, z1: height });
-  }
+  push(cursor, wall.length, 0);
   return panels;
 }
 
@@ -521,8 +536,9 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
     : Math.max(4, shortSide * 0.008);
   const deviceHeight = wallHeight + Math.max(30, shortSide * 0.06);
 
-  const graph = buildLayoutWalls(layout.rooms);
-  const { resolved, unattached } = resolveOpenings(layout.openings, graph.walls, mpp);
+  const graph = layoutWallsFor(layout);
+  const overlaps = findRoomOverlaps(layout.rooms);
+  const { resolved, unattached } = resolveOpenings(layout.openings, graph, mpp);
   const openingsByWall = new Map<string, SceneOpening[]>();
   for (const opening of resolved) {
     const half = opening.width / 2;
@@ -576,17 +592,26 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
     };
   });
 
-  const walls: SceneWall[] = graph.walls.map((wall) => ({
-    id: wall.id,
-    a: { x: wall.a.x, y: wall.a.y },
-    b: { x: wall.b.x, y: wall.b.y },
-    normal: { x: wall.normal.x, y: wall.normal.y },
-    length: wall.length,
-    kind: wall.kind,
-    roomIds: [...wall.roomIds],
-    height: wallHeight,
-    openings: openingsByWall.get(wall.id) ?? []
-  }));
+  const walls: SceneWall[] = graph.map((wall) => {
+    // 墙厚按墙段自己的 thicknessM 换算，共享墙与 2D 一样压到 0.62 倍。
+    const ownThicknessM = Number.isFinite(wall.thicknessM) && (wall.thicknessM as number) > 0
+      ? (wall.thicknessM as number)
+      : wallThicknessM;
+    const exteriorPx = mpp ? clamp(ownThicknessM / mpp, 3, 24) : Math.max(4, shortSide * 0.008);
+    return {
+      id: wall.id,
+      a: { x: wall.a.x, y: wall.a.y },
+      b: { x: wall.b.x, y: wall.b.y },
+      normal: { x: wall.normal.x, y: wall.normal.y },
+      length: wall.length,
+      kind: wall.kind,
+      roomIds: [...wall.roomIds],
+      thickness: wallThicknessFor(wall.kind, exteriorPx),
+      height: wallHeight,
+      top: { start: wallHeight, end: wallHeight },
+      openings: openingsByWall.get(wall.id) ?? []
+    };
+  });
   for (const wall of walls) {
     track(wall.a);
     track(wall.b);
@@ -641,9 +666,18 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
   bounds.maxX = Math.max(bounds.maxX, bounds.minX + 1);
   bounds.maxY = Math.max(bounds.maxY, bounds.minY + 1);
 
-  const warnings = [...graph.warnings];
+  const warnings = overlaps.map((overlap) => (
+    `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域不生成墙体，请调整房间边界`
+  ));
   if (unattached.length > 0) {
     warnings.push(`有 ${unattached.length} 个门窗未附着到墙体，请在 2D 中拖动到墙边重新挂载`);
+  }
+
+  // 剖切高度依赖最终包围盒，所以放在最后统一算：墙顶沿墙线线性过渡。
+  const cutaway = buildCutaway(wallHeight, mpp, options.cameraDir ?? defaultCutawayCameraDir());
+  const tops = wallTopHeights(walls, cutaway, bounds);
+  for (const wall of walls) {
+    wall.top = tops.get(wall.id) ?? { start: wall.height, end: wall.height };
   }
 
   return {
@@ -660,9 +694,9 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
     furniture,
     unattached: unattachedOpenings,
     warnings,
-    overlaps: graph.overlaps,
+    overlaps,
     bounds,
-    cutaway: buildCutaway(wallHeight, mpp, options.cameraDir ?? defaultCutawayCameraDir()),
+    cutaway,
     theme,
     palette: scenePalette(theme)
   };
