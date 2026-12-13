@@ -57,7 +57,7 @@
 - [x] `package.json`、workspace 包与 `package-lock.json` 工作区版本 0.7.2，两份 compose 镜像 tag 同步 0.7.2
 - [x] FPK：`releases/homepivot_0.7.2_all_20261213.fpk`，426,193 字节，SHA256 `4E7E5F895EC33AF56851C78B88760385832A2AB8B76411B6797CC11184545CBF`
 - [x] 镜像：`kwink/homepivot:0.7.2` 与 `latest` 多架构（linux/amd64 + linux/arm64），manifest digest `sha256:5a2410859061311ae0623e2f4b49dbc7c46cd562927d0d69791f708372f6a5f0`；沿用 0.7.1 的分架构 `--load` + `docker push` + `buildx imagetools create` 代理合成方式
-- [ ] tag `v0.7.2` 推到 github / origin / mirror
-- [ ] GitHub / Gitee / GitCode 三平台发行版创建，附件含 FPK 与两张改后截图
-- [ ] 三平台匿名读回 HTTP 200，附件 SHA256 与本地一致
-- [ ] `releases/` 只保留 0.7.2 FPK
+- [x] tag `v0.7.2` 推到 github / origin / mirror（提交 `a573a0e`）
+- [x] GitHub / Gitee / GitCode 三平台发行版创建成功（Gitee id=1448679），附件含 FPK 与两张改后截图
+- [x] 三平台匿名读回 HTTP 200，FPK 均为 426,193 字节，SHA256 与本地一致；改后截图 HEAD 200
+- [x] `releases/` 只保留 0.7.2 FPK（已清理 0.7.1 FPK，保留 0.7.1 改前截图作对照）
