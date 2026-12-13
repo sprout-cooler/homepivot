@@ -162,6 +162,8 @@ export interface FloorLayout {
   imageY: number;
   /** 底图缩放倍数。 */
   imageScale: number;
+  /** 底图是否锁定；锁定后不可拖动、缩放，也不参与指针命中。 */
+  imageLocked?: boolean;
   width: number;
   height: number;
   scale: number | null;

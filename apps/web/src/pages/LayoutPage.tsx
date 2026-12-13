@@ -94,6 +94,14 @@ import {
 import { Plan3DPreview } from "../components/Plan3DPreview";
 import { findInsertTarget, INSERT_MAX_DISTANCE } from "../room-insert";
 import {
+  applyMarqueeSelection,
+  canStartMarquee,
+  imageDragEnabled,
+  isMarqueeDrag,
+  marqueeBoxFromPoints,
+  marqueeVertexHits
+} from "../marquee-select";
+import {
   checkDraftRoom,
   closeDraftPoints,
   DRAFT_CLOSE_RADIUS,
@@ -111,6 +119,8 @@ interface Layout {
   imageX: number;
   imageY: number;
   imageScale: number;
+  /** 底图锁定：不可拖动、缩放，也不参与指针命中。 */
+  imageLocked?: boolean;
   width: number;
   height: number;
   scale: number | null;
@@ -176,6 +186,7 @@ function withDefaults(layout: Layout): Layout {
     imageX: Number.isFinite(layout.imageX) ? layout.imageX : 0,
     imageY: Number.isFinite(layout.imageY) ? layout.imageY : 0,
     imageScale: Number.isFinite(layout.imageScale) ? layout.imageScale : 1,
+    imageLocked: layout.imageLocked === true,
     calibration: layout.calibration ?? null,
     wallNodes: Array.isArray(layout.wallNodes) ? layout.wallNodes : [],
     walls: Array.isArray(layout.walls) ? layout.walls : [],
@@ -318,6 +329,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     point: LayoutPoint;
     valid: boolean;
     message: string;
+  } | null>(null);
+  /** 拖框选点：start/current 为画布坐标，hits 为实时命中的墙节点。 */
+  const [marquee, setMarquee] = useState<{
+    start: LayoutPoint;
+    current: LayoutPoint;
+    additive: boolean;
+    moved: boolean;
+    hits: string[];
   } | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [openingTool, setOpeningTool] = useState<"none" | "door" | "window">("none");
@@ -533,7 +552,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onImagePointerDown(event: React.PointerEvent<SVGImageElement>) {
-    if (!layout || !isAdmin || calibrating || drawing || insertMode) {
+    if (!layout || !imageDragEnabled({
+      locked: layout.imageLocked === true,
+      isAdmin,
+      calibrating,
+      drawing,
+      insertMode
+    })) {
       return;
     }
     event.stopPropagation();
@@ -546,6 +571,20 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       originY: layout.imageY
     };
     event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  /** 锁定 / 解锁底图；状态写入布局，保存后持久化。 */
+  function toggleImageLock() {
+    if (!layout || !isAdmin) {
+      return;
+    }
+    const locked = layout.imageLocked === true;
+    // 锁定前若正在拖底图，先结束拖动，避免锁定后仍被 pointermove 移动。
+    dragRef.current = null;
+    setLayout({ ...layout, imageLocked: !locked });
+    setMessage(locked
+      ? "底图已解锁，可拖动对齐、缩放与调透明度；记得保存布局"
+      : "底图已锁定：不可拖动、不可缩放，也不参与点选；现在可在空白处拖框选点");
   }
 
   function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: LayoutRoom) {
@@ -1020,6 +1059,24 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       updateInsertPreview(pointFromEvent(event));
       return;
     }
+    if (marquee && layout) {
+      const current = pointFromEvent(event);
+      const moved = marquee.moved || isMarqueeDrag(marquee.start, current);
+      let hits: string[] = [];
+      if (moved) {
+        const box = marqueeBoxFromPoints(marquee.start, current);
+        const graph = layoutGraph(layout);
+        hits = marqueeVertexHits(
+          box,
+          layout.rooms,
+          (room, index) => roomWallNodeIds(room, graph)[index] ?? null
+        );
+        setSnapHint(`${hits.length} 个顶点`);
+        setPointerAt(current);
+      }
+      setMarquee({ ...marquee, current, moved, hits });
+      return;
+    }
     const drag = dragRef.current;
     if (!drag) {
       return;
@@ -1230,6 +1287,29 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onPointerUp() {
+    if (marquee) {
+      if (marquee.moved) {
+        // 框选只改选择态：命中节点进入待合并集合，不写布局、不进撤销栈。
+        const hits = marquee.hits;
+        setMergeNodeIds((current) => applyMarqueeSelection(current, hits, marquee.additive));
+        setSelectedVertex(null);
+        setSelectedRoomIds([]);
+        setMessage(hits.length > 0
+          ? `已框选 ${hits.length} 个顶点${marquee.additive ? "（追加）" : ""}；按住 Shift 拖动可继续追加，点「合并顶点」可合并`
+          : "框选范围内没有顶点");
+      } else if (!marquee.additive) {
+        // 移动不足 4px 仍按点击处理：空白处单击清空选择。
+        setSelectedRoomIds([]);
+        setSelectedVertex(null);
+        setSelectedOpeningId(null);
+        setSelectedFurnitureId(null);
+        setMergeNodeIds([]);
+      }
+      setMarquee(null);
+      setSnapHint(null);
+      setPointerAt(null);
+      return;
+    }
     dragRef.current = null;
     setSnapHint(null);
     setPointerAt(null);
@@ -1250,10 +1330,25 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       return;
     }
     if (!calibrating) {
+      const point = pointFromEvent(event);
+      if (canStartMarquee({
+        hasImage: Boolean(layout.image),
+        imageLocked: layout.imageLocked === true,
+        drawing,
+        insertMode,
+        calibrating
+      })) {
+        // 从空白处开始拖框；是否真的是框选由 4px 阈值在 pointerup 判定。
+        setMarquee({ start: point, current: point, additive: event.shiftKey, moved: false, hits: [] });
+        setSelectedVertex(null);
+        event.currentTarget.setPointerCapture(event.pointerId);
+        return;
+      }
       setSelectedRoomIds([]);
       setSelectedVertex(null);
       setSelectedOpeningId(null);
       setSelectedFurnitureId(null);
+      setMergeNodeIds([]);
       return;
     }
     const point = pointFromEvent(event);
@@ -1744,7 +1839,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const planWalls = layoutWallsFor(layout);
   const planGraph = layoutGraph(layout);
   const mergeNodes = (layout.wallNodes ?? []).filter((node) => mergeNodeIds.includes(node.id));
-  const mergePreview = mergeNodes.length >= 2
+  // 两点合并是最常见的情形：预览落点；框选多个顶点时只高亮，不再画目标环以免遮挡。
+  const mergePreview = mergeNodes.length === 2
     ? {
       x: Math.round(mergeNodes.reduce((sum, node) => sum + node.x, 0) / mergeNodes.length),
       y: Math.round(mergeNodes.reduce((sum, node) => sum + node.y, 0) / mergeNodes.length)
@@ -2034,6 +2130,19 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               </button>
             )}
             {layout.image && (
+              <button
+                className={layout.imageLocked === true ? "btn ghost small active" : "btn ghost small"}
+                aria-pressed={layout.imageLocked === true}
+                title={layout.imageLocked === true
+                  ? "底图已锁定：不可拖动、缩放，也不参与点选；点击解锁"
+                  : "锁定底图后可在空白处拖框选点，底图不会被误拖"}
+                onClick={toggleImageLock}
+              >
+                <Icon name="lock" size={15} />
+                {layout.imageLocked === true ? "底图已锁" : "锁定底图"}
+              </button>
+            )}
+            {layout.image && (
               <button className="btn ghost small danger" onClick={() => void removeImage()}>
                 删除底图
               </button>
@@ -2055,6 +2164,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               max="3"
               step="0.05"
               value={layout.imageScale}
+              disabled={layout.imageLocked === true}
               onChange={(event) => setLayout({ ...layout, imageScale: Number(event.target.value) })}
             />
             <span className="range-value">{layout.imageScale.toFixed(2)}×</span>
@@ -2071,8 +2181,12 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             />
             <span className="range-value">{Math.round(layout.imageOpacity * 100)}%</span>
           </label>
-          <button className="btn ghost small" onClick={fitImage}>适配画布</button>
-          <span className="toolbar-note">在画布上拖动底图可对齐，调整后点「保存布局」持久化</span>
+          <button className="btn ghost small" disabled={layout.imageLocked === true} onClick={fitImage}>适配画布</button>
+          <span className="toolbar-note">
+            {layout.imageLocked === true
+              ? "底图已锁定：不可拖动、不可缩放；解锁后才能调整对齐"
+              : "在画布上拖动底图可对齐，调整后点「保存布局」持久化"}
+          </span>
         </div>
       )}
 
@@ -2183,7 +2297,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             {viewMode === "3d"
               ? "WebGL 预览支持拖动旋转、滚轮或双指缩放，墙体按娃娃屋剖切、门窗真实开洞，设备光源随状态变化；单击设备开关，双击或长按（450ms）打开面板；没有 WebGL 或低端设备会自动回退到 SVG 轴测视图，交互完全一致"
               : layout.image && isAdmin
-                ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、点「加点」再点墙边线插入顶点；按住 Ctrl / Shift 可多选并合并"
+                ? "拖动底图对齐（点「锁定底图」后可在空白处拖框选点）；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、点「加点」再点墙边线插入顶点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
                   ? "拖动房间改位置；按住 Ctrl / Shift 点击可多选并合并；拖入右侧家具库中的家具即可布置"
                   : "拖动设备节点调整位置"}
@@ -2193,6 +2307,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           <p className="plan-hint">
             点「画房间」后逐个点击落点，实时预览连线，点回起点、双击或回车闭合成房间，Esc 取消；绘制时会吸附已有墙角与墙线。
             拖动房间改位置，拖顶点改形状；点「加点」后在墙边线上点击插入顶点（悬停显示插入位置），选中顶点按 Delete 删除；按住 Shift 点顶点可跨房间多选，再点「合并顶点」把它们并成同一个节点，重合墙段自动去重为共享墙（可撤销）。
+            锁定底图后，在空白处按住左键拖出选框可框选顶点（落在框内或距框边 6px 内都算命中，Shift 拖动为追加，移动不足 4px 视为点击）。
             按住 Ctrl / Shift 点房间可多选并合并成一个房间。点「加门」「加窗」后在墙体附近点击挂载，沿墙拖动可调整位置或换墙。
             家具从右侧家具库拖入平面图，拖动时显示吸附距离与角度，按 R 或用属性面板旋转。
           </p>
@@ -2264,6 +2379,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               height={layout.height * layout.imageScale}
               preserveAspectRatio="xMidYMid meet"
               opacity={layout.imageOpacity}
+              pointerEvents={layout.imageLocked === true ? "none" : "auto"}
               onPointerDown={onImagePointerDown}
             />
           )}
@@ -2314,13 +2430,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                     </g>
                   );
                 })}
-                {editable && (selected || mergeNodeIds.length > 0) && !rectangle && (() => {
-                  // 顶点与墙节点一一对应；合并选择按节点 ID 记录，可跨房间。
+                {editable && (selected || mergeNodeIds.length > 0 || marquee !== null) && !rectangle && (() => {
+                  // 顶点与墙节点一一对应；合并 / 框选按节点 ID 记录，可跨房间。
                   const nodeIds = roomWallNodeIds(room, planGraph);
                   return outline.map((vertex, vertexIndex) => {
                     const active = selectedVertex?.roomId === room.id && selectedVertex.index === vertexIndex;
                     const nodeId = nodeIds[vertexIndex] ?? null;
                     const mergeActive = nodeId !== null && mergeNodeIds.includes(nodeId);
+                    const marqueeActive = nodeId !== null && (marquee?.hits.includes(nodeId) ?? false);
                     return (
                       <g key={`vertex-${vertexIndex}`}>
                         <circle
@@ -2334,11 +2451,12 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                           className={[
                             "room-vertex",
                             active ? "selected" : "",
-                            mergeActive ? "merge-selected" : ""
+                            mergeActive ? "merge-selected" : "",
+                            marqueeActive ? "marquee-selected" : ""
                           ].filter(Boolean).join(" ")}
                           cx={vertex.x}
                           cy={vertex.y}
-                          r={active || mergeActive ? 6 : 5}
+                          r={active || mergeActive || marqueeActive ? 7 : 5}
                           pointerEvents="none"
                         />
                       </g>
@@ -2701,6 +2819,15 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               )}
             </g>
           )}
+          {marquee && marquee.moved && (() => {
+            const box = marqueeBoxFromPoints(marquee.start, marquee.current);
+            return (
+              <g className="plan-marquee" pointerEvents="none">
+                <rect x={box.x} y={box.y} width={box.width} height={box.height} />
+                <text x={box.x + 8} y={box.y + 16}>{marquee.hits.length} 个顶点</text>
+              </g>
+            );
+          })()}
           {insertMode && insertPreview && (() => {
             const room = layout.rooms.find((item) => item.id === insertPreview.roomId);
             const points = room && Array.isArray(room.points) && room.points.length >= 3 ? room.points : null;

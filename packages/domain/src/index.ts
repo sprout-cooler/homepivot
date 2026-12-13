@@ -651,6 +651,7 @@ export function validateLayout(input: unknown): FloorLayout {
     imageX: clampNumber(value.imageX, -100000, 100000, 0),
     imageY: clampNumber(value.imageY, -100000, 100000, 0),
     imageScale: clampNumber(value.imageScale, 0.1, 5, 1),
+    imageLocked: value.imageLocked === true,
     width: value.width as number,
     height: value.height as number,
     scale: calibration?.metersPerPixel ?? legacyScale,

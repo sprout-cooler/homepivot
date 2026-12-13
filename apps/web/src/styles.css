@@ -1683,6 +1683,25 @@ code {
   stroke-width: 3;
 }
 
+.room-vertex.marquee-selected {
+  fill: var(--accent-bright);
+  stroke: #fff;
+  stroke-width: 3;
+}
+
+/* 拖框选点：半透明选框 + 命中数量。 */
+.plan-marquee rect {
+  fill: rgba(var(--accent-rgb), 0.12);
+  stroke: var(--accent-bright);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+}
+
+.plan-marquee text {
+  fill: var(--accent-bright);
+  font-size: 12px;
+}
+
 /* 点连线绘制房间：草稿线、闭合提示与实时校验提示。 */
 .plan-canvas.drawing {
   cursor: crosshair;

@@ -258,4 +258,25 @@ describe("规则多条件与时间触发", () => {
     expect(validateLocationSettings({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" }))
       .toEqual({ latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai" });
   });
+
+  it("布局保存保留底图锁定状态", () => {
+    const saved = validateLayout({
+      name: "一层",
+      width: 1000,
+      height: 700,
+      image: "img-1",
+      imageOpacity: 0.85,
+      imageX: 0,
+      imageY: 0,
+      imageScale: 1,
+      imageLocked: true,
+      rooms: [],
+      devices: []
+    });
+    expect(saved.imageLocked).toBe(true);
+    const unlocked = validateLayout({ ...saved, imageLocked: false });
+    expect(unlocked.imageLocked).toBe(false);
+    const missing = validateLayout({ ...saved, imageLocked: undefined });
+    expect(missing.imageLocked).toBe(false);
+  });
 });
