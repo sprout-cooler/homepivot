@@ -43,7 +43,6 @@ import {
   type LayoutWallNode
 } from "../../../../packages/shared/src/index";
 import {
-  closestPointOnPolygonEdge,
   deletePolygonVertex,
   insertPolygonVertex,
   MIN_POLYGON_EDGE,
@@ -93,6 +92,7 @@ import {
   type LayoutHistory
 } from "../layout-history";
 import { Plan3DPreview } from "../components/Plan3DPreview";
+import { findInsertTarget, INSERT_MAX_DISTANCE } from "../room-insert";
 import {
   checkDraftRoom,
   closeDraftPoints,
@@ -310,6 +310,15 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [draftPoints, setDraftPoints] = useState<LayoutPoint[]>([]);
   const [draftCursor, setDraftCursor] = useState<LayoutPoint | null>(null);
   const [draftIssue, setDraftIssue] = useState<string | null>(null);
+  /** 「加点」模式：点击最近墙边插入顶点。 */
+  const [insertMode, setInsertMode] = useState(false);
+  const [insertPreview, setInsertPreview] = useState<{
+    roomId: string;
+    edgeIndex: number;
+    point: LayoutPoint;
+    valid: boolean;
+    message: string;
+  } | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [openingTool, setOpeningTool] = useState<"none" | "door" | "window">("none");
   const [selectedOpeningId, setSelectedOpeningId] = useState<string | null>(null);
@@ -443,6 +452,11 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           return;
         }
       }
+      if (insertMode && event.key === "Escape") {
+        event.preventDefault();
+        toggleInsertMode();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) {
@@ -491,7 +505,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin, selected, viewMode, entities, drawing, draftPoints]);
+  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin, selected, viewMode, entities, drawing, draftPoints, insertMode]);
 
   function pointFromEvent(event: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current;
@@ -509,7 +523,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (calibrating) {
       return;
     }
-    if (drawing) {
+    if (drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -519,7 +533,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onImagePointerDown(event: React.PointerEvent<SVGImageElement>) {
-    if (!layout || !isAdmin || calibrating || drawing) {
+    if (!layout || !isAdmin || calibrating || drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -535,7 +549,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: LayoutRoom) {
-    if (!layout || !isAdmin || calibrating || drawing) {
+    if (!layout || !isAdmin || calibrating || drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -574,7 +588,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     room: LayoutRoom,
     handle: ResizeHandle
   ) {
-    if (!layout || !isAdmin || calibrating || drawing) {
+    if (!layout || !isAdmin || calibrating || drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -624,7 +638,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     room: LayoutRoom,
     index: number
   ) {
-    if (!layout || !isAdmin || calibrating || drawing || !Array.isArray(room.points) || room.points.length < 3) {
+    if (!layout || !isAdmin || calibrating || drawing || insertMode || !Array.isArray(room.points) || room.points.length < 3) {
       return;
     }
     event.stopPropagation();
@@ -662,17 +676,71 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  function onRoomDoubleClick(event: React.MouseEvent<SVGPolygonElement>, room: LayoutRoom) {
-    if (!isAdmin || calibrating || drawing || !Array.isArray(room.points) || room.points.length < 3) {
+  /** 进入 / 退出「加点」模式；双击只保留给画房间闭合，不再作为插点入口。 */
+  function toggleInsertMode() {
+    if (!isAdmin) {
       return;
     }
-    event.stopPropagation();
-    event.preventDefault();
-    setSelectedRoomIds([room.id]);
-    const point = pointFromEvent(event);
-    const closest = closestPointOnPolygonEdge(room.points, point);
-    if (!closest || closest.distance > 28) {
-      setMessage("请双击房间边线添加顶点");
+    if (insertMode) {
+      setInsertMode(false);
+      setInsertPreview(null);
+      setSnapHint(null);
+      setMessage("已退出加点模式");
+      return;
+    }
+    setDrawing(false);
+    setDraftPoints([]);
+    setDraftCursor(null);
+    setDraftIssue(null);
+    setCalibrating(false);
+    setCalibrationPoints([]);
+    setOpeningTool("none");
+    setInsertMode(true);
+    setInsertPreview(null);
+    setMessage("加点：把光标移到房间墙边线上，点击即可在最近的边插入顶点；Esc 退出");
+  }
+
+  /** 预览最近墙边上的插入位置；合法性沿用 insertPolygonVertex 的同一套校验。 */
+  function updateInsertPreview(raw: LayoutPoint) {
+    if (!layout) {
+      return;
+    }
+    const target = findInsertTarget(raw, layout.rooms, INSERT_MAX_DISTANCE);
+    if (!target) {
+      setInsertPreview(null);
+      setSnapHint(null);
+      return;
+    }
+    const room = layout.rooms.find((item) => item.id === target.roomId);
+    const options = vertexEditOptions();
+    if (!room || !Array.isArray(room.points) || !options) {
+      return;
+    }
+    const result = insertPolygonVertex(room.points, target.edgeIndex, target.point, options);
+    const point = result.error ? target.point : result.points[result.index];
+    setInsertPreview({
+      roomId: target.roomId,
+      edgeIndex: target.edgeIndex,
+      point,
+      valid: !result.error,
+      message: result.error ?? "插入顶点"
+    });
+    setPointerAt(point);
+    // 插入模式用画布上的标签提示，避免和吸附读数叠在一起。
+    setSnapHint(null);
+  }
+
+  function handleInsertClick(raw: LayoutPoint) {
+    if (!layout) {
+      return;
+    }
+    const target = findInsertTarget(raw, layout.rooms, INSERT_MAX_DISTANCE);
+    if (!target) {
+      setMessage("请把光标移到房间墙边线附近再点击");
+      return;
+    }
+    const room = layout.rooms.find((item) => item.id === target.roomId);
+    if (!room || !Array.isArray(room.points) || room.points.length < 3) {
       return;
     }
     if (room.points.length >= 256) {
@@ -683,14 +751,20 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!options) {
       return;
     }
-    const result = insertPolygonVertex(room.points, closest.edgeIndex, closest.point, options);
+    const result = insertPolygonVertex(room.points, target.edgeIndex, target.point, options);
     if (result.error) {
       setMessage(result.error);
       return;
     }
+    // applyRoomPoints 已记录撤销快照，并重建墙图（新顶点会把墙段一分为二）。
     applyRoomPoints(room.id, result.points);
+    setSelectedRoomIds([room.id]);
     setSelectedVertex({ roomId: room.id, index: result.index });
-    setMessage("已添加顶点：拖动顶点调整形状，选中后按 Delete 或点「删除顶点」移除");
+    setMergeNodeIds([]);
+    setInsertMode(false);
+    setInsertPreview(null);
+    setSnapHint(null);
+    setMessage("已插入顶点并选中，可直接拖动微调；再次点「加点」可继续插入");
   }
 
   function deleteSelectedVertex() {
@@ -776,7 +850,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onFurniturePointerDown(event: React.PointerEvent<SVGGElement>, item: LayoutFurniture): void {
-    if (!isAdmin || calibrating || drawing) {
+    if (!isAdmin || calibrating || drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -892,7 +966,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onWallHitPointerDown(event: React.PointerEvent<SVGLineElement>) {
-    if (!layout || !isAdmin || openingTool === "none" || drawing) {
+    if (!layout || !isAdmin || openingTool === "none" || drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -910,7 +984,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     opening: LayoutOpening,
     wall: LayoutWall
   ) {
-    if (!isAdmin || drawing) {
+    if (!isAdmin || drawing || insertMode) {
       return;
     }
     event.stopPropagation();
@@ -940,6 +1014,10 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         : [...draftPoints, snapped.point];
       const check = preview.length >= 3 ? checkDraftRoom(preview, layout.rooms) : null;
       setDraftIssue(check && !check.ok ? check.message : null);
+      return;
+    }
+    if (insertMode && layout) {
+      updateInsertPreview(pointFromEvent(event));
       return;
     }
     const drag = dragRef.current;
@@ -1166,6 +1244,11 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       handleDrawPoint(pointFromEvent(event));
       return;
     }
+    if (insertMode) {
+      event.preventDefault();
+      handleInsertClick(pointFromEvent(event));
+      return;
+    }
     if (!calibrating) {
       setSelectedRoomIds([]);
       setSelectedVertex(null);
@@ -1230,6 +1313,8 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setCalibrating(false);
     setCalibrationPoints([]);
     setOpeningTool("none");
+    setInsertMode(false);
+    setInsertPreview(null);
     setDrawing(true);
     setDraftPoints([]);
     setDraftCursor(null);
@@ -1792,6 +1877,14 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                 </button>
               </>
             )}
+            <button
+              className={insertMode ? "btn ghost small active" : "btn ghost small"}
+              aria-pressed={insertMode}
+              title="进入后把光标移到房间墙边线上，点击即可在最近的边插入顶点；Esc 退出"
+              onClick={toggleInsertMode}
+            >
+              加点
+            </button>
             {mergeNodeIds.length >= 2 && (
               <button
                 className="btn ghost small"
@@ -2090,7 +2183,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             {viewMode === "3d"
               ? "WebGL 预览支持拖动旋转、滚轮或双指缩放，墙体按娃娃屋剖切、门窗真实开洞，设备光源随状态变化；单击设备开关，双击或长按（450ms）打开面板；没有 WebGL 或低端设备会自动回退到 SVG 轴测视图，交互完全一致"
               : layout.image && isAdmin
-                ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、双击边线加点；按住 Ctrl / Shift 可多选并合并"
+                ? "拖动底图对齐；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、点「加点」再点墙边线插入顶点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
                   ? "拖动房间改位置；按住 Ctrl / Shift 点击可多选并合并；拖入右侧家具库中的家具即可布置"
                   : "拖动设备节点调整位置"}
@@ -2099,7 +2192,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         {viewMode === "2d" && isAdmin && (
           <p className="plan-hint">
             点「画房间」后逐个点击落点，实时预览连线，点回起点、双击或回车闭合成房间，Esc 取消；绘制时会吸附已有墙角与墙线。
-            拖动房间改位置，拖顶点改形状、双击边线加点、选中顶点按 Delete 删除；按住 Shift 点顶点可跨房间多选，再点「合并顶点」把它们并成同一个节点，重合墙段自动去重为共享墙（可撤销）。
+            拖动房间改位置，拖顶点改形状；点「加点」后在墙边线上点击插入顶点（悬停显示插入位置），选中顶点按 Delete 删除；按住 Shift 点顶点可跨房间多选，再点「合并顶点」把它们并成同一个节点，重合墙段自动去重为共享墙（可撤销）。
             按住 Ctrl / Shift 点房间可多选并合并成一个房间。点「加门」「加窗」后在墙体附近点击挂载，沿墙拖动可调整位置或换墙。
             家具从右侧家具库拖入平面图，拖动时显示吸附距离与角度，按 R 或用属性面板旋转。
           </p>
@@ -2193,7 +2286,6 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                   ].filter(Boolean).join(" ")}
                   points={outline.map((point) => `${point.x},${point.y}`).join(" ")}
                   strokeWidth={1.5}
-                  onDoubleClick={editable ? (event) => onRoomDoubleClick(event, room) : undefined}
                 />
                 {editable && selected && rectangle && (["nw", "ne", "sw", "se"] as const).map((handle) => {
                   const x = handle.includes("w") ? room.x : room.x + room.width;
@@ -2609,6 +2701,30 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               )}
             </g>
           )}
+          {insertMode && insertPreview && (() => {
+            const room = layout.rooms.find((item) => item.id === insertPreview.roomId);
+            const points = room && Array.isArray(room.points) && room.points.length >= 3 ? room.points : null;
+            if (!points) {
+              return null;
+            }
+            const start = points[insertPreview.edgeIndex];
+            const end = points[(insertPreview.edgeIndex + 1) % points.length];
+            return (
+              <g className="plan-insert-preview" pointerEvents="none">
+                <line className="insert-edge" x1={start.x} y1={start.y} x2={end.x} y2={end.y} />
+                <circle className="insert-halo" cx={insertPreview.point.x} cy={insertPreview.point.y} r={12} />
+                <circle
+                  className={insertPreview.valid ? "insert-point" : "insert-point invalid"}
+                  cx={insertPreview.point.x}
+                  cy={insertPreview.point.y}
+                  r={5}
+                />
+                <text className="insert-label" x={insertPreview.point.x + 14} y={insertPreview.point.y - 14}>
+                  {insertPreview.message}
+                </text>
+              </g>
+            );
+          })()}
           {mergePreview && (
             <g className="plan-merge-preview" pointerEvents="none">
               {mergeNodes.map((node) => (

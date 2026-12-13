@@ -143,8 +143,8 @@ export function closestPointOnPolygonEdge(
 }
 
 /**
- * 在指定边上插入顶点。轴对齐边只沿边方向吸附，避免把点吸离边线。
- * 新点离端点过近或插入后自交时返回错误。
+ * 在指定边上插入顶点。插入点始终落在墙线上（沿边方向按网格吸附），
+ * 新点与已有顶点重合、离端点过近或插入后自交时返回错误。
  */
 export function insertPolygonVertex(
   points: readonly LayoutPoint[],
@@ -159,27 +159,27 @@ export function insertPolygonVertex(
   const start = points[edgeIndex];
   const end = points[(edgeIndex + 1) % count];
   const projected = closestPointOnSegment(point, start, end);
-  const gridSize = options.gridSize ?? VERTEX_SNAP;
-  const dx = Math.abs(end.x - start.x);
-  const dy = Math.abs(end.y - start.y);
-  let candidate: LayoutPoint;
-  if (dx <= 1e-6) {
-    candidate = {
-      x: start.x,
-      y: clamp(snapValue(projected.y, gridSize), 0, options.bounds.height)
-    };
-  } else if (dy <= 1e-6) {
-    candidate = {
-      x: clamp(snapValue(projected.x, gridSize), 0, options.bounds.width),
-      y: start.y
-    };
-  } else {
-    candidate = {
-      x: clamp(snapValue(projected.x, gridSize), 0, options.bounds.width),
-      y: clamp(snapValue(projected.y, gridSize), 0, options.bounds.height)
-    };
-  }
+  const edgeLength = distance(start, end);
   const minEdge = options.minEdgeLength ?? MIN_POLYGON_EDGE;
+  if (edgeLength < minEdge * 2) {
+    return { points: copyPoints(points), error: `这条边太短，至少需要 ${minEdge * 2}`, index: -1 };
+  }
+  const gridSize = options.gridSize ?? VERTEX_SNAP;
+  // 与已有顶点重合（共线重复点）直接拒绝，避免产生零长度边。
+  if (points.some((item) => Math.hypot(item.x - projected.x, item.y - projected.y) < 0.5)) {
+    return { points: copyPoints(points), error: "该位置已有顶点，不能重复插入", index: -1 };
+  }
+  // 吸附只作用在沿边方向：无论边是否轴对齐，插入点都不会离开墙线。
+  const rawAlong = distance(start, projected);
+  if (rawAlong < minEdge || rawAlong > edgeLength - minEdge) {
+    return { points: copyPoints(points), error: `加点位置离端点太近，至少需要 ${minEdge}`, index: -1 };
+  }
+  const along = clamp(snapValue(rawAlong, gridSize), minEdge, edgeLength - minEdge);
+  const ratio = along / edgeLength;
+  const candidate: LayoutPoint = {
+    x: Math.abs(end.x - start.x) <= 1e-6 ? start.x : start.x + (end.x - start.x) * ratio,
+    y: Math.abs(end.y - start.y) <= 1e-6 ? start.y : start.y + (end.y - start.y) * ratio
+  };
   if (distance(candidate, start) < minEdge || distance(candidate, end) < minEdge) {
     return { points: copyPoints(points), error: `加点位置离端点太近，至少需要 ${minEdge}`, index: -1 };
   }

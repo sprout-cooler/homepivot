@@ -1763,6 +1763,37 @@ code {
   font-size: 11px;
 }
 
+/* 加点模式：高亮目标墙段并显示插入点。 */
+.insert-edge {
+  stroke: var(--accent-bright);
+  stroke-width: 4;
+  opacity: 0.55;
+  stroke-linecap: round;
+}
+
+.insert-halo {
+  fill: rgba(var(--accent-rgb), 0.18);
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.insert-point {
+  fill: var(--pin-ring);
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.insert-point.invalid {
+  fill: var(--danger);
+  stroke: var(--danger-ink);
+}
+
+.insert-label {
+  fill: var(--accent-bright);
+  font-size: 11px;
+}
+
 .room-name-input {
   width: 120px;
   padding: 8px 10px;
