@@ -97,7 +97,7 @@ export interface SceneWall {
   length: number;
   kind: "exterior" | "shared";
   roomIds: string[];
-  /** 该墙的可见墙厚（画布像素）：外墙全厚、共享墙 0.62 倍，与 2D 墙带一致。 */
+  /** 该墙的可见墙厚（画布像素）：外墙与共享墙一致，避免共享墙发虚变细。 */
   thickness: number;
   /** 完整墙高（画布像素）；实际可见高度由剖切决定。 */
   height: number;
@@ -593,7 +593,7 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
   });
 
   const walls: SceneWall[] = graph.map((wall) => {
-    // 墙厚按墙段自己的 thicknessM 换算，共享墙与 2D 一样压到 0.62 倍。
+    // 墙厚按墙段自己的 thicknessM 换算，共享墙与外墙同厚。
     const ownThicknessM = Number.isFinite(wall.thicknessM) && (wall.thicknessM as number) > 0
       ? (wall.thicknessM as number)
       : wallThicknessM;

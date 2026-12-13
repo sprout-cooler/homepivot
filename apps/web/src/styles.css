@@ -76,7 +76,6 @@
   --room-amber-fill: rgba(216, 160, 94, 0.055);
   --room-amber-stroke: rgba(216, 160, 94, 0.28);
   --plan-wall: #ddd7c8;
-  --plan-wall-shared: #cbc4b3;
   --plan-wall-jamb: #8d8574;
   --plan-door: #e6ac72;
   --plan-window: #8cc6f2;
@@ -187,7 +186,6 @@ html[data-theme="light"] {
   --room-amber-fill: rgba(179, 115, 45, 0.06);
   --room-amber-stroke: rgba(179, 115, 45, 0.34);
   --plan-wall: #f0eade;
-  --plan-wall-shared: #e4ddcd;
   --plan-wall-jamb: #a49a86;
   --plan-door: #b4702a;
   --plan-window: #2f6f9e;
@@ -1552,10 +1550,13 @@ code {
   fill: url(#plan-tile);
 }
 
-.room-shape.selected {
+.room-selected-ring {
+  /* 只画在房间内部：描边中线落在墙带内侧，可见部分是一条完整的内缩高亮带。 */
+  fill: none;
   stroke: var(--accent-bright);
-  stroke-width: 2.5;
-  stroke-dasharray: 7 5;
+  stroke-width: 30;
+  opacity: 0.34;
+  stroke-linejoin: round;
 }
 
 .plan-wood-base {
@@ -1576,10 +1577,6 @@ code {
 
 .plan-wall {
   fill: var(--plan-wall);
-}
-
-.plan-wall-shared {
-  fill: var(--plan-wall-shared);
 }
 
 .plan-door-jamb,

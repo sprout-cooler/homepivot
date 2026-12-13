@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   doorGeometry,
@@ -57,10 +58,32 @@ describe("2D 墙体几何", () => {
     expect(solidSpans(100, [])).toEqual([{ u0: 0, u1: 100 }]);
   });
 
-  it("内墙厚度按外墙的 0.62 倍并有下限", () => {
+  it("外墙与共享墙厚度一致，只保留下限", () => {
     expect(wallThicknessFor("exterior", 12)).toBe(12);
-    expect(wallThicknessFor("shared", 12)).toBeCloseTo(7.44, 2);
+    expect(wallThicknessFor("shared", 12)).toBe(12);
     expect(wallThicknessFor("shared", 2)).toBe(2.5);
+  });
+
+  it("同一条墙在任何选择态下渲染属性完全相同", () => {
+    const css = readFileSync("apps/web/src/styles.css", "utf8");
+    // 墙带只有一条样式：不按墙角色派生共享墙配色，也没有选中态覆盖。
+    expect(css).not.toContain("plan-wall-shared");
+    expect(css).not.toContain("--plan-wall-shared");
+    const wallRules = [...css.matchAll(/\.plan-wall\s*\{[^}]*\}/g)].map((match) => match[0]);
+    expect(wallRules).toHaveLength(1);
+    expect(wallRules[0]).toContain("fill: var(--plan-wall)");
+
+    // 渲染层不给墙带换 class：外墙、共享墙、选中房间都走同一个 .plan-wall。
+    const page = readFileSync("apps/web/src/pages/LayoutPage.tsx", "utf8");
+    expect(page).toContain('className="plan-wall"');
+    expect(page).not.toContain("plan-wall-shared");
+    expect(page).not.toContain('wall.kind === "shared"');
+
+    // 选中反馈只能落在房间内部的 .room-selected-ring 上。
+    expect(css).toContain(".room-selected-ring");
+    const selectedRule = css.split(".room-shape.selected")[1]?.split("}")[0] ?? "";
+    expect(selectedRule).not.toContain("stroke-dasharray");
+    expect(selectedRule).not.toContain("stroke-width");
   });
 });
 

@@ -59,8 +59,8 @@ describe("场景模型", () => {
     expect(model.walls).toHaveLength(7);
     const shared = model.walls.filter((wall) => wall.kind === "shared");
     expect(shared).toHaveLength(1);
-    // 共享墙比外墙薄，与 2D 墙带的 0.62 倍规则一致。
-    expect(shared[0].thickness).toBeCloseTo(model.wallThickness * 0.62, 6);
+    // 共享墙与外墙同厚，2D 与 3D 都不再做「内墙更薄」的视觉区分。
+    expect(shared[0].thickness).toBeCloseTo(model.wallThickness, 6);
     expect(model.cutaway.curbHeight).toBeCloseTo(14, 4);
     expect(model.cutaway.interiorHeight).toBeCloseTo(125, 4);
 

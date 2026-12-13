@@ -2413,6 +2413,20 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                   points={outline.map((point) => `${point.x},${point.y}`).join(" ")}
                   strokeWidth={1.5}
                 />
+                {selected && outline.length >= 3 && (
+                  // 选中反馈只在房间内部显示内缩高亮环，不碰墙带。
+                  <g clipPath={`url(#room-clip-${room.id})`} pointerEvents="none">
+                    <polygon
+                      className="room-selected-ring"
+                      points={outline.map((point) => `${point.x},${point.y}`).join(" ")}
+                    />
+                  </g>
+                )}
+                <defs>
+                  <clipPath id={`room-clip-${room.id}`}>
+                    <polygon points={outline.map((point) => `${point.x},${point.y}`).join(" ")} />
+                  </clipPath>
+                </defs>
                 {editable && selected && rectangle && (["nw", "ne", "sw", "se"] as const).map((handle) => {
                   const x = handle.includes("w") ? room.x : room.x + room.width;
                   const y = handle.includes("n") ? room.y : room.y + room.height;
@@ -2483,13 +2497,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                 u0: item.centerU - item.width / 2,
                 u1: item.centerU + item.width / 2
               }));
-              const className = wall.kind === "shared" ? "plan-wall plan-wall-shared" : "plan-wall";
+              // 墙带只用同一个 .plan-wall 样式：外墙、共享墙、选中房间都吃同一条填充与描边。
               return (
                 <g key={wall.id}>
                   {solidSpans(wall.length, spans).map((span, index) => (
                     <polygon
                       key={`${wall.id}-${index}`}
-                      className={className}
+                      className="plan-wall"
                       // 两端各外扩半个墙厚：阳角收口、T 型接处闭合，不留缺口。
                       points={wallQuad(wall, thickness, span, true).map((point) => `${point.x},${point.y}`).join(" ")}
                     />

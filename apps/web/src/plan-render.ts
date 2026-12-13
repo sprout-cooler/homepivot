@@ -99,9 +99,9 @@ export function solidSpans(length: number, spans: readonly PlanSpan[]): PlanSpan
   return solids;
 }
 
-/** 外墙按墙厚，内墙（共享墙）按 0.62 倍，视觉上有主次但不抢戏。 */
-export function wallThicknessFor(kind: LayoutWall["kind"], exteriorPx: number): number {
-  return Math.max(2.5, kind === "shared" ? exteriorPx * 0.62 : exteriorPx);
+/** 墙带厚度只按墙厚换算：外墙与共享墙一致，不因墙的角色或选中态变细。 */
+export function wallThicknessFor(_kind: LayoutWall["kind"], exteriorPx: number): number {
+  return Math.max(2.5, exteriorPx);
 }
 
 export interface GlyphLine {
