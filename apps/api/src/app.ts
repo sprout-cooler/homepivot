@@ -85,7 +85,7 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
     }
   });
 
-  app.setErrorHandler((error, _request, reply) => {
+  app.setErrorHandler((error, request, reply) => {
     const statusCode = typeof (error as { statusCode?: unknown }).statusCode === "number"
       ? (error as { statusCode: number }).statusCode
       : 500;
@@ -93,6 +93,17 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
       ? (error as { code: string }).code
       : "INTERNAL_ERROR";
     const message = error instanceof Error ? error.message : String(error);
+    const meta = {
+      method: request.method,
+      path: request.url.split("?")[0],
+      statusCode,
+      code
+    };
+    if (statusCode >= 500) {
+      context.logger.error("http", message, meta);
+    } else {
+      context.logger.warn("http", message, meta);
+    }
     reply.status(statusCode).send({ error: { code, message } });
   });
 

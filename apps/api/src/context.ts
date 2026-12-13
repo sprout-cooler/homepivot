@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Store } from "@homepivot/storage";
 import { HaClient, actionDescriptor } from "@homepivot/ha-client";
+import type { HaClientOptions, HaSocketState } from "@homepivot/ha-client";
 import {
   conditionMatches,
   DEFAULT_LOCATION,
@@ -24,17 +25,53 @@ import type {
   RuleTriggerType
 } from "@homepivot/shared";
 import { ruleFromRow } from "./rules.js";
+import { StructuredLogger } from "./logger.js";
+import { APP_VERSION } from "./version.js";
 
 export interface AppOptions {
   dataDir: string;
   gatewayMode: boolean;
   gatewayPrefix: string;
   socketPath: string;
+  /** 允许测试覆盖 HA WebSocket 实现与重连节奏。 */
+  haClientOptions?: HaClientOptions;
+  logger?: StructuredLogger;
+}
+
+export interface HaErrorRecord {
+  scope: string;
+  message: string;
+  at: string;
+}
+
+/** 最近一次同步与区域解析结果；持久化在 settings.haStatus，重启后仍可查看。 */
+export interface HaSyncStatus {
+  lastSyncAt: string | null;
+  entityCount: number;
+  areaCount: number;
+  registryAvailable: boolean;
+  registryReason: string | null;
+  haVersion: string | null;
+  lastError: HaErrorRecord | null;
+}
+
+export interface HaConnectionReport extends HaSyncStatus {
+  appVersion: string;
+  mode: "live" | "mock";
+  configured: boolean;
+  /** 只保留协议与主机端口，绝不带出令牌或查询参数。 */
+  url: string | null;
+  socket: HaSocketState;
+}
+
+export interface HaSelfCheckReport extends HaConnectionReport {
+  ok: boolean;
 }
 
 export interface AppContext {
   store: Store;
   ha: HaClient;
+  logger: StructuredLogger;
   options: AppOptions;
   settings(): HaSettings;
   saveSettings(patch: Partial<HaSettings>): HaSettings;
@@ -43,6 +80,10 @@ export interface AppContext {
   locationSettings(): LocationSettings;
   saveLocationSettings(patch: Partial<LocationSettings>): LocationSettings;
   syncEntities(): Promise<Entity[]>;
+  syncStatus(): HaSyncStatus;
+  connectionReport(): HaConnectionReport;
+  runSelfCheck(actor: string): Promise<HaSelfCheckReport>;
+  recordHaError(scope: string, error: unknown): void;
   upsertEntity(entity: Entity, source: string): void;
   executeCommand(input: { entityId: string; action: string; params: Record<string, unknown>; actor: string }): Promise<CommandTicket>;
   evaluateRules(entity: Entity): Promise<void>;
@@ -162,15 +203,38 @@ async function recordRuleRun(
   });
 }
 
+const DEFAULT_SYNC_STATUS: HaSyncStatus = {
+  lastSyncAt: null,
+  entityCount: 0,
+  areaCount: 0,
+  registryAvailable: false,
+  registryReason: null,
+  haVersion: null,
+  lastError: null
+};
+
+function safeHost(raw: string): string | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const url = new URL(raw);
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return "[invalid-url]";
+  }
+}
+
 export function createContext(options: AppOptions): AppContext {
   const store = new Store(options.dataDir);
+  const logger = options.logger ?? new StructuredLogger({ dir: join(options.dataDir, "logs") });
   const initial = store.getSetting<HaSettings>("ha", {
     url: process.env.HA_URL ?? "",
     token: process.env.HA_TOKEN ?? "",
     mode: process.env.HA_MODE === "live" ? "live" : "mock",
     allowedTargets: []
   });
-  let ha = new HaClient(initial);
+  let ha = new HaClient(initial, options.haClientOptions);
   const defaultAiSettings: AiSettings = {
     provider: "openai-compatible",
     baseUrl: "",
@@ -181,11 +245,19 @@ export function createContext(options: AppOptions): AppContext {
 
   const sockets = new Set<{ send(data: string): void }>();
 
+  const mergeSyncStatus = (patch: Partial<HaSyncStatus>): HaSyncStatus => {
+    const current = store.getSetting<HaSyncStatus>("haStatus", DEFAULT_SYNC_STATUS);
+    const next: HaSyncStatus = { ...DEFAULT_SYNC_STATUS, ...current, ...patch };
+    store.setSetting("haStatus", next);
+    return next;
+  };
+
   const context: AppContext = {
     store,
     get ha() {
       return ha;
     },
+    logger,
     options,
     settings() {
       return store.getSetting<HaSettings>("ha", initial);
@@ -199,9 +271,12 @@ export function createContext(options: AppOptions): AppContext {
         allowedTargets: patch.allowedTargets ?? current.allowedTargets
       };
       store.setSetting("ha", next);
-      ha.updateConfig(next);
-      if (next.mode === "live") {
-        ha.startWebSocket();
+      // 只有连接相关字段变化才重建实时通道；保存白名单不应打断已建立的连接。
+      if (next.url !== current.url || next.token !== current.token || next.mode !== current.mode) {
+        ha.updateConfig(next);
+        if (next.mode === "live") {
+          ha.startWebSocket();
+        }
       }
       return next;
     },
@@ -233,13 +308,82 @@ export function createContext(options: AppOptions): AppContext {
       return next;
     },
     async syncEntities() {
-      const entities = await ha.fetchStates();
-      for (const entity of entities) {
-        context.upsertEntity(entity, "ha-sync");
+      try {
+        // 先刷新注册表再拉状态，这样本批实体可以直接带上区域名称。
+        const registry = await ha.refreshRegistries();
+        const entities = await ha.fetchStates();
+        const haVersion = await ha.fetchVersion();
+        for (const entity of entities) {
+          context.upsertEntity(entity, "ha-sync");
+        }
+        const previous = context.syncStatus();
+        mergeSyncStatus({
+          lastSyncAt: now(),
+          entityCount: entities.length,
+          areaCount: registry.available
+            ? registry.areas.size
+            : new Set(entities.map((entity) => entity.area).filter((area): area is string => Boolean(area))).size,
+          registryAvailable: registry.available,
+          registryReason: registry.reason,
+          haVersion: haVersion ?? previous.haVersion
+        });
+        store.audit("system", "sync", "entities", `同步 ${entities.length} 个实体`);
+        logger.info("sync", `同步 ${entities.length} 个实体`, {
+          areaCount: registry.available ? registry.areas.size : 0,
+          registryAvailable: registry.available
+        });
+        context.broadcast({ type: "sync", count: entities.length });
+        return entities;
+      } catch (error) {
+        context.recordHaError("sync", error);
+        throw error;
       }
-      store.audit("system", "sync", "entities", `同步 ${entities.length} 个实体`);
-      context.broadcast({ type: "sync", count: entities.length });
-      return entities;
+    },
+    syncStatus() {
+      const status = store.getSetting<HaSyncStatus>("haStatus", DEFAULT_SYNC_STATUS);
+      return { ...DEFAULT_SYNC_STATUS, ...status };
+    },
+    connectionReport() {
+      const settings = context.settings();
+      const status = context.syncStatus();
+      const row = store.db.prepare("SELECT COUNT(*) AS count FROM entities").get() as { count: number };
+      return {
+        ...status,
+        appVersion: APP_VERSION,
+        entityCount: Number(row.count ?? status.entityCount),
+        mode: settings.mode,
+        configured: Boolean(settings.url && settings.token),
+        url: safeHost(settings.url),
+        socket: ha.socketState()
+      };
+    },
+    async runSelfCheck(actor) {
+      const settings = context.settings();
+      let ok = true;
+      if (settings.mode === "live") {
+        try {
+          await ha.testConnection();
+        } catch (error) {
+          ok = false;
+          context.recordHaError("self-check", error);
+        }
+      }
+      const registry = await ha.refreshRegistries();
+      const haVersion = await ha.fetchVersion();
+      mergeSyncStatus({
+        areaCount: registry.available ? registry.areas.size : context.syncStatus().areaCount,
+        registryAvailable: registry.available,
+        registryReason: registry.reason,
+        haVersion: haVersion ?? context.syncStatus().haVersion
+      });
+      logger.info("self-check", "连接自检完成", { ok, registryAvailable: registry.available });
+      store.audit(actor, "settings", "ha", `连接自检：${ok ? "通过" : "失败"}`);
+      return { ok, ...context.connectionReport() };
+    },
+    recordHaError(scope, error) {
+      const message = error instanceof Error ? error.message : String(error);
+      mergeSyncStatus({ lastError: { scope, message, at: now() } });
+      logger.error("ha", message, { scope });
     },
     upsertEntity(entity, source) {
       store.db.prepare(`
@@ -415,6 +559,14 @@ export function createContext(options: AppOptions): AppContext {
     context.upsertEntity(entity, "ha-event");
     void context.evaluateRules(entity);
     context.broadcast({ type: "entity", entity });
+  });
+
+  // 重连成功后补拉一次全量：HA 重启期间的离线变化与新增实体都能补齐。
+  ha.onReconnect(() => {
+    logger.info("ws", "实时通道已重连，开始全量补齐");
+    void context.syncEntities().catch((error) => {
+      context.recordHaError("resync", error);
+    });
   });
 
   if (initial.mode === "live") {

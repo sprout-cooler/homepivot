@@ -11,13 +11,16 @@ const gatewayMode = Boolean(gatewayPrefix || socketPath || process.env.HOMEPIVOT
 const context = createContext({ dataDir, gatewayPrefix, socketPath, gatewayMode });
 startRuleScheduler(context);
 const app = await buildApp(context);
+context.logger.info("boot", "HomePivot 服务启动", { dataDir, gatewayPrefix: gatewayPrefix || null });
 
 if (socketPath) {
   rmSync(socketPath, { force: true });
   await app.listen({ path: socketPath });
   console.log(`HomePivot API 已监听 Unix Socket：${socketPath}`);
+  context.logger.info("boot", "API 已监听 Unix Socket", { socketPath });
 } else {
   const port = Number(process.env.PORT ?? 8787);
   await app.listen({ host: "0.0.0.0", port });
   console.log(`HomePivot API 已监听 http://0.0.0.0:${port}`);
+  context.logger.info("boot", "API 已监听 TCP 端口", { port });
 }

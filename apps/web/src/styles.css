@@ -2310,6 +2310,78 @@ code {
   align-items: start;
 }
 
+.self-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.self-check-grid > div {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-1);
+}
+
+.self-check-grid dt {
+  color: var(--muted);
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+}
+
+.self-check-grid dd {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  margin: 8px 0 0;
+  font-size: 16px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.self-check-notes {
+  display: grid;
+  gap: 6px;
+}
+
+.self-check-notes p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  margin: 0;
+}
+
+.self-check-notes span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.self-check-notes code {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.diagnostics-summary {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px dashed rgba(var(--accent-rgb), 0.35);
+  border-radius: 12px;
+  background: var(--accent-dim);
+}
+
+.diagnostics-summary p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.diagnostics-summary small {
+  color: var(--muted);
+  word-break: break-all;
+}
+
 .panel-icon {
   display: grid;
   place-items: center;

@@ -19,6 +19,119 @@ export interface ActionDescriptor {
   expected: (params: Record<string, unknown>) => ActionExpectation;
 }
 
+/**
+ * HA 区域注册表快照。
+ *
+ * Home Assistant 的 `/api/states` 通常不返回 area_id，实体所属区域只能通过
+ * 注册表推导：entity_registry.entity_id → device_id/area_id → area_registry.name。
+ * 注册表不可用（非管理员令牌、接口关闭、超时）时返回 available=false 的空快照，
+ * 同步继续保持成功，只是区域为空。
+ */
+export interface HaRegistrySnapshot {
+  available: boolean;
+  reason: string | null;
+  /** area_id → 区域显示名称 */
+  areas: Map<string, string>;
+  /** entity_id → area_id */
+  entityAreas: Map<string, string>;
+}
+
+export function emptyRegistrySnapshot(reason: string | null = null): HaRegistrySnapshot {
+  return { available: false, reason, areas: new Map(), entityAreas: new Map() };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function records(value: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+/**
+ * 把三个注册表接口的原始返回整理成 entity→area 映射。
+ * 优先级：实体自身的 area_id 覆盖 > 所属设备的 area_id；找不到区域名则视为未分配。
+ */
+export function buildRegistrySnapshot(input: {
+  areas: unknown;
+  devices: unknown;
+  entities: unknown;
+}): HaRegistrySnapshot {
+  const areas = new Map<string, string>();
+  for (const item of records(input.areas)) {
+    const areaId = typeof item.area_id === "string" ? item.area_id : "";
+    const name = typeof item.name === "string" ? item.name : "";
+    if (areaId && name) {
+      areas.set(areaId, name);
+    }
+  }
+
+  const deviceAreas = new Map<string, string>();
+  for (const item of records(input.devices)) {
+    const deviceId = typeof item.id === "string" ? item.id : "";
+    const areaId = typeof item.area_id === "string" ? item.area_id : "";
+    if (deviceId && areaId) {
+      deviceAreas.set(deviceId, areaId);
+    }
+  }
+
+  const entityAreas = new Map<string, string>();
+  for (const item of records(input.entities)) {
+    const entityId = typeof item.entity_id === "string" ? item.entity_id : "";
+    if (!entityId) {
+      continue;
+    }
+    const ownArea = typeof item.area_id === "string" && item.area_id ? item.area_id : "";
+    const deviceId = typeof item.device_id === "string" ? item.device_id : "";
+    const areaId = ownArea || (deviceId ? deviceAreas.get(deviceId) ?? "" : "");
+    if (areaId && areas.has(areaId)) {
+      entityAreas.set(entityId, areaId);
+    }
+  }
+
+  return { available: true, reason: null, areas, entityAreas };
+}
+
+/** 从快照解析实体区域显示名；没有映射时返回 null（保持「区域为空」而不是伪造值）。 */
+export function resolveEntityArea(snapshot: HaRegistrySnapshot, entityId: string): string | null {
+  const areaId = snapshot.entityAreas.get(entityId);
+  if (!areaId) {
+    return null;
+  }
+  return snapshot.areas.get(areaId) ?? null;
+}
+
+/**
+ * 断线重连退避：1s 起，逐次翻倍，最长 30s；与前端 `/ws/events` 的策略保持一致，
+ * 避免 HA 重启时两端用不同节奏反复打满连接。
+ */
+export function reconnectDelay(attempt: number, baseMs = 1000, maxMs = 30000): number {
+  const normalized = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : 0;
+  return Math.min(maxMs, baseMs * 2 ** Math.min(normalized, 5));
+}
+
+export type HaSocketStatus = "idle" | "connecting" | "connected" | "reconnecting" | "unauthorized" | "disconnected";
+
+export interface HaSocketState {
+  status: HaSocketStatus;
+  reconnectAttempts: number;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  connectedAt: string | null;
+  lastMessageAt: string | null;
+}
+
+export interface HaClientOptions {
+  /** 允许测试替换 WebSocket 实现（默认用 Node 内置 WebSocket）。 */
+  WebSocketImpl?: typeof WebSocket;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  registryTimeoutMs?: number;
+  setTimeoutImpl?: (handler: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeoutImpl?: (handle: ReturnType<typeof setTimeout>) => void;
+  now?: () => Date;
+}
+
 interface ParamRule {
   type: "number" | "string";
   min?: number;
@@ -191,24 +304,117 @@ export function supportedServices(): string[] {
   return Object.keys(ALLOWED_ACTIONS);
 }
 
+const MOCK_REGISTRY: HaRegistrySnapshot = {
+  available: true,
+  reason: null,
+  areas: new Map([
+    ["living", "客厅"],
+    ["bedroom", "卧室"],
+    ["hall", "走廊"]
+  ]),
+  entityAreas: new Map([
+    ["light.living", "living"],
+    ["cover.window", "living"],
+    ["fan.bedroom", "bedroom"],
+    ["climate.hall", "hall"]
+  ])
+};
+
 export class HaClient {
   private config: HaConfig;
   private listeners = new Set<StateListener>();
+  private reconnectListeners = new Set<() => void>();
   private mockStates = new Map<string, Entity>();
   private socket: WebSocket | null = null;
+  private registry: HaRegistrySnapshot = emptyRegistrySnapshot();
+  private socketStatus: HaSocketStatus = "idle";
+  private reconnectAttempts = 0;
+  private lastError: string | null = null;
+  private lastErrorAt: string | null = null;
+  private connectedAt: string | null = null;
+  private lastMessageAt: string | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
+  private everConnected = false;
+  private readonly options: Required<Pick<HaClientOptions, "retryBaseMs" | "retryMaxMs" | "registryTimeoutMs">>
+    & Omit<HaClientOptions, "retryBaseMs" | "retryMaxMs" | "registryTimeoutMs">;
 
-  constructor(config: HaConfig) {
+  constructor(config: HaConfig, options: HaClientOptions = {}) {
     this.config = config;
+    this.options = {
+      retryBaseMs: 1000,
+      retryMaxMs: 30000,
+      registryTimeoutMs: 6000,
+      ...options
+    };
     if (config.mode === "mock") {
+      this.registry = MOCK_REGISTRY;
       this.seedMock();
     }
   }
 
-  updateConfig(config: HaConfig): void {
-    this.config = config;
-    if (config.mode === "mock" && this.mockStates.size === 0) {
-      this.seedMock();
+  private nowIso(): string {
+    return (this.options.now?.() ?? new Date()).toISOString();
+  }
+
+  private get wsImpl(): typeof WebSocket {
+    return this.options.WebSocketImpl ?? WebSocket;
+  }
+
+  private schedule(handler: () => void, ms: number): ReturnType<typeof setTimeout> {
+    return this.options.setTimeoutImpl?.(handler, ms) ?? setTimeout(handler, ms);
+  }
+
+  private clearScheduled(handle: ReturnType<typeof setTimeout>): void {
+    if (this.options.clearTimeoutImpl) {
+      this.options.clearTimeoutImpl(handle);
+      return;
     }
+    clearTimeout(handle);
+  }
+
+  updateConfig(config: HaConfig): void {
+    const previous = this.config;
+    this.config = config;
+    if (config.mode === "mock") {
+      this.registry = MOCK_REGISTRY;
+      this.stopWebSocket();
+      if (this.mockStates.size === 0) {
+        this.seedMock();
+      }
+      return;
+    }
+    if (previous.url !== config.url || previous.token !== config.token || previous.mode !== config.mode) {
+      // 地址或令牌变更后旧连接已经无效，先断开再按新配置重连。
+      this.registry = emptyRegistrySnapshot("配置已更新，等待重新同步");
+      this.stopWebSocket();
+    }
+  }
+
+  /** 注册表快照（只读副本），供同步与自检读取。 */
+  registrySnapshot(): HaRegistrySnapshot {
+    return {
+      available: this.registry.available,
+      reason: this.registry.reason,
+      areas: new Map(this.registry.areas),
+      entityAreas: new Map(this.registry.entityAreas)
+    };
+  }
+
+  socketState(): HaSocketState {
+    return {
+      status: this.socketStatus,
+      reconnectAttempts: this.reconnectAttempts,
+      lastError: this.lastError,
+      lastErrorAt: this.lastErrorAt,
+      connectedAt: this.connectedAt,
+      lastMessageAt: this.lastMessageAt
+    };
+  }
+
+  onReconnect(listener: () => void): () => void {
+    this.reconnectListeners.add(listener);
+    return () => this.reconnectListeners.delete(listener);
   }
 
   private seedMock(): void {
@@ -276,6 +482,120 @@ export class HaClient {
     }
   }
 
+  /**
+   * 读取区域 / 设备 / 实体三个注册表，建立 entity→area 映射。
+   *
+   * 用一个短连接完成三次查询后立即关闭；任一命令失败、鉴权失败或超时都返回
+   * available=false 的空快照而不是抛错——注册表缺失不能拖垮实体同步。
+   */
+  async fetchRegistries(): Promise<HaRegistrySnapshot> {
+    if (this.config.mode === "mock") {
+      return this.registrySnapshot();
+    }
+    if (!this.config.url || !this.config.token) {
+      return emptyRegistrySnapshot("尚未配置 Home Assistant 地址或令牌");
+    }
+    const wsUrl = this.config.url.replace(/^http/, "ws").replace(/\/$/, "") + "/api/websocket";
+    const commands = [
+      { id: 1, type: "config/area_registry/list" },
+      { id: 2, type: "config/device_registry/list" },
+      { id: 3, type: "config/entity_registry/list" }
+    ];
+    return await new Promise<HaRegistrySnapshot>((resolve) => {
+      let settled = false;
+      let socket: WebSocket;
+      try {
+        socket = new this.wsImpl(wsUrl);
+      } catch (error) {
+        resolve(emptyRegistrySnapshot(`注册表连接失败：${error instanceof Error ? error.message : String(error)}`));
+        return;
+      }
+      const results = new Map<number, unknown>();
+      const finish = (snapshot: HaRegistrySnapshot): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.clearScheduled(timer);
+        try {
+          socket.close();
+        } catch {
+          // 已关闭的连接重复 close 无副作用。
+        }
+        resolve(snapshot);
+      };
+      const timer = this.schedule(() => finish(emptyRegistrySnapshot("注册表读取超时")), this.options.registryTimeoutMs);
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ type: "auth", access_token: this.config.token }));
+      };
+      socket.onmessage = (event) => {
+        let message: { id?: number; type?: string; success?: boolean; result?: unknown; error?: { code?: string; message?: string } };
+        try {
+          message = JSON.parse(String(event.data ?? "")) as typeof message;
+        } catch {
+          return;
+        }
+        if (message.type === "auth_ok") {
+          for (const command of commands) {
+            socket.send(JSON.stringify(command));
+          }
+          return;
+        }
+        if (message.type === "auth_invalid") {
+          finish(emptyRegistrySnapshot("令牌无效或已吊销，无法读取区域注册表"));
+          return;
+        }
+        if (typeof message.id !== "number" || !commands.some((command) => command.id === message.id)) {
+          return;
+        }
+        if (!message.success) {
+          const reason = message.error?.code ?? message.error?.message ?? "未知错误";
+          finish(emptyRegistrySnapshot(`注册表命令失败：${reason}`));
+          return;
+        }
+        results.set(message.id, message.result);
+        if (results.size === commands.length) {
+          finish(buildRegistrySnapshot({
+            areas: results.get(1),
+            devices: results.get(2),
+            entities: results.get(3)
+          }));
+        }
+      };
+      socket.onerror = () => finish(emptyRegistrySnapshot("注册表通道连接失败"));
+      socket.onclose = () => finish(emptyRegistrySnapshot("注册表通道已关闭"));
+    });
+  }
+
+  /** 刷新并缓存注册表；失败时缓存空快照，不抛错。 */
+  async refreshRegistries(): Promise<HaRegistrySnapshot> {
+    this.registry = await this.fetchRegistries();
+    return this.registry;
+  }
+
+  /** 读取 HA 版本（`/api/config`），取不到时返回 null，不影响同步。 */
+  async fetchVersion(): Promise<string | null> {
+    if (this.config.mode === "mock") {
+      return "mock";
+    }
+    try {
+      const response = await fetch(`${this.config.url.replace(/\/$/, "")}/api/config`, {
+        headers: { Authorization: `Bearer ${this.config.token}` }
+      });
+      if (!response.ok) {
+        return null;
+      }
+      const payload = (await response.json()) as { version?: unknown };
+      return typeof payload.version === "string" && payload.version ? payload.version : null;
+    } catch {
+      return null;
+    }
+  }
+
+  resolveArea(entityId: string): string | null {
+    return resolveEntityArea(this.registry, entityId);
+  }
+
   async testConnection(): Promise<void> {
     if (this.config.mode === "mock") {
       return;
@@ -303,7 +623,7 @@ export class HaClient {
       id: item.entity_id,
       domain: item.entity_id.split(".")[0] ?? "unknown",
       name: typeof item.attributes.friendly_name === "string" ? item.attributes.friendly_name : item.entity_id,
-      area: typeof item.attributes.area_id === "string" ? item.attributes.area_id : null,
+      area: this.resolveArea(item.entity_id),
       state: item.state,
       attributes: item.attributes,
       updatedAt: item.last_updated
@@ -388,24 +708,129 @@ export class HaClient {
     }
   }
 
+  private setSocketStatus(status: HaSocketStatus): void {
+    this.socketStatus = status;
+  }
+
+  private recordSocketError(message: string): void {
+    this.lastError = message;
+    this.lastErrorAt = this.nowIso();
+  }
+
+  private emitReconnect(): void {
+    for (const listener of this.reconnectListeners) {
+      try {
+        listener();
+      } catch {
+        // 单个回调失败不能影响重连本身。
+      }
+    }
+  }
+
   startWebSocket(): void {
-    if (this.config.mode !== "live" || this.socket) {
+    if (this.config.mode !== "live") {
+      return;
+    }
+    this.stopped = false;
+    if (this.socket || this.retryTimer) {
+      return;
+    }
+    this.connectSocket();
+  }
+
+  /** 主动断开并停止自动重连（切换回模拟模式或修改地址/令牌时调用）。 */
+  stopWebSocket(): void {
+    this.stopped = true;
+    if (this.retryTimer) {
+      this.clearScheduled(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) {
+      socket.onclose = null;
+      socket.onerror = null;
+      try {
+        socket.close();
+      } catch {
+        // 连接可能已经关闭。
+      }
+    }
+    this.reconnectAttempts = 0;
+    this.setSocketStatus("disconnected");
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.config.mode !== "live") {
+      return;
+    }
+    const delay = reconnectDelay(this.reconnectAttempts, this.options.retryBaseMs, this.options.retryMaxMs);
+    this.reconnectAttempts += 1;
+    this.setSocketStatus("reconnecting");
+    this.retryTimer = this.schedule(() => {
+      this.retryTimer = null;
+      this.connectSocket();
+    }, delay);
+  }
+
+  private connectSocket(): void {
+    if (this.stopped || this.config.mode !== "live") {
       return;
     }
     const wsUrl = this.config.url.replace(/^http/, "ws").replace(/\/$/, "") + "/api/websocket";
-    const socket = new WebSocket(wsUrl);
+    this.setSocketStatus(this.reconnectAttempts > 0 ? "reconnecting" : "connecting");
+    let socket: WebSocket;
+    try {
+      socket = new this.wsImpl(wsUrl);
+    } catch (error) {
+      this.recordSocketError(`实时通道建立失败：${error instanceof Error ? error.message : String(error)}`);
+      this.scheduleReconnect();
+      return;
+    }
     this.socket = socket;
     socket.onopen = () => {
       socket.send(JSON.stringify({ type: "auth", access_token: this.config.token }));
     };
     socket.onmessage = (event) => {
+      this.lastMessageAt = this.nowIso();
       const raw = String(event.data ?? "");
       if (!raw) {
         return;
       }
-      const message = JSON.parse(raw) as { type?: string; event?: { type?: string; data?: { entity_id?: string; new_state?: { state: string; attributes: Record<string, unknown>; last_updated: string } } } };
+      let message: {
+        type?: string;
+        event?: { type?: string; data?: { entity_id?: string; new_state?: { state: string; attributes: Record<string, unknown>; last_updated: string } } };
+      };
+      try {
+        message = JSON.parse(raw) as typeof message;
+      } catch {
+        return;
+      }
       if (message.type === "auth_ok") {
+        this.reconnectAttempts = 0;
+        this.connectedAt = this.nowIso();
+        this.lastError = null;
+        this.setSocketStatus("connected");
         socket.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
+        // 重连/首连都刷新一次注册表，HA 重启后区域映射不会停留在旧缓存。
+        void this.refreshRegistries();
+        if (this.everConnected) {
+          this.emitReconnect();
+        } else {
+          this.everConnected = true;
+        }
+        return;
+      }
+      if (message.type === "auth_invalid") {
+        this.recordSocketError("实时通道鉴权失败：令牌无效或已吊销");
+        this.setSocketStatus("unauthorized");
+        // 令牌错误重试也不会成功，停在这里等用户修改配置。
+        this.stopped = true;
+        try {
+          socket.close();
+        } catch {
+          // 忽略关闭异常。
+        }
         return;
       }
       if (message.event?.type !== "state_changed") {
@@ -419,16 +844,26 @@ export class HaClient {
         id: data.entity_id,
         domain: data.entity_id.split(".")[0] ?? "unknown",
         name: typeof data.new_state.attributes.friendly_name === "string" ? data.new_state.attributes.friendly_name : data.entity_id,
-        area: typeof data.new_state.attributes.area_id === "string" ? data.new_state.attributes.area_id : null,
+        area: this.resolveArea(data.entity_id),
         state: data.new_state.state,
         attributes: data.new_state.attributes,
         updatedAt: data.new_state.last_updated
       };
       this.emit(entity);
     };
-    socket.onclose = () => {
+    socket.onerror = () => {
+      this.recordSocketError("实时通道连接异常");
+    };
+    socket.onclose = (event) => {
       this.socket = null;
-      setTimeout(() => this.startWebSocket(), 3000);
+      if (this.stopped) {
+        return;
+      }
+      if (!this.lastError) {
+        this.recordSocketError(`实时通道已断开（code ${event.code}）`);
+      }
+      this.scheduleReconnect();
     };
   }
 }
+

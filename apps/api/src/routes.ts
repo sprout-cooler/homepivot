@@ -20,6 +20,7 @@ import {
 import type { AiSettings, AuditEvent, CommandTicket, Entity, FloorLayout, LocationSettings, PublicAiSettings, Role, RuleCondition, RuleDefinition, RuleRun, UserAccount } from "@homepivot/shared";
 import { insertRuleRow, normalizeConditionGroupsInput, normalizeConditionsInput, normalizeTimeTriggerInput, ruleFromRow } from "./rules.js";
 import { checkUpdate } from "./update-check.js";
+import { buildDiagnostics } from "./diagnostics.js";
 import { APP_VERSION } from "./version.js";
 
 function body(request: { body: unknown }): Record<string, unknown> {
@@ -354,6 +355,29 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     context.saveSettings({ url, token: nextToken, mode });
     context.store.audit(user.username, "settings", "ha", `更新 HA 配置为 ${mode} 模式`);
     return { url, mode, configured: Boolean(url && nextToken) };
+  });
+
+  /** 连接自检：返回 HA 版本、实体/区域数、最近同步时间、实时通道状态与最近错误。 */
+  app.get("/api/v1/settings/ha/status", async (request) => {
+    requireAdmin(context, request);
+    return context.connectionReport();
+  });
+
+  /** 重新自检：主动测试连通性并刷新注册表，面板按钮用。 */
+  app.post("/api/v1/settings/ha/self-check", async (request) => {
+    const user = requireAdmin(context, request);
+    return context.runSelfCheck(user.username);
+  });
+
+  /** 诊断包导出：管理员专用，敏感值统一脱敏。 */
+  app.get("/api/v1/diagnostics", async (request, reply) => {
+    const user = requireAdmin(context, request);
+    const report = buildDiagnostics(context, context.logger);
+    context.store.audit(user.username, "diagnostics", "export", "导出诊断包");
+    const date = report.generatedAt.slice(0, 10).replace(/-/g, "");
+    return reply
+      .header("Content-Disposition", `attachment; filename="homepivot-diagnostics-${date}.json"`)
+      .send(report);
   });
 
   app.put("/api/v1/settings/security", async (request) => {

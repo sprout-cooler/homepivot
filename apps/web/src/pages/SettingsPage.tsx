@@ -1,12 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import { EmptyState, Icon, PageHeader, StatusChip, domainIcon } from "../components/ui";
+import { EmptyState, Icon, PageHeader, StatusChip, domainIcon, formatTime } from "../components/ui";
 
 interface Settings {
   url: string;
   mode: "live" | "mock";
   allowedTargets: string[];
   configured: boolean;
+}
+
+interface HaStatus {
+  appVersion: string;
+  mode: "live" | "mock";
+  configured: boolean;
+  url: string | null;
+  haVersion: string | null;
+  entityCount: number;
+  areaCount: number;
+  lastSyncAt: string | null;
+  registryAvailable: boolean;
+  registryReason: string | null;
+  socket: {
+    status: "idle" | "connecting" | "connected" | "reconnecting" | "unauthorized" | "disconnected";
+    reconnectAttempts: number;
+    lastError: string | null;
+    lastErrorAt: string | null;
+    connectedAt: string | null;
+    lastMessageAt: string | null;
+  };
+  lastError: { scope: string; message: string; at: string } | null;
+}
+
+interface DiagnosticsReport {
+  format: string;
+  generatedAt: string;
+  app: { version: string; imageTag: string | null; mode: string; gatewayPrefix: string | null };
+  database: { schemaVersion: number; migrations: Array<{ version: number; name: string; appliedAt: string }> };
+  ha: HaStatus;
+  counts: { entities: number; commands: number; rules: number; audits: number };
+  errors: Array<{ ts: string; level: string; scope: string; message: string }>;
+  logs: { file: string; size: number; files: string[] };
 }
 
 interface AiSettings {
@@ -43,6 +76,24 @@ const domainLabels: Record<string, string> = {
 
 const domainOrder = ["light", "fan", "cover", "climate", "switch", "lock", "sensor"];
 
+const socketLabels: Record<HaStatus["socket"]["status"], string> = {
+  idle: "未启动",
+  connecting: "连接中",
+  connected: "已连接",
+  reconnecting: "重连中",
+  unauthorized: "未授权",
+  disconnected: "已断开"
+};
+
+const socketTones: Record<HaStatus["socket"]["status"], "ok" | "warn" | "danger" | "muted"> = {
+  idle: "muted",
+  connecting: "warn",
+  connected: "ok",
+  reconnecting: "warn",
+  unauthorized: "danger",
+  disconnected: "danger"
+};
+
 function domainRank(domain: string): number {
   const index = domainOrder.indexOf(domain);
   return index === -1 ? domainOrder.length : index;
@@ -71,6 +122,11 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
   const [longitude, setLongitude] = useState("");
   const [timezone, setTimezone] = useState("Asia/Shanghai");
   const [locationMessage, setLocationMessage] = useState("");
+  const [haStatus, setHaStatus] = useState<HaStatus | null>(null);
+  const [selfCheckMessage, setSelfCheckMessage] = useState("");
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
+  const [diagnosticsMessage, setDiagnosticsMessage] = useState("");
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const importRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -89,6 +145,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
     if (!isAdmin) {
       return;
     }
+    void loadHaStatus();
     api<AiSettings>("/settings/ai").then((value) => {
       setAi(value);
       setAiProvider(value.provider);
@@ -145,6 +202,50 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
     );
   }
 
+  async function loadHaStatus() {
+    try {
+      setHaStatus(await api<HaStatus>("/settings/ha/status"));
+    } catch {
+      // 自检信息读取失败不阻塞连接设置本身。
+    }
+  }
+
+  async function runSelfCheck() {
+    setSelfCheckMessage("");
+    try {
+      const result = await api<HaStatus & { ok: boolean }>("/settings/ha/self-check", { method: "POST", body: "{}" });
+      setHaStatus(result);
+      setSelfCheckMessage(
+        result.ok
+          ? "自检完成：连接正常"
+          : `自检失败：${result.lastError?.message ?? "无法连接 Home Assistant"}`
+      );
+    } catch (err) {
+      setSelfCheckMessage(err instanceof Error ? err.message : "自检失败");
+    }
+  }
+
+  async function exportDiagnostics() {
+    setDiagnosticsBusy(true);
+    setDiagnosticsMessage("");
+    try {
+      const report = await api<DiagnosticsReport>("/diagnostics");
+      setDiagnostics(report);
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `homepivot-diagnostics-${report.generatedAt.slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      setDiagnosticsMessage("诊断包已导出，令牌、密钥等敏感字段已脱敏");
+    } catch (err) {
+      setDiagnosticsMessage(err instanceof Error ? err.message : "诊断包导出失败");
+    } finally {
+      setDiagnosticsBusy(false);
+    }
+  }
+
   async function save() {
     if (!settings) {
       return;
@@ -160,6 +261,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
       });
       setMessage("连接设置已保存");
       setToken("");
+      await loadHaStatus();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "保存失败");
     }
@@ -422,6 +524,106 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
           </small>
         </section>
       </div>
+
+      {isAdmin && (
+        <section className="panel form-panel self-check-panel">
+          <div className="panel-head">
+            <div>
+              <h2>连接自检</h2>
+              <p>用于判断问题出在令牌、地址还是网络：显示 HA 版本、实体与区域数、最近同步、实时通道与最近错误。</p>
+            </div>
+            <span className="panel-icon">
+              <Icon name="shield" size={18} />
+            </span>
+          </div>
+          {haStatus ? (
+            <>
+              <dl className="self-check-grid">
+                <div>
+                  <dt>HA 版本</dt>
+                  <dd>{haStatus.haVersion ?? "未读取"}</dd>
+                </div>
+                <div>
+                  <dt>实体 / 区域</dt>
+                  <dd>{haStatus.entityCount} / {haStatus.areaCount}</dd>
+                </div>
+                <div>
+                  <dt>最近同步</dt>
+                  <dd>{formatTime(haStatus.lastSyncAt)}</dd>
+                </div>
+                <div>
+                  <dt>实时通道</dt>
+                  <dd>
+                    <StatusChip tone={haStatus.mode === "mock" ? "muted" : socketTones[haStatus.socket.status]}>
+                      {haStatus.mode === "mock" ? "模拟模式" : socketLabels[haStatus.socket.status]}
+                    </StatusChip>
+                  </dd>
+                </div>
+                <div>
+                  <dt>区域注册表</dt>
+                  <dd>{haStatus.registryAvailable ? "已读取" : "不可用"}</dd>
+                </div>
+                <div>
+                  <dt>运行版本</dt>
+                  <dd>{haStatus.appVersion}</dd>
+                </div>
+              </dl>
+              <div className="self-check-notes">
+                <p>
+                  <span>HA 地址</span>
+                  <code>{haStatus.url ?? "未配置"}</code>
+                </p>
+                {!haStatus.registryAvailable && (
+                  <p className="muted small">
+                    区域注册表不可用：{haStatus.registryReason ?? "未知原因"}。实体同步仍会成功，区域显示为空。
+                  </p>
+                )}
+                {haStatus.lastError ? (
+                  <p className="notice-inline error">
+                    最近一次错误（{haStatus.lastError.scope} · {formatTime(haStatus.lastError.at)}）：{haStatus.lastError.message}
+                  </p>
+                ) : (
+                  <p className="muted small">暂无错误记录。</p>
+                )}
+                {haStatus.socket.lastError && (
+                  <p className="muted small">
+                    实时通道：{haStatus.socket.lastError}（已重试 {haStatus.socket.reconnectAttempts} 次）
+                  </p>
+                )}
+              </div>
+              <div className="form-actions">
+                <button className="btn ghost small" type="button" onClick={() => void runSelfCheck()}>
+                  <Icon name="refresh" size={15} />
+                  重新自检
+                </button>
+                <button className="btn ghost small" type="button" disabled={diagnosticsBusy} onClick={() => void exportDiagnostics()}>
+                  <Icon name="save" size={15} />
+                  导出诊断包
+                </button>
+                {selfCheckMessage && (
+                  <span className={selfCheckMessage.includes("完成") ? "notice-inline ok" : "notice-inline error"}>{selfCheckMessage}</span>
+                )}
+                {diagnosticsMessage && (
+                  <span className={diagnosticsMessage.includes("已导出") ? "notice-inline ok" : "notice-inline error"}>{diagnosticsMessage}</span>
+                )}
+              </div>
+              {diagnostics && (
+                <div className="diagnostics-summary">
+                  <strong>诊断包摘要</strong>
+                  <p>
+                    版本 {diagnostics.app.version} · 镜像 {diagnostics.app.imageTag ?? "未标注"} · 数据库 schema v
+                    {diagnostics.database.schemaVersion}（{diagnostics.database.migrations.length} 条迁移）· 最近错误
+                    {" "}{diagnostics.errors.length} 条 · 日志 {diagnostics.logs.files.length} 个文件
+                  </p>
+                  <small>{diagnostics.logs.file}</small>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="muted small">正在读取自检信息…</p>
+          )}
+        </section>
+      )}
 
       {isAdmin && (
         <section className="panel form-panel">
