@@ -55,9 +55,13 @@ function useSceneTheme(): SceneTheme {
 }
 
 export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage, onRemoveDevice }: Plan3DProps) {
-  const scene = useMemo(() => buildPlan3D(layout), [layout]);
+  const [cutawayEnabled, setCutawayEnabled] = useState(false);
+  const scene = useMemo(() => buildPlan3D(layout, { cutaway: cutawayEnabled }), [layout, cutawayEnabled]);
   const theme = useSceneTheme();
-  const model: SceneModel = useMemo(() => buildSceneModel(layout, { theme }), [layout, theme]);
+  const model: SceneModel = useMemo(
+    () => buildSceneModel(layout, { theme, cutaway: cutawayEnabled }),
+    [layout, theme, cutawayEnabled]
+  );
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [panelId, setPanelId] = useState<string | null>(null);
@@ -335,6 +339,24 @@ export function Plan3D({ layout, entities, isAdmin, onCommand, onMessage, onRemo
             onClick={() => chooseEngine("svg")}
           >
             SVG
+          </button>
+        </div>
+      </div>
+
+      <div className="plan-3d-engine" role="group" aria-label="3D 剖切视图">
+        <span className="muted small">
+          {cutawayEnabled
+            ? "剖切视图已开启：近侧外墙削矮，便于看室内（可选视图）"
+            : "剖切视图关闭：墙体按真实高厚度完整渲染（可选视图）"}
+        </span>
+        <div className="panel-chips">
+          <button
+            className={cutawayEnabled ? "chip active" : "chip"}
+            aria-pressed={cutawayEnabled}
+            title="可选视图：开启后只把挡在相机前的近侧外墙削矮，关闭时保持真实墙高"
+            onClick={() => setCutawayEnabled((value) => !value)}
+          >
+            剖切视图
           </button>
         </div>
       </div>

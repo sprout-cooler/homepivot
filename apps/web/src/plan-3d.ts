@@ -345,10 +345,12 @@ export function layoutDeviceLabels(
 export interface Plan3DOptions {
   /** 剖切判断使用的相机方向；缺省为固定轴测方向。 */
   cameraDir?: ScenePoint;
+  /** 是否启用动态剖切；默认关闭，墙按真实墙高完整渲染。 */
+  cutaway?: boolean;
 }
 
 export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = {}): Plan3DScene {
-  const model = buildSceneModel(layout, { cameraDir: options.cameraDir });
+  const model = buildSceneModel(layout, { cameraDir: options.cameraDir, cutaway: options.cutaway });
   const width = model.width;
   const height = model.height;
   const shortSide = Math.min(width, height);

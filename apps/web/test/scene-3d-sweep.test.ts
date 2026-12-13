@@ -98,7 +98,7 @@ const layout = {
   ]
 };
 
-const model: SceneModel = buildSceneModel(layout);
+const model: SceneModel = buildSceneModel(layout, { cutaway: true });
 const nodeKey = (point: LayoutPoint): string => `${Math.round(point.x * 2)},${Math.round(point.y * 2)}`;
 
 function topsAt(degrees: number): Map<string, WallTop> {
@@ -117,10 +117,13 @@ interface Footprint {
 }
 
 /** 墙板在平面上的投影（含端头收口），与两个渲染器使用同一份面板与收口数据。 */
-function footprintsAt(tops: Map<string, WallTop>): Footprint[] {
-  const extensions = wallEndExtensions(model.walls);
+function footprintsAt(
+  tops: Map<string, WallTop>,
+  walls: readonly SceneWall[] = model.walls
+): Footprint[] {
+  const extensions = wallEndExtensions(walls);
   const result: Footprint[] = [];
-  for (const wall of model.walls) {
+  for (const wall of walls) {
     const top = tops.get(wall.id)!;
     const extension = extensions.get(wall.id)!;
     const half = wall.thickness / 2;
@@ -413,6 +416,197 @@ describe("3D 户型剖切扫描（0°–360°，每 5°）", () => {
     if (failures.length > 0) {
       const summary = `失败角度（共 ${failingAngles.size} 个）：${[...failingAngles].sort((a, b) => a - b).join(", ")}`;
       throw new Error(`${summary}\n${failures.slice(0, 24).join("\n")}`);
+    }
+    expect(failingAngles.size).toBe(0);
+  });
+});
+
+function signedArea(points: LayoutPoint[]): number {
+  let sum = 0;
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index];
+    const b = points[(index + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return sum / 2;
+}
+
+/** 凸多边形裁剪（Sutherland–Hodgman），用于求两块墙板投影的重叠面积。 */
+function clipPolygon(subject: LayoutPoint[], clip: LayoutPoint[]): LayoutPoint[] {
+  const orientation = signedArea(clip) >= 0 ? 1 : -1;
+  let output = subject;
+  for (let index = 0; index < clip.length; index += 1) {
+    const a = clip[index];
+    const b = clip[(index + 1) % clip.length];
+    const side = (point: LayoutPoint): number => (
+      orientation * ((b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x))
+    );
+    const input = output;
+    output = [];
+    for (let cursor = 0; cursor < input.length; cursor += 1) {
+      const current = input[cursor];
+      const previous = input[(cursor + input.length - 1) % input.length];
+      const currentSide = side(current);
+      const previousSide = side(previous);
+      const crossing = (): LayoutPoint => {
+        const t = previousSide / (previousSide - currentSide);
+        return { x: previous.x + (current.x - previous.x) * t, y: previous.y + (current.y - previous.y) * t };
+      };
+      if (currentSide >= 0) {
+        if (previousSide < 0) {
+          output.push(crossing());
+        }
+        output.push(current);
+      } else if (previousSide >= 0) {
+        output.push(crossing());
+      }
+    }
+    if (output.length === 0) {
+      return [];
+    }
+  }
+  return output;
+}
+
+function overlapArea(left: LayoutPoint[], right: LayoutPoint[]): number {
+  const clipped = clipPolygon(left, right);
+  return clipped.length < 3 ? 0 : Math.abs(signedArea(clipped));
+}
+
+function sharesNode(left: SceneWall, right: SceneWall): boolean {
+  const leftKeys = new Set([nodeKey(left.a), nodeKey(left.b)]);
+  return leftKeys.has(nodeKey(right.a)) || leftKeys.has(nodeKey(right.b));
+}
+
+/**
+ * 默认关闭动态剖切后的 0°–360° 旋转扫描。
+ *
+ * 断言任何方位角下墙体都按真实墙高墙厚完整渲染：墙段数恒定、没有墙段消失、
+ * 高度不随角度变化、转角与 T 接节点闭合、互不相接的墙板投影不重叠（无穿模）。
+ */
+describe("3D 户型关闭剖切扫描（0°–360°，每 5°）", () => {
+  const solid = buildSceneModel(layout);
+  const solidNodes = collectNodes(solid.walls);
+
+  function solidTopsAt(degrees: number): Map<string, WallTop> {
+    const radian = (degrees * Math.PI) / 180;
+    return wallTopHeights(
+      solid.walls,
+      { ...solid.cutaway, cameraDir: { x: Math.sin(radian), y: Math.cos(radian) } },
+      solid.bounds
+    );
+  }
+
+  it("默认不剖切，墙顶等于真实墙高", () => {
+    expect(solid.cutaway.enabled).toBe(false);
+    for (const wall of solid.walls) {
+      expect(wall.top).toEqual({ start: solid.wallHeight, end: solid.wallHeight });
+    }
+  });
+
+  it("穿模检测自校准：同一墙板自重叠面积等于自身面积", () => {
+    const footprints = footprintsAt(solidTopsAt(0), solid.walls);
+    expect(footprints.length).toBeGreaterThan(0);
+    for (const footprint of footprints.slice(0, 4)) {
+      const area = Math.abs(signedArea(footprint.corners));
+      expect(area).toBeGreaterThan(1);
+      expect(overlapArea(footprint.corners, footprint.corners)).toBeCloseTo(area, 6);
+    }
+  });
+
+  it("逐角度：墙段数恒定、无消失、无高度变化、节点闭合、无穿模", () => {
+    const failures: string[] = [];
+    const failingAngles = new Set<number>();
+    let baseline = -1;
+
+    for (let degrees = 0; degrees < 360; degrees += 5) {
+      const tops = solidTopsAt(degrees);
+      if (tops.size !== solid.walls.length) {
+        failures.push(`${degrees}° 墙段数 ${tops.size} 应为 ${solid.walls.length}`);
+        failingAngles.add(degrees);
+      }
+      const footprints = footprintsAt(tops, solid.walls);
+
+      // 1) 墙高不随方位角变化，且每段墙都还有实体墙板。
+      let visible = 0;
+      for (const wall of solid.walls) {
+        const top = tops.get(wall.id)!;
+        if (
+          Math.abs(top.start - wall.height) > 1e-6
+          || Math.abs(top.end - wall.height) > 1e-6
+        ) {
+          failures.push(
+            `${degrees}° ${wall.id} 墙高变化 ${top.start.toFixed(2)}/${top.end.toFixed(2)}，应为 ${wall.height.toFixed(2)}`
+          );
+          failingAngles.add(degrees);
+        }
+        const panels = wallPanelsFor(wall, top);
+        const area = panels.reduce((sum, panel) => (
+          sum + (panel.u1 - panel.u0) * Math.max(
+            Math.min(panel.z1, panel.z1End ?? panel.z1) - panel.z0,
+            0
+          )
+        ), 0);
+        if (area <= 0.5) {
+          failures.push(`${degrees}° ${wall.id} 墙板消失`);
+          failingAngles.add(degrees);
+        } else {
+          visible += 1;
+        }
+      }
+      if (baseline < 0) {
+        baseline = visible;
+      } else if (visible !== baseline) {
+        failures.push(`${degrees}° 可见墙段数 ${visible} 与基准 ${baseline} 不一致`);
+        failingAngles.add(degrees);
+      }
+
+      // 2) 节点闭合：节点周围「较薄墙厚」见方的区域必须被墙带覆盖。
+      for (const node of solidNodes) {
+        if (node.walls.length < 2) {
+          continue;
+        }
+        const half = Math.min(...node.walls.map((wall) => wall.thickness / 2));
+        for (let ix = 0; ix <= 4; ix += 1) {
+          for (let iy = 0; iy <= 4; iy += 1) {
+            const probe = {
+              x: node.point.x - half + (half * 2 * ix) / 4,
+              y: node.point.y - half + (half * 2 * iy) / 4
+            };
+            if (!footprints.some((footprint) => inside(probe, footprint.corners))) {
+              failures.push(
+                `${degrees}° 节点 ${node.key} 在 (${probe.x.toFixed(2)},${probe.y.toFixed(2)}) 有缺口`
+              );
+              failingAngles.add(degrees);
+              ix = 99;
+              break;
+            }
+          }
+        }
+      }
+
+      // 3) 无穿模：互不相接的墙板投影不应重叠（相接墙在节点处按半墙厚收口）。
+      for (let left = 0; left < footprints.length; left += 1) {
+        for (let right = left + 1; right < footprints.length; right += 1) {
+          const a = footprints[left];
+          const b = footprints[right];
+          if (a.wall.id === b.wall.id || sharesNode(a.wall, b.wall)) {
+            continue;
+          }
+          const area = overlapArea(a.corners, b.corners);
+          if (area > 0.5) {
+            failures.push(
+              `${degrees}° ${a.wall.id} 与 ${b.wall.id} 穿模 ${area.toFixed(1)}px²`
+            );
+            failingAngles.add(degrees);
+          }
+        }
+      }
+    }
+
+    if (failures.length > 0) {
+      const summary = `失败角度（共 ${failingAngles.size} 个）：${[...failingAngles].sort((a, b) => a - b).join(", ")}`;
+      throw new Error(`${summary}\n${failures.slice(0, 24).join("\n")}\n共 ${failures.length} 条`);
     }
     expect(failingAngles.size).toBe(0);
   });

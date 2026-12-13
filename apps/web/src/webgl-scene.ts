@@ -1107,8 +1107,9 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     lastFrame = now;
     // 剖切方向跟随当前方位角：墙顶高度是节点位置的连续函数，方位角每变一点
     // 高度就跟着斜切一点；只有高度变化超过半像素才重建墙体几何，避免每帧重建。
+    // 剖切关闭时墙高恒等于真实墙高，不需要按方位角重算。
     const cameraDir = { x: Math.sin(azimuth), y: Math.cos(azimuth) };
-    if (now - lastWallBuildAt > 24) {
+    if (model.cutaway.enabled && now - lastWallBuildAt > 24) {
       const next = wallTopHeights(
         model.walls,
         { ...model.cutaway, cameraDir },

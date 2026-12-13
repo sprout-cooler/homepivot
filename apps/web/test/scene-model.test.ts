@@ -51,7 +51,7 @@ function makeOpening(kind: "door" | "window", id: string, wallId?: string): Layo
 
 describe("场景模型", () => {
   it("共享墙去重，米制换算与剖切高度一致", () => {
-    const model = buildSceneModel(layout);
+    const model = buildSceneModel(layout, { cutaway: true });
     expect(model.metersPerPixel).toBeCloseTo(0.01, 6);
     expect(model.unitScale).toBeCloseTo(0.01, 6);
     expect(model.wallHeight).toBeCloseTo(270, 6);
@@ -75,7 +75,7 @@ describe("场景模型", () => {
   });
 
   it("相机方位翻转后近端矮、远端高，节点高度单调", () => {
-    const model = buildSceneModel(layout, { cameraDir: { x: -Math.SQRT1_2, y: -Math.SQRT1_2 } });
+    const model = buildSceneModel(layout, { cameraDir: { x: -Math.SQRT1_2, y: -Math.SQRT1_2 }, cutaway: true });
     const tops = wallTopHeights(model.walls, model.cutaway, model.bounds);
     const dx = model.cutaway.cameraDir.x;
     const dy = model.cutaway.cameraDir.y;
@@ -96,7 +96,7 @@ describe("场景模型", () => {
   });
 
   it("角度扫描：同一墙线的墙段在共享节点处顶面等高，不留半截墙片", () => {
-    const scene = buildSceneModel(layout);
+    const scene = buildSceneModel(layout, { cutaway: true });
     const nodeKey = (point: { x: number; y: number }): string => `${Math.round(point.x * 2)},${Math.round(point.y * 2)}`;
     const byNode = new Map<string, typeof scene.walls>();
     for (const wall of scene.walls) {
@@ -169,7 +169,10 @@ describe("场景模型", () => {
 
   it("剖切后的矮墙按可见高度裁剪墙板，不留下悬空过梁", () => {
     const sharedId = walls.find((wall) => wall.kind === "shared")!.id;
-    const model = buildSceneModel({ ...layout, openings: [makeOpening("window", "high-window", sharedId)] });
+    const model = buildSceneModel(
+      { ...layout, openings: [makeOpening("window", "high-window", sharedId)] },
+      { cutaway: true }
+    );
     const shared = model.walls.find((wall) => wall.kind === "shared" && wall.openings.length > 0);
     expect(shared).toBeDefined();
     const top = wallTopHeights(model.walls, model.cutaway, model.bounds).get(shared!.id)!;
@@ -221,8 +224,20 @@ describe("场景模型", () => {
 
   it("剖切参数在未标定时仍按墙高比例回退", () => {
     const cutaway = buildCutaway(80, null, defaultCutawayCameraDir());
+    expect(cutaway.enabled).toBe(false);
     expect(cutaway.curbHeight).toBeCloseTo(4.8, 4);
     expect(cutaway.interiorHeight).toBeCloseTo(36.8, 4);
     expect(cutaway.cameraDir.x).toBeCloseTo(Math.SQRT1_2, 6);
+  });
+
+  it("默认关闭剖切：所有墙取真实墙高，方位角变化不影响墙顶", () => {
+    const model = buildSceneModel(layout);
+    expect(model.cutaway.enabled).toBe(false);
+    for (const wall of model.walls) {
+      expect(wall.top).toEqual({ start: model.wallHeight, end: model.wallHeight });
+    }
+    const solid = buildSceneModel(layout, { cutaway: true });
+    expect(solid.cutaway.enabled).toBe(true);
+    expect(solid.walls.some((wall) => wall.top.start < solid.wallHeight - 1)).toBe(true);
   });
 });

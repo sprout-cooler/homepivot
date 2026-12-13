@@ -154,12 +154,14 @@ export interface SceneBounds {
 }
 
 /**
- * 娃娃屋剖切参数：
- * - 靠近相机的一侧外墙削到 curbHeight（约 0.14m），露出室内；
+ * 娃娃屋剖切参数（可选视图）：
+ * - enabled 为 false 时按真实墙高完整渲染，任何方位角下都不削墙；
+ * - 开启后靠近相机的一侧外墙削到 curbHeight（约 0.14m），露出室内；
  * - 内墙统一限高 interiorHeight（约 1.25m），不遮挡视线；
  * - cameraDir 是平面内指向相机的单位向量，WebGL 轨道相机旋转时更新。
  */
 export interface SceneCutaway {
+  enabled: boolean;
   curbHeight: number;
   interiorHeight: number;
   cameraDir: ScenePoint;
@@ -276,7 +278,8 @@ function metersPerPixel(layout: SceneLayoutInput): number | null {
 export function buildCutaway(
   wallHeight: number,
   mpp: number | null,
-  cameraDir: ScenePoint = defaultCutawayCameraDir()
+  cameraDir: ScenePoint = defaultCutawayCameraDir(),
+  enabled = false
 ): SceneCutaway {
   const curbHeight = mpp
     ? clamp(0.14 / mpp, wallHeight * 0.03, wallHeight * 0.3)
@@ -284,7 +287,7 @@ export function buildCutaway(
   const interiorHeight = mpp
     ? clamp(1.25 / mpp, wallHeight * 0.2, wallHeight * 0.8)
     : wallHeight * 0.46;
-  return { curbHeight, interiorHeight, cameraDir: normalizeDirection(cameraDir) };
+  return { enabled, curbHeight, interiorHeight, cameraDir: normalizeDirection(cameraDir) };
 }
 
 function wallNodeKey(point: ScenePoint): string {
@@ -349,6 +352,7 @@ function wallFrontness(wall: Pick<SceneWall, "normal" | "kind">, cutaway: SceneC
 /**
  * 每段墙的顶面高度（起点/终点分别取所在节点的高度）。
  *
+ * 剖切关闭时所有墙都取真实墙高，方位角怎么转都不变；开启后
  * 顶高 = 该墙限高 - 需要削掉的量 × 朝向程度；内墙再按 interiorHeight 封顶。
  * 同一墙线上的墙段共用节点远近度与法向，因此整条墙线高度连续、没有台阶。
  */
@@ -357,8 +361,14 @@ export function wallTopHeights(
   cutaway: SceneCutaway,
   bounds: SceneBounds
 ): Map<string, WallTop> {
-  const depths = wallNodeDepths(walls, cutaway, bounds);
   const tops = new Map<string, WallTop>();
+  if (!cutaway.enabled) {
+    for (const wall of walls) {
+      tops.set(wall.id, { start: wall.height, end: wall.height });
+    }
+    return tops;
+  }
+  const depths = wallNodeDepths(walls, cutaway, bounds);
   for (const wall of walls) {
     const limit = wall.kind === "shared" ? Math.min(wall.height, cutaway.interiorHeight) : wall.height;
     const frontness = wallFrontness(wall, cutaway);
@@ -512,6 +522,8 @@ export interface SceneModelOptions {
   theme?: SceneTheme;
   /** 剖切判断使用的相机方向；SVG 固定为轴测方向，WebGL 随轨道相机更新。 */
   cameraDir?: ScenePoint;
+  /** 是否启用动态剖切；默认关闭，按真实墙高墙厚完整渲染。 */
+  cutaway?: boolean;
 }
 
 export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOptions = {}): SceneModel {
@@ -674,7 +686,12 @@ export function buildSceneModel(layout: SceneLayoutInput, options: SceneModelOpt
   }
 
   // 剖切高度依赖最终包围盒，所以放在最后统一算：墙顶沿墙线线性过渡。
-  const cutaway = buildCutaway(wallHeight, mpp, options.cameraDir ?? defaultCutawayCameraDir());
+  const cutaway = buildCutaway(
+    wallHeight,
+    mpp,
+    options.cameraDir ?? defaultCutawayCameraDir(),
+    options.cutaway === true
+  );
   const tops = wallTopHeights(walls, cutaway, bounds);
   for (const wall of walls) {
     wall.top = tops.get(wall.id) ?? { start: wall.height, end: wall.height };
