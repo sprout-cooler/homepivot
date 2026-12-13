@@ -64,3 +64,11 @@
 | `.tmp/ui-check/shots/sources-whitelist-light.png` | 亮色 · 目标白名单按来源分组，已选状态正确 |
 
 读回摘要：设备页 4 组（小米米家 / MQTT / Zigbee（ZHA）/ 涂鸦智能，各 1 台），筛选 MQTT 后 1 组 1 台；白名单 4 组，已选 2 个目标（`light.living`、`cover.window`）。真实 HA 的注册表读取与真实集成来源需接入真实环境后复核。
+
+## 七、发行版
+
+- GitHub：https://github.com/sprout-cooler/homepivot/releases/tag/v0.7.1
+- Gitee：https://gitee.com/cool_fashion_palace_2514978304/homepivot/releases/tag/v0.7.1
+- GitCode：https://gitcode.com/qq_38832318/homepivot/releases/tag/v0.7.1
+
+三平台附件均为 `homepivot_0.7.1_all_20261213.fpk`、`homepivot-0.7.1-devices-by-source.png`、`homepivot-0.7.1-whitelist-by-source.png`。

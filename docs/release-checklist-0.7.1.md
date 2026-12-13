@@ -42,11 +42,12 @@
 
 ## 四、发布产物
 
-- [ ] manifest `version=0.7.1`、`changelog` 首段为 0.7.1（UTF-8 无 BOM + LF）
+- [x] manifest `version=0.7.1`、`changelog` 首段为 0.7.1（UTF-8 无 BOM + LF）
 - [x] `package.json` 与 workspace 包版本 0.7.1，`package-lock.json` 工作区版本同步，两份 compose 镜像 tag 同步 0.7.1
 - [x] FPK：`releases/homepivot_0.7.1_all_20261213.fpk`，429,415 字节，SHA256 `E1A462C6DD045FB3C03CEEF2E2F7733EBF3C4187684DD6B756BC077B30D46D04`
-- [ ] 镜像：`kwink/homepivot:0.7.1` 与 `latest` 多架构推送
-- [ ] tag `v0.7.1` 推到 github / origin / mirror
-- [ ] GitHub / Gitee / GitCode 三平台发行版创建，附件含 FPK 与两张来源分组截图
-- [ ] 三平台匿名读回 HTTP 200，附件 SHA256 与本地一致
-- [ ] `releases/` 只保留 0.7.1
+- [x] 镜像：`kwink/homepivot:0.7.1` 与 `latest` 多架构（linux/amd64 + linux/arm64），manifest digest `sha256:f4ade1a54322c42bf1aa67d57a7191033126d5ca079761ef5b9cf35e905aefb5`；`buildx --push` 直连 `auth.docker.io` 被网络拦截，改为分架构 `--load` + `docker push` 临时 tag，再用 `buildx imagetools create` 代理合成 manifest list
+- [x] tag `v0.7.1` 推到 github / origin / mirror（提交 `7d7a485`）
+- [x] 三平台发行版创建成功：GitHub（release id=480584878）、Gitee（id=1448546）、GitCode（tag=v0.7.1）
+- [x] 三平台附件含 FPK 与 `homepivot-0.7.1-devices-by-source.png`、`homepivot-0.7.1-whitelist-by-source.png`
+- [x] 三平台匿名读回 HTTP 200，FPK 均为 429,415 字节，SHA256 与本地一致；截图附件 HEAD 200
+- [x] `releases/` 只保留 0.7.1（已清理 0.7.0 FPK）
