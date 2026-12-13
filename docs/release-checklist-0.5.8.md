@@ -68,8 +68,15 @@
 
 ## 发行版
 
-| 平台 | 发行版 | 读回 |
+`node scripts/release.mjs --yes --no-commit` 执行结果：GitHub / Gitee / GitCode 三平台均 `ok`。
+首次推 `main` 到 Gitee 被拒（远端有 `add LICENSE.` 提交），已合并该提交（merge 后 `fe682f8`）
+并补推到 github / origin / mirror 三个远端；`v0.5.8` tag 三平台一致指向发布提交 `5668574`。
+
+| 平台 | 发行版 | 读回（匿名） |
 |---|---|---|
-| GitHub | 待发布后回填 | 待回填 |
-| Gitee | 待发布后回填 | 待回填 |
-| GitCode（mirror） | 待发布后回填 | 待回填 |
+| GitHub | id `480154551`，`sprout-cooler/homepivot`，`target_commitish=5668574` | 附件 `homepivot_0.5.8_all_20261213.fpk` 409,644 B，API `digest=sha256:992130ac…`，匿名下载 SHA256 `992130AC2EEAC11CB327DB91039A651BFAA8F66222297C931D4070D72F4C720B` |
+| Gitee | id `1445866`，`cool_fashion_palace_2514978304/homepivot`，`target_commitish=5668574` | 附件同名同尺寸 409,644 B，匿名下载 SHA256 与本地一致 |
+| GitCode（mirror） | tag `v0.5.8`，标题「家枢 HomePivot v0.5.8」 | 附件 409,644 B，匿名下载 SHA256 与本地一致 |
+
+三平台下载物与本地 `releases/homepivot_0.5.8_all_20261213.fpk` 逐字节一致（同一 SHA256），
+校验用的临时副本放在 `.tmp/readback/`，不属于发布物。
