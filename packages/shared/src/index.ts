@@ -1659,27 +1659,11 @@ export interface WallNodeMergeResult {
  * 只处理显式选中的节点，不做「按容差自动吸附」——自动吸附会把用户没选中的
  * 墙角一起拖走，正是 0.5.4 那条路径被移除的原因。
  */
-export function mergeSelectedWallNodes(
+function applyNodeRemap(
   graph: LayoutWallGraphState,
-  nodeIds: readonly string[],
-  target?: LayoutPoint | null
-): WallNodeMergeResult {
-  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
-  const selected = [...new Set(nodeIds)].filter((id) => nodeById.has(id));
-  if (selected.length < 2) {
-    return { graph, wallIdMap: {}, merged: 0, target: null, removed: [] };
-  }
-  // 代表节点按 ID 升序取第一个，保证同一组选择每次合并的结果一致。
-  selected.sort((left, right) => left.localeCompare(right));
-  const representative = selected[0];
-  const members = selected.map((id) => nodeById.get(id) as LayoutWallNode);
-  const mergedTarget = target && Number.isFinite(target.x) && Number.isFinite(target.y)
-    ? { x: Math.round(target.x), y: Math.round(target.y) }
-    : {
-      x: Math.round(members.reduce((sum, node) => sum + node.x, 0) / members.length),
-      y: Math.round(members.reduce((sum, node) => sum + node.y, 0) / members.length)
-    };
-  const remap = new Map(selected.map((id) => [id, representative]));
+  remap: ReadonlyMap<string, string>,
+  positions?: ReadonlyMap<string, LayoutPoint>
+): { graph: LayoutWallGraphState; wallIdMap: Record<string, string>; removed: string[] } {
   const walls: LayoutWallEdge[] = [];
   const byKey = new Map<string, LayoutWallEdge>();
   const wallIdMap: Record<string, string> = {};
@@ -1708,15 +1692,190 @@ export function mergeSelectedWallNodes(
     wallIdMap[wall.id] = wall.id;
   }
   const nodes = graph.nodes
-    .filter((node) => !remap.has(node.id) || node.id === representative)
-    .map((node) => (node.id === representative ? { ...node, x: mergedTarget.x, y: mergedTarget.y } : { ...node }));
+    .filter((node) => (remap.get(node.id) ?? node.id) === node.id)
+    .map((node) => {
+      const position = positions?.get(node.id);
+      return position ? { ...node, x: position.x, y: position.y } : { ...node };
+    });
+  return { graph: { nodes, walls }, wallIdMap, removed };
+}
+
+export function mergeSelectedWallNodes(
+  graph: LayoutWallGraphState,
+  nodeIds: readonly string[],
+  target?: LayoutPoint | null
+): WallNodeMergeResult {
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const selected = [...new Set(nodeIds)].filter((id) => nodeById.has(id));
+  if (selected.length < 2) {
+    return { graph, wallIdMap: {}, merged: 0, target: null, removed: [] };
+  }
+  // 代表节点按 ID 升序取第一个，保证同一组选择每次合并的结果一致。
+  selected.sort((left, right) => left.localeCompare(right));
+  const representative = selected[0];
+  const members = selected.map((id) => nodeById.get(id) as LayoutWallNode);
+  const average = {
+    x: Math.round(members.reduce((sum, node) => sum + node.x, 0) / members.length),
+    y: Math.round(members.reduce((sum, node) => sum + node.y, 0) / members.length)
+  };
+  const degree = new Map<string, number>();
+  for (const wall of graph.walls) {
+    degree.set(wall.a, (degree.get(wall.a) ?? 0) + 1);
+    degree.set(wall.b, (degree.get(wall.b) ?? 0) + 1);
+  }
+  // 两点合并优先吸附到已有的墙端 / 交汇点，其次吸附到中点附近的现有节点，
+  // 都没有才取两点连线中点，避免把房间压塌或凭空造出一个孤立节点。
+  const junction = [...members].sort((left, right) => (degree.get(right.id) ?? 0) - (degree.get(left.id) ?? 0))[0];
+  const nearby = graph.nodes.find((node) => (
+    !selected.includes(node.id) && Math.hypot(node.x - average.x, node.y - average.y) <= 2
+  ));
+  const mergedTarget = target && Number.isFinite(target.x) && Number.isFinite(target.y)
+    ? { x: Math.round(target.x), y: Math.round(target.y) }
+    : members.length === 2 && (degree.get(junction.id) ?? 0) >= 3
+      ? { x: junction.x, y: junction.y }
+      : nearby
+        ? { x: nearby.x, y: nearby.y }
+        : average;
+  const remap = new Map(selected.map((id) => [id, representative]));
+  const applied = applyNodeRemap(graph, remap, new Map([[representative, mergedTarget]]));
   return {
-    graph: { nodes, walls },
-    wallIdMap,
+    graph: applied.graph,
+    wallIdMap: applied.wallIdMap,
     merged: selected.length - 1,
     target: mergedTarget,
-    removed
+    removed: applied.removed
   };
+}
+
+/**
+ * 把相距不超过 tolerance 的墙节点吸附成同一个，重合墙段去重。
+ *
+ * 两间房错开一两像素时，合并完选中的两处顶点后仍有平行双墙；这里顺手把这类
+ * 近邻节点并掉，让贴合区域真的只剩一段共享墙。
+ */
+export function mergeNearbyWallNodes(
+  graph: LayoutWallGraphState,
+  tolerance = 2
+): { graph: LayoutWallGraphState; wallIdMap: Record<string, string>; removed: string[]; snapped: number } {
+  const sorted = [...graph.nodes].sort((left, right) => left.id.localeCompare(right.id));
+  const clusters: LayoutWallNode[] = [];
+  const remap = new Map<string, string>();
+  for (const node of sorted) {
+    const host = clusters.find((candidate) => Math.hypot(candidate.x - node.x, candidate.y - node.y) <= tolerance);
+    if (host) {
+      remap.set(node.id, host.id);
+    } else {
+      clusters.push(node);
+    }
+  }
+  if (remap.size === 0) {
+    return { graph, wallIdMap: {}, removed: [], snapped: 0 };
+  }
+  const applied = applyNodeRemap(graph, remap);
+  return { ...applied, snapped: remap.size };
+}
+
+export interface WallNodeMergePlan {
+  ok: boolean;
+  reason: string | null;
+  graph: LayoutWallGraphState;
+  rooms: LayoutRoom[];
+  target: LayoutPoint | null;
+  merged: number;
+  /** 自动吸附掉的近邻节点数。 */
+  snapped: number;
+  adjacent: RoomOverlapDetail[];
+  overlaps: RoomOverlapDetail[];
+}
+
+/**
+ * 合并墙节点的完整流程：合并选中节点 → 吸附近邻节点并重建墙图 → 重算房间轮廓 →
+ * 再校验自交与重叠。
+ *
+ * 校验失败时 `rooms` 保持合并前的房间，调用方不要写入布局即可实现回滚，
+ * 不会把用户留在半成品状态。
+ */
+export function planWallNodeMerge(
+  layout: {
+    wallNodes?: readonly LayoutWallNode[] | null;
+    walls?: readonly LayoutWallEdge[] | null;
+    rooms: readonly LayoutRoom[];
+  },
+  nodeIds: readonly string[],
+  options: RoomOverlapOptions = {}
+): WallNodeMergePlan {
+  const graph: LayoutWallGraphState = {
+    nodes: [...(layout.wallNodes ?? [])],
+    walls: [...(layout.walls ?? [])]
+  };
+  const base: WallNodeMergePlan = {
+    ok: false,
+    reason: null,
+    graph,
+    rooms: [...layout.rooms],
+    target: null,
+    merged: 0,
+    snapped: 0,
+    adjacent: [],
+    overlaps: []
+  };
+  const merged = mergeSelectedWallNodes(graph, nodeIds);
+  if (merged.merged === 0) {
+    return { ...base, reason: "请至少选中两个不同的墙节点" };
+  }
+  if (merged.removed.length > 0) {
+    return {
+      ...base,
+      graph: merged.graph,
+      target: merged.target,
+      merged: merged.merged,
+      reason: "这组顶点合并后会出现退化墙段（两端并到一点），请换一组顶点"
+    };
+  }
+  const snap = mergeNearbyWallNodes(merged.graph, options.vertexTolerancePx ?? 2);
+  const graphAfter = snap.graph;
+  // 去重会把共享墙替换成另一段墙的 ID，房间边界引用顺序可能被打乱，
+  // 先按新墙图重新串成闭环，再重算轮廓。
+  const remappedRooms = remapRoomWallIds(
+    remapRoomWallIds(layout.rooms, merged.wallIdMap),
+    snap.wallIdMap
+  ).map((room) => {
+    if (!Array.isArray(room.wallIds) || room.wallIds.length === 0) {
+      return room;
+    }
+    const ordered = chainRoomWalls(room.id, graphAfter.walls);
+    return ordered && ordered.length >= 3 ? { ...room, wallIds: ordered } : room;
+  });
+  const rooms = syncRoomsWithWalls(remappedRooms, graphAfter);
+  const next: WallNodeMergePlan = {
+    ...base,
+    graph: graphAfter,
+    target: merged.target,
+    merged: merged.merged,
+    snapped: snap.snapped
+  };
+  const invalid = rooms.find((room) => {
+    const outline = roomOutline(room);
+    return outline.length >= 3 && !isSimplePolygon(outline);
+  });
+  if (invalid) {
+    return { ...next, reason: `合并后房间「${invalid.name}」轮廓会自交，已回滚到合并前状态` };
+  }
+  const details = classifyRoomOverlaps(rooms, options);
+  const overlaps = details.filter((detail) => detail.kind === "overlap");
+  const adjacent = details.filter((detail) => detail.kind === "adjacent");
+  if (overlaps.length > 0) {
+    const worst = [...overlaps].sort((left, right) => right.ratio - left.ratio)[0];
+    const squareMeters = options.metersPerPixel ? worst.area * options.metersPerPixel ** 2 : null;
+    const areaText = squareMeters !== null ? `${squareMeters.toFixed(2)} m²` : `${Math.round(worst.area)} px²`;
+    return {
+      ...next,
+      adjacent,
+      overlaps,
+      reason: `合并后房间「${worst.names[0]}」与「${worst.names[1]}」仍重叠 ${areaText}（占较小房间 ${(worst.ratio * 100).toFixed(1)}%），已回滚到合并前状态；请先拖开房间边界再合并`
+    };
+  }
+  return { ...next, ok: true, rooms, adjacent, overlaps: [] };
 }
 
 /** 合并后的墙段 ID 映射应用到房间边界引用；被删掉的墙段保留原引用由调用方决定如何拒绝。 */
@@ -1780,23 +1939,163 @@ export function validateLayoutWallGraph(
 }
 
 /** 找出矩形/多边形互相重叠的房间对；重叠会生成穿模墙体，保存前必须拦下。 */
-export function findRoomOverlaps(rooms: readonly LayoutRoom[]): LayoutRoomOverlap[] {
+export function findRoomOverlaps(
+  rooms: readonly LayoutRoom[],
+  options: RoomOverlapOptions = {}
+): LayoutRoomOverlap[] {
+  return classifyRoomOverlaps(rooms, options)
+    .filter((detail) => detail.kind === "overlap")
+    .map((detail) => ({ roomIds: detail.roomIds, names: detail.names }));
+}
+
+/** 房间重叠的严重程度：`adjacent` 为边界贴合（放行），`overlap` 为真重叠（拦截）。 */
+export type RoomOverlapKind = "adjacent" | "overlap";
+
+export interface RoomOverlapDetail extends LayoutRoomOverlap {
+  kind: RoomOverlapKind;
+  /** 估算的重叠面积（画布像素²）。 */
+  area: number;
+  /** 重叠面积占较小房间的比例（0..1）。 */
+  ratio: number;
+  /** 最大穿透深度（画布像素），即重叠带宽度。 */
+  width: number;
+}
+
+export interface RoomOverlapOptions {
+  /** 顶点距对方轮廓不超过该值视为贴合，默认 2px。 */
+  vertexTolerancePx?: number;
+  /** 重叠面积占较小房间不超过该比例视为贴合，默认 1%。 */
+  areaRatio?: number;
+  /** 穿透深度不超过半墙厚视为贴合，默认 0（不启用）。 */
+  wallHalfThicknessPx?: number;
+  /** 用于把面积换算成平方米。 */
+  metersPerPixel?: number | null;
+}
+
+function polygonAreaPx(points: readonly LayoutPoint[]): number {
+  let sum = 0;
+  for (let index = 0; index < points.length; index += 1) {
+    const one = points[index];
+    const two = points[(index + 1) % points.length];
+    sum += one.x * two.y - two.x * one.y;
+  }
+  return Math.abs(sum) / 2;
+}
+
+interface OverlapBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function overlapBox(
+  one: { points: readonly LayoutPoint[] },
+  two: { points: readonly LayoutPoint[] }
+): OverlapBox | null {
+  const minX = Math.max(Math.min(...one.points.map((p) => p.x)), Math.min(...two.points.map((p) => p.x)));
+  const maxX = Math.min(Math.max(...one.points.map((p) => p.x)), Math.max(...two.points.map((p) => p.x)));
+  const minY = Math.max(Math.min(...one.points.map((p) => p.y)), Math.min(...two.points.map((p) => p.y)));
+  const maxY = Math.min(Math.max(...one.points.map((p) => p.y)), Math.max(...two.points.map((p) => p.y)));
+  return maxX <= minX || maxY <= minY ? null : { minX, maxX, minY, maxY };
+}
+
+/** 用网格采样估算两个房间轮廓的交集面积，足够支撑贴合 / 真重叠的分级判定。 */
+function overlapAreaPx(
+  one: { room: LayoutRoom; points: readonly LayoutPoint[] },
+  two: { room: LayoutRoom; points: readonly LayoutPoint[] },
+  box: OverlapBox
+): number {
+  const step = 3;
+  let count = 0;
+  for (let x = box.minX + step / 2; x < box.maxX; x += step) {
+    for (let y = box.minY + step / 2; y < box.maxY; y += step) {
+      if (pointInRoom({ x, y }, one.room) && pointInRoom({ x, y }, two.room)) {
+        count += 1;
+      }
+    }
+  }
+  return count * step * step;
+}
+
+/**
+ * 把互相接触的房间对分成「边界贴合」与「真重叠」。
+ *
+ * 房间紧挨着画、顶点错开一两像素时，严格判定会把它当成重叠而把保存和合并都卡死。
+ * 这里按穿透深度（顶点到对方轮廓的距离）与重叠面积占比分级：贴合放行，只有真正
+ * 大面积重叠才拦截。
+ */
+export function classifyRoomOverlaps(
+  rooms: readonly LayoutRoom[],
+  options: RoomOverlapOptions = {}
+): RoomOverlapDetail[] {
+  const tolerance = options.vertexTolerancePx ?? 2;
+  const ratioLimit = options.areaRatio ?? 0.01;
+  const halfWall = options.wallHalfThicknessPx ?? 0;
   const outlines = rooms
     .map((room) => ({ room, points: roomOutline(room) }))
     .filter((entry) => entry.points.length >= 3);
-  const overlaps: LayoutRoomOverlap[] = [];
+  const details: RoomOverlapDetail[] = [];
   for (let first = 0; first < outlines.length; first += 1) {
     for (let second = first + 1; second < outlines.length; second += 1) {
       const one = outlines[first];
       const two = outlines[second];
-      const overlap = one.points.some((point) => strictlyInsideRoom(point, two.room, two.points))
-        || two.points.some((point) => strictlyInsideRoom(point, one.room, one.points));
-      if (overlap) {
-        overlaps.push({ roomIds: [one.room.id, two.room.id], names: [one.room.name, two.room.name] });
+      const penetrations: number[] = [];
+      for (const point of one.points) {
+        if (!pointInRoom(point, two.room)) {
+          continue;
+        }
+        let depth = Number.POSITIVE_INFINITY;
+        for (let index = 0; index < two.points.length; index += 1) {
+          depth = Math.min(depth, distanceToSegment(point, two.points[index], two.points[(index + 1) % two.points.length]));
+        }
+        if (Number.isFinite(depth) && depth > 0) {
+          penetrations.push(depth);
+        }
       }
+      for (const point of two.points) {
+        if (!pointInRoom(point, one.room)) {
+          continue;
+        }
+        let depth = Number.POSITIVE_INFINITY;
+        for (let index = 0; index < one.points.length; index += 1) {
+          depth = Math.min(depth, distanceToSegment(point, one.points[index], one.points[(index + 1) % one.points.length]));
+        }
+        if (Number.isFinite(depth) && depth > 0) {
+          penetrations.push(depth);
+        }
+      }
+      const box = overlapBox(one, two);
+      const area = box ? overlapAreaPx(one, two, box) : 0;
+      // 只共享一条边、没有面积的接触不算重叠。
+      if (!box && penetrations.length === 0) {
+        continue;
+      }
+      const smaller = Math.min(polygonAreaPx(one.points), polygonAreaPx(two.points));
+      const ratio = smaller > 0 ? area / smaller : penetrations.length > 0 ? 1 : 0;
+      // 重叠带宽度：有顶点穿入时取最大穿透深度，只有边交叉时取交集包围盒的短边。
+      const width = penetrations.length > 0
+        ? Math.max(...penetrations)
+        : box
+          ? Math.min(box.maxX - box.minX, box.maxY - box.minY)
+          : 0;
+      if (area <= 0 && penetrations.length === 0) {
+        continue;
+      }
+      const kind: RoomOverlapKind = width <= tolerance || width <= halfWall || ratio <= ratioLimit
+        ? "adjacent"
+        : "overlap";
+      details.push({
+        roomIds: [one.room.id, two.room.id],
+        names: [one.room.name, two.room.name],
+        kind,
+        area,
+        ratio,
+        width
+      });
     }
   }
-  return overlaps;
+  return details;
 }
 
 export type RuleOperator = "eq" | "neq" | "gt" | "lt";

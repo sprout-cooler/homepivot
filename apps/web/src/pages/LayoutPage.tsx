@@ -5,19 +5,18 @@ import { Icon, PageHeader } from "../components/ui";
 import { Plan3D } from "../components/Plan3D";
 import { useLive } from "../live-context";
 import {
+  classifyRoomOverlaps,
   createLayoutCalibration,
-  findRoomOverlaps,
   isSimplePolygon,
   LAYOUT_FEATURE_FURNITURE,
   LAYOUT_FEATURE_OPENINGS,
   LAYOUT_FEATURE_WALLS,
   LAYOUT_FORMAT_WALLS,
   layoutWallsFor,
-  mergeSelectedWallNodes,
   migrateLayoutToWallGraph,
   nearestLayoutWall,
+  planWallNodeMerge,
   pointOnWall,
-  remapRoomWallIds,
   resolveOpenings,
   roomAreaSquareMeters,
   roomBounds,
@@ -247,6 +246,13 @@ function isLayoutGeometryValid(rooms: readonly LayoutRoom[]): boolean {
 function metersPerPixel(layout: Layout): number | null {
   const value = layout.calibration?.metersPerPixel ?? layout.scale;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** 外墙画布厚度的一半，用于判定「贴合」而不是「真重叠」。 */
+function wallHalfThicknessPx(layout: Layout): number {
+  const mpp = metersPerPixel(layout);
+  const thickness = mpp ? Math.max(3, (layout.wallThicknessM ?? 0.12) / mpp) : 10;
+  return thickness / 2;
 }
 
 function readAsDataUrl(file: File): Promise<string> {
@@ -1499,41 +1505,34 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     );
   }
 
-  /** 把 Shift 选中的多个墙节点合并成一个，重合墙段去重为共享墙。 */
+  /** 把选中的多个墙节点合并成一个：先合并、重建墙图，再校验；失败即回滚。 */
   function mergeSelectedVertices() {
     if (!layout || !isAdmin || mergeNodeIds.length < 2) {
       return;
     }
-    const graph = layoutGraph(layout);
-    const result = mergeSelectedWallNodes(graph, mergeNodeIds);
-    if (result.merged === 0) {
-      setMessage("请按住 Shift 选中至少两个不同的墙节点");
-      return;
-    }
-    if (result.removed.length > 0) {
-      setMessage("这组顶点合并后会出现退化墙段（两端并到一点），请换一组顶点");
-      return;
-    }
-    const synced = syncRoomsWithWalls(remapRoomWallIds(layout.rooms, result.wallIdMap), result.graph);
-    if (!isLayoutGeometryValid(synced)) {
-      setMessage("合并后房间轮廓会自交，已取消这次合并");
-      return;
-    }
-    if (findRoomOverlaps(synced).length > 0) {
-      setMessage("合并后房间会重叠，已取消这次合并");
+    const mpp = metersPerPixel(layout);
+    const plan = planWallNodeMerge(
+      { wallNodes: layout.wallNodes, walls: layout.walls, rooms: layout.rooms },
+      mergeNodeIds,
+      { wallHalfThicknessPx: wallHalfThicknessPx(layout), metersPerPixel: mpp }
+    );
+    if (!plan.ok) {
+      // 合并结果没有写入布局，提示后仍停留在合并前状态。
+      setMessage(plan.reason ?? "合并失败，已回滚到合并前状态");
       return;
     }
     recordHistory();
     setLayout({
       ...layout,
-      wallNodes: result.graph.nodes,
-      walls: result.graph.walls,
-      rooms: synced
+      wallNodes: plan.graph.nodes,
+      walls: plan.graph.walls,
+      rooms: plan.rooms
     });
     setMergeNodeIds([]);
     setSelectedVertex(null);
+    const snappedNote = plan.snapped > 0 ? `，并吸附了 ${plan.snapped} 个近邻节点` : "";
     setMessage(
-      `已把 ${mergeNodeIds.length} 个顶点合并到 (${result.target?.x}, ${result.target?.y})，重合墙段去重为共享墙；可撤销`
+      `已把 ${mergeNodeIds.length} 个顶点合并到 (${plan.target?.x}, ${plan.target?.y})${snappedNote}，重合墙段去重为共享墙；可撤销`
     );
   }
 
@@ -1741,11 +1740,19 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout) {
       return;
     }
-    const overlaps = findRoomOverlaps(layout.rooms);
+    const mpp = metersPerPixel(layout);
+    const overlaps = classifyRoomOverlaps(layout.rooms, {
+      wallHalfThicknessPx: wallHalfThicknessPx(layout),
+      metersPerPixel: mpp
+    }).filter((detail) => detail.kind === "overlap");
     if (overlaps.length > 0) {
-      // 重叠房间会生成互相穿插的墙体，先让用户修好再保存。
-      const [one, two] = overlaps[0].names;
-      setMessage(`房间「${one}」与「${two}」重叠，保存已阻止：请调整边界，或按住 Shift 选中两处顶点后点「合并顶点」修正`);
+      // 只有真重叠才拦；一两像素的边界贴合已经按共享墙处理。
+      const worst = [...overlaps].sort((left, right) => right.ratio - left.ratio)[0];
+      const squareMeters = mpp ? worst.area * mpp ** 2 : null;
+      const areaText = squareMeters !== null ? `${squareMeters.toFixed(2)} m²` : `${Math.round(worst.area)} px²`;
+      setMessage(
+        `房间「${worst.names[0]}」与「${worst.names[1]}」重叠 ${areaText}（占较小房间 ${(worst.ratio * 100).toFixed(1)}%），保存已被阻止；锁定底图后在空白处拖框选中两处顶点，再点「合并顶点」修正，或直接拖开边界`
+      );
       return;
     }
     try {
@@ -1859,7 +1866,10 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       label: mpp ? `${(length * mpp).toFixed(2)} m` : `${Math.round(length)} px`
     };
   });
-  const roomOverlaps = findRoomOverlaps(layout.rooms);
+  const roomOverlaps = classifyRoomOverlaps(layout.rooms, {
+    wallHalfThicknessPx: wallHalfThicknessPx(layout),
+    metersPerPixel: mpp
+  }).filter((detail) => detail.kind === "overlap");
   const openingSet = resolveOpenings(layout.openings ?? [], planWalls, mpp);
   const grid = gridPlan(mpp);
   const scaleBar = scaleBarPlan(mpp);
@@ -1882,7 +1892,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const roomUnitLabel = mpp ? "米" : "像素";
   const openingWarnings = [
     ...roomOverlaps.map((overlap) => (
-      `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域会生成穿模墙体，保存已被阻止；按住 Shift 选中两处顶点后点「合并顶点」修正`
+      `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域会生成穿模墙体，保存已被阻止；锁定底图后在空白处拖框选中两处顶点，再点「合并顶点」修正`
     )),
     ...(openingSet.unattached.length > 0
       ? [`有 ${openingSet.unattached.length} 个门窗未附着到墙体，请拖动到墙边重新挂载`]
@@ -1984,7 +1994,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             {mergeNodeIds.length >= 2 && (
               <button
                 className="btn ghost small"
-                title="把选中的墙角合并成同一个节点，重合的墙段自动去重为共享墙"
+                title="把选中的墙角合并成同一个节点：锁定底图后在空白处拖框选点，或按住 Shift 点选多个顶点；重合墙段自动去重为共享墙"
                 onClick={mergeSelectedVertices}
               >
                 合并顶点 ({mergeNodeIds.length})
