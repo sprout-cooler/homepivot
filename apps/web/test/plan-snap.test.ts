@@ -3,6 +3,7 @@ import {
   collectSnapCandidates,
   dragReadout,
   snapPoint,
+  snapToWallLine,
   wallDimensionChain
 } from "../src/plan-snap";
 import { buildLayoutWalls, type LayoutRoom } from "../../../packages/shared/src/index";
@@ -35,6 +36,21 @@ describe("平面图吸附与读数", () => {
     expect(free.point).toEqual({ x: 120, y: 80 });
     expect(free.candidate).toBeNull();
     expect(free.label).toBeNull();
+  });
+
+  it("新房间落点可以吸附到墙线上，闭合后与已有墙贴合", () => {
+    const snapped = snapToWallLine({ x: 120, y: 6 }, walls, 10);
+    expect(snapped).not.toBeNull();
+    expect(snapped?.point).toEqual({ x: 120, y: 0 });
+    expect(snapped?.t).toBeCloseTo(0.6, 6);
+    expect(snapped?.label).toContain("吸附墙线");
+
+    // 超出阈值不吸附；略过墙端时夹到端点。
+    expect(snapToWallLine({ x: 120, y: 30 }, walls, 10)).toBeNull();
+    const topWall = walls.find((wall) => wall.a.y === 0 && wall.b.y === 0 && Math.max(wall.a.x, wall.b.x) === 200);
+    expect(topWall).toBeDefined();
+    const beyond = snapToWallLine({ x: 205, y: 4 }, [topWall as (typeof walls)[number]], 10);
+    expect(beyond?.point).toEqual({ x: 200, y: 0 });
   });
 
   it("拖动读数给出距离与顺时针角度", () => {

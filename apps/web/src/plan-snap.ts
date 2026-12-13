@@ -101,6 +101,52 @@ export function snapPoint(
   };
 }
 
+export interface WallLineSnap {
+  wall: LayoutWall;
+  /** 投影到墙线上的点（画布坐标）。 */
+  point: LayoutPoint;
+  /** 沿墙位置 0..1。 */
+  t: number;
+  distancePx: number;
+  label: string;
+}
+
+/**
+ * 吸附到最近的墙线：把点投影到墙段上，只有垂直距离在阈值内才算命中。
+ * 新房间贴着已有墙绘制时靠它落点，闭合后两条边会精确重合、去重成共享墙。
+ */
+export function snapToWallLine(
+  point: LayoutPoint,
+  walls: readonly LayoutWall[],
+  thresholdPx = 10
+): WallLineSnap | null {
+  let best: WallLineSnap | null = null;
+  for (const wall of walls) {
+    if (wall.length <= 1e-6) {
+      continue;
+    }
+    const dx = wall.b.x - wall.a.x;
+    const dy = wall.b.y - wall.a.y;
+    const raw = ((point.x - wall.a.x) * dx + (point.y - wall.a.y) * dy) / (dx * dx + dy * dy);
+    const t = Math.min(1, Math.max(0, raw));
+    const projected = { x: wall.a.x + dx * t, y: wall.a.y + dy * t };
+    const distance = Math.hypot(projected.x - point.x, projected.y - point.y);
+    if (distance > thresholdPx) {
+      continue;
+    }
+    if (!best || distance < best.distancePx) {
+      best = {
+        wall,
+        point: { x: Math.round(projected.x), y: Math.round(projected.y) },
+        t,
+        distancePx: distance,
+        label: `吸附墙线 · ${Math.round(distance)} px`
+      };
+    }
+  }
+  return best;
+}
+
 export interface DragReadout {
   distancePx: number;
   distanceM: number | null;

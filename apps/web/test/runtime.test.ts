@@ -38,4 +38,28 @@ describe("网关前缀下的接口地址", () => {
     expect(calls[1]).toBe("/app/homepivot/api/v1/auth/init");
     expect(result.user.username).toBe("admin");
   });
+
+  it("空 body 的 DELETE 不再声明 JSON，带 body 的写请求仍然声明", async () => {
+    vi.stubGlobal("window", {
+      location: { pathname: "/", protocol: "http:", host: "nas.local" }
+    });
+    const inits: Array<RequestInit | undefined> = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      inits.push(init);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api("/layout/image", { method: "DELETE" });
+    const deleteInit = inits[inits.length - 1];
+    expect(deleteInit?.headers).not.toHaveProperty("Content-Type");
+    expect(deleteInit?.headers).not.toHaveProperty("content-type");
+
+    await api("/layout", { method: "PUT", body: "{}" });
+    const putInit = inits[inits.length - 1];
+    expect((putInit?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
+  });
 });

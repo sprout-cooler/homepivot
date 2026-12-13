@@ -4,8 +4,9 @@ import {
   findRoomOverlaps,
   hydrateLayoutWalls,
   layoutWallsFor,
-  mergeWallNodes,
+  mergeSelectedWallNodes,
   migrateLayoutToWallGraph,
+  remapRoomWallIds,
   resolveOpenings,
   roomWallNodeIds,
   syncRoomsWithWalls,
@@ -134,21 +135,77 @@ describe("共享节点拖动", () => {
   });
 });
 
-describe("错位修复与重叠检测", () => {
-  it("错位 2 像素的两面墙合并成一个共享墙", () => {
-    const misaligned: LayoutRoom[] = [
-      { id: "living", name: "客厅", x: 100, y: 100, width: 300, height: 200 },
-      { id: "bedroom", name: "卧室", x: 402, y: 100, width: 200, height: 200 }
-    ];
+describe("顶点合并与重叠检测", () => {
+  /** 位置略微错开的两个房间：4 条边互不重合，没有任何共享墙。 */
+  const misaligned: LayoutRoom[] = [
+    { id: "living", name: "客厅", x: 100, y: 100, width: 300, height: 200 },
+    { id: "bedroom", name: "卧室", x: 404, y: 100, width: 200, height: 200 }
+  ];
+
+  function nodeIdAt(graph: { nodes: Array<{ id: string; x: number; y: number }> }, x: number, y: number): string {
+    const node = graph.nodes.find((item) => item.x === x && item.y === y);
+    if (!node) {
+      throw new Error(`缺少节点 (${x}, ${y})`);
+    }
+    return node.id;
+  }
+
+  it("显式合并两个墙角后，两面贴合的墙去重成一段共享墙", () => {
     const migrated = migrateLayoutToWallGraph(misaligned);
     expect(migrated.graph.walls.filter((wall) => wall.roomIds.length === 2)).toHaveLength(0);
+    expect(migrated.warnings).toHaveLength(0);
 
-    const merged = mergeWallNodes(migrated.graph, 8);
-    expect(merged.merged).toBeGreaterThan(0);
-    const shared = hydrateLayoutWalls(merged.graph, misaligned)
-      .filter((wall) => wall.roomIds.length === 2);
+    // 上端两个顶点合并到 (402,100)，下端两个顶点合并到 (402,300)。
+    const top = mergeSelectedWallNodes(
+      migrated.graph,
+      [nodeIdAt(migrated.graph, 400, 100), nodeIdAt(migrated.graph, 404, 100)],
+      { x: 402, y: 100 }
+    );
+    expect(top.merged).toBe(1);
+    expect(top.removed).toHaveLength(0);
+    expect(top.target).toEqual({ x: 402, y: 100 });
+
+    const bottom = mergeSelectedWallNodes(
+      top.graph,
+      [nodeIdAt(top.graph, 400, 300), nodeIdAt(top.graph, 404, 300)],
+      { x: 402, y: 300 }
+    );
+    expect(bottom.merged).toBe(1);
+
+    const rooms = syncRoomsWithWalls(remapRoomWallIds(migrated.rooms, bottom.wallIdMap), bottom.graph);
+    const shared = hydrateLayoutWalls(bottom.graph, rooms).filter((wall) => wall.roomIds.length === 2);
     expect(shared).toHaveLength(1);
     expect([...shared[0].roomIds].sort()).toEqual(["bedroom", "living"]);
+    expect(shared[0].a.x).toBe(402);
+    expect(shared[0].b.x).toBe(402);
+
+    // 两侧房间都引用同一段墙，轮廓在 x=402 处完全贴合。
+    const living = rooms.find((room) => room.id === "living") as LayoutRoom;
+    const bedroom = rooms.find((room) => room.id === "bedroom") as LayoutRoom;
+    expect(living.wallIds).toContain(shared[0].id);
+    expect(bedroom.wallIds).toContain(shared[0].id);
+    expect(living.points?.some((point) => point.x === 402)).toBe(true);
+    expect(bedroom.points?.some((point) => point.x === 402)).toBe(true);
+  });
+
+  it("没有选中顶点时不做任何自动吸附", () => {
+    const migrated = migrateLayoutToWallGraph(misaligned);
+    expect(mergeSelectedWallNodes(migrated.graph, []).merged).toBe(0);
+    expect(mergeSelectedWallNodes(migrated.graph, [nodeIdAt(migrated.graph, 400, 100)]).merged).toBe(0);
+    const repeated = mergeSelectedWallNodes(migrated.graph, [
+      nodeIdAt(migrated.graph, 400, 100),
+      nodeIdAt(migrated.graph, 400, 100)
+    ]);
+    expect(repeated.merged).toBe(0);
+    expect(repeated.graph).toBe(migrated.graph);
+  });
+
+  it("合并同一段墙的两端会退化成点，墙段 ID 交给调用方拒绝", () => {
+    const migrated = migrateLayoutToWallGraph(misaligned);
+    const wall = migrated.graph.walls[0];
+    const result = mergeSelectedWallNodes(migrated.graph, [wall.a, wall.b]);
+    expect(result.merged).toBe(1);
+    expect(result.removed).toContain(wall.id);
   });
 
   it("房间重叠会被检出，作为保存门禁依据", () => {

@@ -1637,45 +1637,56 @@ export function translateWallNodes(
   };
 }
 
-/** 合并距离不超过容差的墙节点，并把重合墙段去重；返回合并数量用于提示。 */
-export function mergeWallNodes(
+/** 顶点合并结果：新墙图、墙段 ID 映射与合并统计。 */
+export interface WallNodeMergeResult {
+  graph: LayoutWallGraphState;
+  /** 旧墙段 ID → 合并后保留的墙段 ID，用于同步房间的 wallIds。 */
+  wallIdMap: Record<string, string>;
+  /** 被合并掉的节点数量（选中 n 个节点时为 n - 1）。 */
+  merged: number;
+  /** 合并后的节点坐标；未发生合并时为 null。 */
+  target: LayoutPoint | null;
+  /** 两端被并到同一节点而退化的墙段 ID，调用方需据此拒绝会破环的合并。 */
+  removed: string[];
+}
+
+/**
+ * 把选中的墙节点合并成同一个节点：代表节点落到 target（缺省取选中节点的中心），
+ * 端点重合的墙段去重成一段共享墙（roomIds 合并），并把墙段 ID 映射回调用方。
+ *
+ * 只处理显式选中的节点，不做「按容差自动吸附」——自动吸附会把用户没选中的
+ * 墙角一起拖走，正是 0.5.4 那条路径被移除的原因。
+ */
+export function mergeSelectedWallNodes(
   graph: LayoutWallGraphState,
-  tolerance = 6
-): { graph: LayoutWallGraphState; merged: number } {
-  const near = Number.isFinite(tolerance) && tolerance > 0 ? tolerance : 0;
-  interface Cluster {
-    rep: LayoutWallNode;
-    members: LayoutWallNode[];
+  nodeIds: readonly string[],
+  target?: LayoutPoint | null
+): WallNodeMergeResult {
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const selected = [...new Set(nodeIds)].filter((id) => nodeById.has(id));
+  if (selected.length < 2) {
+    return { graph, wallIdMap: {}, merged: 0, target: null, removed: [] };
   }
-  const clusters: Cluster[] = [];
-  const remap = new Map<string, string>();
-  let merged = 0;
-  // 按 ID 升序处理，保证代表节点与合并结果稳定可复现。
-  const ordered = [...graph.nodes].sort((left, right) => left.id.localeCompare(right.id));
-  for (const node of ordered) {
-    const target = near > 0
-      ? clusters.find((cluster) => cluster.members.some(
-        (member) => Math.hypot(member.x - node.x, member.y - node.y) <= near
-      ))
-      : undefined;
-    if (target) {
-      remap.set(node.id, target.rep.id);
-      target.members.push(node);
-      merged += 1;
-    } else {
-      remap.set(node.id, node.id);
-      clusters.push({ rep: node, members: [node] });
-    }
-  }
-  if (merged === 0) {
-    return { graph, merged: 0 };
-  }
+  // 代表节点按 ID 升序取第一个，保证同一组选择每次合并的结果一致。
+  selected.sort((left, right) => left.localeCompare(right));
+  const representative = selected[0];
+  const members = selected.map((id) => nodeById.get(id) as LayoutWallNode);
+  const mergedTarget = target && Number.isFinite(target.x) && Number.isFinite(target.y)
+    ? { x: Math.round(target.x), y: Math.round(target.y) }
+    : {
+      x: Math.round(members.reduce((sum, node) => sum + node.x, 0) / members.length),
+      y: Math.round(members.reduce((sum, node) => sum + node.y, 0) / members.length)
+    };
+  const remap = new Map(selected.map((id) => [id, representative]));
   const walls: LayoutWallEdge[] = [];
   const byKey = new Map<string, LayoutWallEdge>();
+  const wallIdMap: Record<string, string> = {};
+  const removed: string[] = [];
   for (const wall of graph.walls) {
     const a = remap.get(wall.a) ?? wall.a;
     const b = remap.get(wall.b) ?? wall.b;
     if (a === b) {
+      removed.push(wall.id);
       continue;
     }
     const key = a < b ? `${a}|${b}` : `${b}|${a}`;
@@ -1686,13 +1697,34 @@ export function mergeWallNodes(
           existing.roomIds.push(roomId);
         }
       }
+      wallIdMap[wall.id] = existing.id;
       continue;
     }
     const next: LayoutWallEdge = { ...wall, a, b, roomIds: [...wall.roomIds] };
     byKey.set(key, next);
     walls.push(next);
+    wallIdMap[wall.id] = wall.id;
   }
-  return { graph: { nodes: clusters.map((cluster) => ({ ...cluster.rep })), walls }, merged };
+  const nodes = graph.nodes
+    .filter((node) => !remap.has(node.id) || node.id === representative)
+    .map((node) => (node.id === representative ? { ...node, x: mergedTarget.x, y: mergedTarget.y } : { ...node }));
+  return {
+    graph: { nodes, walls },
+    wallIdMap,
+    merged: selected.length - 1,
+    target: mergedTarget,
+    removed
+  };
+}
+
+/** 合并后的墙段 ID 映射应用到房间边界引用；被删掉的墙段保留原引用由调用方决定如何拒绝。 */
+export function remapRoomWallIds(
+  rooms: readonly LayoutRoom[],
+  wallIdMap: Readonly<Record<string, string>>
+): LayoutRoom[] {
+  return rooms.map((room) => (Array.isArray(room.wallIds) && room.wallIds.length > 0
+    ? { ...room, wallIds: room.wallIds.map((id) => wallIdMap[id] ?? id) }
+    : room));
 }
 
 /** 校验墙图完整性：节点引用、悬空墙端与房间闭环。返回可直接展示的问题列表。 */

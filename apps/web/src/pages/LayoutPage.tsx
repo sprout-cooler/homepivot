@@ -13,10 +13,11 @@ import {
   LAYOUT_FEATURE_WALLS,
   LAYOUT_FORMAT_WALLS,
   layoutWallsFor,
-  mergeWallNodes,
+  mergeSelectedWallNodes,
   migrateLayoutToWallGraph,
   nearestLayoutWall,
   pointOnWall,
+  remapRoomWallIds,
   resolveOpenings,
   roomAreaSquareMeters,
   roomBounds,
@@ -92,6 +93,14 @@ import {
   type LayoutHistory
 } from "../layout-history";
 import { Plan3DPreview } from "../components/Plan3DPreview";
+import {
+  checkDraftRoom,
+  closeDraftPoints,
+  DRAFT_CLOSE_RADIUS,
+  draftRoomShape,
+  snapDraftPoint,
+  type DraftCheck
+} from "../room-draw";
 
 interface DevicePoint { entityId: string; x: number; y: number }
 interface Layout {
@@ -295,6 +304,12 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const [calibrationLength, setCalibrationLength] = useState("5");
   const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
   const [selectedVertex, setSelectedVertex] = useState<{ roomId: string; index: number } | null>(null);
+  /** 待合并的墙节点（Shift 多选，可跨房间）。 */
+  const [mergeNodeIds, setMergeNodeIds] = useState<string[]>([]);
+  const [drawing, setDrawing] = useState(false);
+  const [draftPoints, setDraftPoints] = useState<LayoutPoint[]>([]);
+  const [draftCursor, setDraftCursor] = useState<LayoutPoint | null>(null);
+  const [draftIssue, setDraftIssue] = useState<string | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [openingTool, setOpeningTool] = useState<"none" | "door" | "window">("none");
   const [selectedOpeningId, setSelectedOpeningId] = useState<string | null>(null);
@@ -411,6 +426,23 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
       }
+      if (drawing) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          cancelDrawing();
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          finishDrawing();
+          return;
+        }
+        if (event.key === "Backspace" || event.key === "Delete") {
+          event.preventDefault();
+          setDraftPoints((current) => current.slice(0, -1));
+          return;
+        }
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) {
@@ -459,7 +491,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin, selected, viewMode, entities]);
+  }, [selectedVertex, selectedOpeningId, selectedFurnitureId, layout, isAdmin, selected, viewMode, entities, drawing, draftPoints]);
 
   function pointFromEvent(event: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current;
@@ -477,6 +509,9 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (calibrating) {
       return;
     }
+    if (drawing) {
+      return;
+    }
     event.stopPropagation();
     setSelected(entityId);
     dragRef.current = { kind: "device", entityId };
@@ -484,7 +519,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onImagePointerDown(event: React.PointerEvent<SVGImageElement>) {
-    if (!layout || !isAdmin || calibrating) {
+    if (!layout || !isAdmin || calibrating || drawing) {
       return;
     }
     event.stopPropagation();
@@ -500,7 +535,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onRoomPointerDown(event: React.PointerEvent<SVGGElement>, room: LayoutRoom) {
-    if (!layout || !isAdmin || calibrating) {
+    if (!layout || !isAdmin || calibrating || drawing) {
       return;
     }
     event.stopPropagation();
@@ -515,6 +550,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     }
     setSelectedRoomIds([room.id]);
     setSelectedVertex(null);
+    setMergeNodeIds([]);
     const point = pointFromEvent(event);
     recordHistory();
     const graph = layoutGraph(layout);
@@ -538,7 +574,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     room: LayoutRoom,
     handle: ResizeHandle
   ) {
-    if (!layout || !isAdmin || calibrating) {
+    if (!layout || !isAdmin || calibrating || drawing) {
       return;
     }
     event.stopPropagation();
@@ -588,16 +624,31 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     room: LayoutRoom,
     index: number
   ) {
-    if (!layout || !isAdmin || calibrating || !Array.isArray(room.points) || room.points.length < 3) {
+    if (!layout || !isAdmin || calibrating || drawing || !Array.isArray(room.points) || room.points.length < 3) {
       return;
     }
     event.stopPropagation();
-    setSelectedRoomIds([room.id]);
-    setSelectedVertex({ roomId: room.id, index });
-    recordHistory();
-    const point = pointFromEvent(event);
     const graph = layoutGraph(layout);
     const nodeIds = roomWallNodeIds(room, graph);
+    const nodeId = nodeIds[index] ?? null;
+    if (event.shiftKey) {
+      // Shift 多选墙节点（可跨房间）：选中的角点会被合并成同一个节点。
+      setSelectedRoomIds([room.id]);
+      setSelectedVertex(null);
+      if (!nodeId) {
+        setMessage("该顶点还没有挂到墙图，无法参与合并；请先保存或拖动房间让墙图生成");
+        return;
+      }
+      setMergeNodeIds((current) => (current.includes(nodeId)
+        ? current.filter((id) => id !== nodeId)
+        : [...current, nodeId]));
+      return;
+    }
+    setSelectedRoomIds([room.id]);
+    setSelectedVertex({ roomId: room.id, index });
+    setMergeNodeIds([]);
+    recordHistory();
+    const point = pointFromEvent(event);
     dragRef.current = {
       kind: "vertex-move",
       roomId: room.id,
@@ -606,13 +657,13 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
       startY: point.y,
       originPoints: room.points.map((item) => ({ ...item })),
       originGraph: snapshotGraph(graph),
-      nodeId: nodeIds[index] ?? null
+      nodeId
     };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function onRoomDoubleClick(event: React.MouseEvent<SVGPolygonElement>, room: LayoutRoom) {
-    if (!isAdmin || calibrating || !Array.isArray(room.points) || room.points.length < 3) {
+    if (!isAdmin || calibrating || drawing || !Array.isArray(room.points) || room.points.length < 3) {
       return;
     }
     event.stopPropagation();
@@ -725,7 +776,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onFurniturePointerDown(event: React.PointerEvent<SVGGElement>, item: LayoutFurniture): void {
-    if (!isAdmin || calibrating) {
+    if (!isAdmin || calibrating || drawing) {
       return;
     }
     event.stopPropagation();
@@ -841,7 +892,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onWallHitPointerDown(event: React.PointerEvent<SVGLineElement>) {
-    if (!layout || !isAdmin || openingTool === "none") {
+    if (!layout || !isAdmin || openingTool === "none" || drawing) {
       return;
     }
     event.stopPropagation();
@@ -859,7 +910,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     opening: LayoutOpening,
     wall: LayoutWall
   ) {
-    if (!isAdmin) {
+    if (!isAdmin || drawing) {
       return;
     }
     event.stopPropagation();
@@ -870,6 +921,27 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
+    if (drawing && layout) {
+      const snapped = draftSnap(pointFromEvent(event));
+      setDraftCursor(snapped.point);
+      setPointerAt(snapped.point);
+      setSnapHint(snapped.label);
+      const first = draftPoints[0];
+      if (draftPoints.length >= 3 && first
+        && Math.hypot(snapped.point.x - first.x, snapped.point.y - first.y) <= DRAFT_CLOSE_RADIUS) {
+        // 光标回到起点：按当前草稿做闭合校验，不再把重复点算进预览。
+        const closed = checkDraftRoom(draftPoints, layout.rooms);
+        setDraftIssue(closed.ok ? null : closed.message);
+        return;
+      }
+      const last = draftPoints[draftPoints.length - 1];
+      const preview = last && Math.hypot(snapped.point.x - last.x, snapped.point.y - last.y) < 6
+        ? draftPoints
+        : [...draftPoints, snapped.point];
+      const check = preview.length >= 3 ? checkDraftRoom(preview, layout.rooms) : null;
+      setDraftIssue(check && !check.ok ? check.message : null);
+      return;
+    }
     const drag = dragRef.current;
     if (!drag) {
       return;
@@ -1089,6 +1161,11 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (!layout || !isAdmin) {
       return;
     }
+    if (drawing) {
+      event.preventDefault();
+      handleDrawPoint(pointFromEvent(event));
+      return;
+    }
     if (!calibrating) {
       setSelectedRoomIds([]);
       setSelectedVertex(null);
@@ -1133,23 +1210,151 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setMessage("已清除比例标定");
   }
 
-  function addRoom() {
-    if (!layout || !isAdmin) {
+  /** 绘制落点吸附：墙角 / 墙端优先，其次贴到已有墙线，保证新房间能与已有墙共用节点。 */
+  function draftSnap(raw: LayoutPoint): { point: LayoutPoint; label: string | null } {
+    if (!layout) {
+      return { point: raw, label: null };
+    }
+    const walls = layoutWallsFor(layout);
+    const candidates = collectSnapCandidates(layout.rooms, walls);
+    return snapDraftPoint(raw, candidates, walls, {
+      thresholdPx: 14,
+      metersPerPixel: metersPerPixel(layout)
+    });
+  }
+
+  function startDrawing() {
+    if (!isAdmin) {
       return;
     }
+    setCalibrating(false);
+    setCalibrationPoints([]);
+    setOpeningTool("none");
+    setDrawing(true);
+    setDraftPoints([]);
+    setDraftCursor(null);
+    setDraftIssue(null);
+    setSelectedRoomIds([]);
+    setSelectedVertex(null);
+    setMergeNodeIds([]);
+    setSelectedOpeningId(null);
+    setSelectedFurnitureId(null);
+    setMessage("画房间：依次点击落点，点回起点、双击或按回车闭合成房间；Esc 取消，Backspace 删除上一个点");
+  }
+
+  function cancelDrawing() {
+    setDrawing(false);
+    setDraftPoints([]);
+    setDraftCursor(null);
+    setDraftIssue(null);
+    setSnapHint(null);
+    setMessage("已取消绘制房间");
+  }
+
+  function toggleDrawing() {
+    if (drawing) {
+      cancelDrawing();
+    } else {
+      startDrawing();
+    }
+  }
+
+  function handleDrawPoint(raw: LayoutPoint) {
+    if (!layout) {
+      return;
+    }
+    const first = draftPoints[0];
+    if (draftPoints.length >= 3 && first && Math.hypot(raw.x - first.x, raw.y - first.y) <= DRAFT_CLOSE_RADIUS) {
+      finishDrawing();
+      return;
+    }
+    const snapped = draftSnap(raw);
+    const last = draftPoints[draftPoints.length - 1];
+    // 双击的第二下会落在同一点上，这里直接忽略，避免多出一个重合顶点。
+    if (last && Math.hypot(snapped.point.x - last.x, snapped.point.y - last.y) < 6) {
+      return;
+    }
+    const next = [...draftPoints, snapped.point];
+    setDraftPoints(next);
+    setDraftCursor(snapped.point);
+    const check = checkDraftRoom(next, layout.rooms);
+    setDraftIssue(next.length >= 3 && !check.ok ? check.message : null);
+  }
+
+  function finishDrawing() {
+    if (!layout || !drawing) {
+      return;
+    }
+    if (draftPoints.length < 3) {
+      setMessage("至少需要 3 个顶点才能闭合成房间");
+      return;
+    }
+    const check: DraftCheck = checkDraftRoom(draftPoints, layout.rooms);
+    if (!check.ok) {
+      setMessage(`无法闭合：${check.message}`);
+      return;
+    }
+    const shape = draftRoomShape(draftPoints);
     const room: LayoutRoom = {
       id: createRoomId(),
       name: `房间 ${layout.rooms.length + 1}`,
-      x: 40 + layout.rooms.length * 30,
-      y: 40 + layout.rooms.length * 20,
-      width: 220,
-      height: 150
+      x: shape.x,
+      y: shape.y,
+      width: shape.width,
+      height: shape.height,
+      points: shape.points
     };
     recordHistory();
+    // 重建墙图：与已有房间重合的边会去重成一段共享墙，两侧房间都引用它。
     setLayout(rebuildWallGraph({ ...layout, rooms: [...layout.rooms, room] }));
+    setDrawing(false);
+    setDraftPoints([]);
+    setDraftCursor(null);
+    setDraftIssue(null);
+    setSnapHint(null);
     setSelectedRoomIds([room.id]);
     setSelectedVertex(null);
-    setMessage("已添加房间，可拖动调整位置、拖角点改尺寸，确认后保存布局");
+    setMessage(
+      `已用 ${shape.points.length} 个顶点创建房间；与已有墙重合的边已去重成共享墙，确认后点「保存布局」`
+    );
+  }
+
+  /** 把 Shift 选中的多个墙节点合并成一个，重合墙段去重为共享墙。 */
+  function mergeSelectedVertices() {
+    if (!layout || !isAdmin || mergeNodeIds.length < 2) {
+      return;
+    }
+    const graph = layoutGraph(layout);
+    const result = mergeSelectedWallNodes(graph, mergeNodeIds);
+    if (result.merged === 0) {
+      setMessage("请按住 Shift 选中至少两个不同的墙节点");
+      return;
+    }
+    if (result.removed.length > 0) {
+      setMessage("这组顶点合并后会出现退化墙段（两端并到一点），请换一组顶点");
+      return;
+    }
+    const synced = syncRoomsWithWalls(remapRoomWallIds(layout.rooms, result.wallIdMap), result.graph);
+    if (!isLayoutGeometryValid(synced)) {
+      setMessage("合并后房间轮廓会自交，已取消这次合并");
+      return;
+    }
+    if (findRoomOverlaps(synced).length > 0) {
+      setMessage("合并后房间会重叠，已取消这次合并");
+      return;
+    }
+    recordHistory();
+    setLayout({
+      ...layout,
+      wallNodes: result.graph.nodes,
+      walls: result.graph.walls,
+      rooms: synced
+    });
+    setMergeNodeIds([]);
+    setSelectedVertex(null);
+    setMessage(
+      `已把 ${mergeNodeIds.length} 个顶点合并到 (${result.target?.x}, ${result.target?.y})，重合墙段去重为共享墙；可撤销`
+    );
   }
 
   function renameRoom(roomId: string, name: string) {
@@ -1360,7 +1565,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     if (overlaps.length > 0) {
       // 重叠房间会生成互相穿插的墙体，先让用户修好再保存。
       const [one, two] = overlaps[0].names;
-      setMessage(`房间「${one}」与「${two}」重叠，保存已阻止：请调整边界或点「吸附到相邻墙」修正后重试`);
+      setMessage(`房间「${one}」与「${two}」重叠，保存已阻止：请调整边界，或按住 Shift 选中两处顶点后点「合并顶点」修正`);
       return;
     }
     try {
@@ -1384,29 +1589,6 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "保存失败");
     }
-  }
-
-  /** 把相邻但没精确对齐的墙节点合并成共享节点，消除双墙与缝隙。 */
-  function snapRoomsToNeighborWalls() {
-    if (!layout || !isAdmin) {
-      return;
-    }
-    const graph = layoutGraph(layout);
-    if (graph.nodes.length === 0) {
-      setMessage("没有可吸附的墙体，请先添加房间");
-      return;
-    }
-    recordHistory();
-    const merged = mergeWallNodes(graph, 8);
-    const synced = applyWallGraph(layout, merged.graph);
-    const rebuilt = rebuildWallGraph(synced);
-    setLayout(rebuilt);
-    const remaining = findRoomOverlaps(rebuilt.rooms).length;
-    setMessage(
-      merged.merged > 0
-        ? `已吸附 ${merged.merged} 个错位墙节点${remaining > 0 ? `，仍有 ${remaining} 处房间重叠需要手动调整` : "，墙体已闭合"}`
-        : `墙体节点已对齐${remaining > 0 ? `，但仍有 ${remaining} 处房间重叠需要手动调整` : ""}`
-    );
   }
 
   async function onImageSelected(event: React.ChangeEvent<HTMLInputElement>) {
@@ -1475,6 +1657,27 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const selectedRooms = layout.rooms.filter((room) => selectedRoomIds.includes(room.id));
   const selectedRoom = selectedRooms.length === 1 ? selectedRooms[0] : null;
   const planWalls = layoutWallsFor(layout);
+  const planGraph = layoutGraph(layout);
+  const mergeNodes = (layout.wallNodes ?? []).filter((node) => mergeNodeIds.includes(node.id));
+  const mergePreview = mergeNodes.length >= 2
+    ? {
+      x: Math.round(mergeNodes.reduce((sum, node) => sum + node.x, 0) / mergeNodes.length),
+      y: Math.round(mergeNodes.reduce((sum, node) => sum + node.y, 0) / mergeNodes.length)
+    }
+    : null;
+  /** 草稿顶点 + 光标组成的预览线，闭合前实时显示。 */
+  const draftPreview = drawing
+    ? [...draftPoints, ...(draftCursor ? [draftCursor] : [])]
+    : [];
+  const draftSegments = draftPreview.slice(1).map((point, index) => {
+    const from = draftPreview[index];
+    const length = Math.hypot(point.x - from.x, point.y - from.y);
+    return {
+      from,
+      to: point,
+      label: mpp ? `${(length * mpp).toFixed(2)} m` : `${Math.round(length)} px`
+    };
+  });
   const roomOverlaps = findRoomOverlaps(layout.rooms);
   const openingSet = resolveOpenings(layout.openings ?? [], planWalls, mpp);
   const grid = gridPlan(mpp);
@@ -1498,7 +1701,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const roomUnitLabel = mpp ? "米" : "像素";
   const openingWarnings = [
     ...roomOverlaps.map((overlap) => (
-      `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域会生成穿模墙体，保存已被阻止，可点「吸附到相邻墙」修正`
+      `房间「${overlap.names[0]}」与「${overlap.names[1]}」重叠：重叠区域会生成穿模墙体，保存已被阻止；按住 Shift 选中两处顶点后点「合并顶点」修正`
     )),
     ...(openingSet.unattached.length > 0
       ? [`有 ${openingSet.unattached.length} 个门窗未附着到墙体，请拖动到墙边重新挂载`]
@@ -1570,10 +1773,39 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         <span className="toolbar-sep" aria-hidden="true" data-history={historyVersion} />
         {isAdmin ? (
           <>
-            <button className="btn ghost small" onClick={addRoom}>
+            <button
+              className={drawing ? "btn ghost small active" : "btn ghost small"}
+              aria-pressed={drawing}
+              title="进入后逐个点击落点绘制房间，点回起点、双击或回车闭合，Esc 取消"
+              onClick={toggleDrawing}
+            >
               <Icon name="layout" size={15} />
-              添加房间
+              {drawing ? `绘制中 ${draftPoints.length} 点` : "画房间"}
             </button>
+            {drawing && (
+              <>
+                <button className="btn ghost small" onClick={finishDrawing}>
+                  闭合成房间
+                </button>
+                <button className="btn ghost small" onClick={cancelDrawing}>
+                  取消绘制
+                </button>
+              </>
+            )}
+            {mergeNodeIds.length >= 2 && (
+              <button
+                className="btn ghost small"
+                title="把选中的墙角合并成同一个节点，重合的墙段自动去重为共享墙"
+                onClick={mergeSelectedVertices}
+              >
+                合并顶点 ({mergeNodeIds.length})
+              </button>
+            )}
+            {mergeNodeIds.length > 0 && (
+              <button className="btn ghost small" onClick={() => setMergeNodeIds([])}>
+                清空顶点选择
+              </button>
+            )}
             {selectedRoom && (
               <label className="inline-field">
                 <span>房间名</span>
@@ -1598,15 +1830,6 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <button className="btn ghost small" onClick={mergeSelectedRooms}>
                 <Icon name="layout" size={15} />
                 合并选中 ({selectedRooms.length})
-              </button>
-            )}
-            {layout.rooms.length >= 2 && (
-              <button
-                className={roomOverlaps.length > 0 ? "btn ghost small danger" : "btn ghost small"}
-                title="把相邻但没对齐的墙节点合并成共享节点，消除双墙、缝隙与房间重叠"
-                onClick={snapRoomsToNeighborWalls}
-              >
-                吸附到相邻墙
               </button>
             )}
             <span className="toolbar-sep" aria-hidden="true" />
@@ -1875,8 +2098,9 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         </div>
         {viewMode === "2d" && isAdmin && (
           <p className="plan-hint">
-            拖动房间改位置，矩形选中后拖四角改尺寸，自由形状拖顶点、双击边线加点、选中顶点按 Delete 删除；
-            按住 Ctrl / Shift 可多选合并。点「加门」「加窗」后在墙体附近点击挂载，沿墙拖动可调整位置或换墙。
+            点「画房间」后逐个点击落点，实时预览连线，点回起点、双击或回车闭合成房间，Esc 取消；绘制时会吸附已有墙角与墙线。
+            拖动房间改位置，拖顶点改形状、双击边线加点、选中顶点按 Delete 删除；按住 Shift 点顶点可跨房间多选，再点「合并顶点」把它们并成同一个节点，重合墙段自动去重为共享墙（可撤销）。
+            按住 Ctrl / Shift 点房间可多选并合并成一个房间。点「加门」「加窗」后在墙体附近点击挂载，沿墙拖动可调整位置或换墙。
             家具从右侧家具库拖入平面图，拖动时显示吸附距离与角度，按 R 或用属性面板旋转。
           </p>
         )}
@@ -1902,7 +2126,11 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
         ) : (
         <svg
           ref={svgRef}
-          className={calibrating ? "plan-canvas calibrating" : "plan-canvas"}
+          className={[
+            "plan-canvas",
+            calibrating ? "calibrating" : "",
+            drawing ? "drawing" : ""
+          ].filter(Boolean).join(" ")}
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           width="100%"
           style={{ touchAction: "none" }}
@@ -1910,6 +2138,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
+          onDoubleClick={drawing ? () => finishDrawing() : undefined}
           onDragOver={(event) => {
             if (isAdmin && !calibrating) {
               event.preventDefault();
@@ -1993,27 +2222,37 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                     </g>
                   );
                 })}
-                {editable && selected && !rectangle && outline.map((vertex, vertexIndex) => {
-                  const active = selectedVertex?.roomId === room.id && selectedVertex.index === vertexIndex;
-                  return (
-                    <g key={`vertex-${vertexIndex}`}>
-                      <circle
-                        className="room-vertex-hit"
-                        cx={vertex.x}
-                        cy={vertex.y}
-                        r={20}
-                        onPointerDown={(event) => onVertexPointerDown(event, room, vertexIndex)}
-                      />
-                      <circle
-                        className={active ? "room-vertex selected" : "room-vertex"}
-                        cx={vertex.x}
-                        cy={vertex.y}
-                        r={active ? 6 : 5}
-                        pointerEvents="none"
-                      />
-                    </g>
-                  );
-                })}
+                {editable && (selected || mergeNodeIds.length > 0) && !rectangle && (() => {
+                  // 顶点与墙节点一一对应；合并选择按节点 ID 记录，可跨房间。
+                  const nodeIds = roomWallNodeIds(room, planGraph);
+                  return outline.map((vertex, vertexIndex) => {
+                    const active = selectedVertex?.roomId === room.id && selectedVertex.index === vertexIndex;
+                    const nodeId = nodeIds[vertexIndex] ?? null;
+                    const mergeActive = nodeId !== null && mergeNodeIds.includes(nodeId);
+                    return (
+                      <g key={`vertex-${vertexIndex}`}>
+                        <circle
+                          className="room-vertex-hit"
+                          cx={vertex.x}
+                          cy={vertex.y}
+                          r={20}
+                          onPointerDown={(event) => onVertexPointerDown(event, room, vertexIndex)}
+                        />
+                        <circle
+                          className={[
+                            "room-vertex",
+                            active ? "selected" : "",
+                            mergeActive ? "merge-selected" : ""
+                          ].filter(Boolean).join(" ")}
+                          cx={vertex.x}
+                          cy={vertex.y}
+                          r={active || mergeActive ? 6 : 5}
+                          pointerEvents="none"
+                        />
+                      </g>
+                    );
+                  });
+                })()}
               </g>
             );
           })}
@@ -2322,6 +2561,72 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
             >
               <rect x={0} y={-18} width={Math.max(120, snapHint.length * 8.5)} height={26} rx={8} />
               <text x={10} y={0}>{snapHint}</text>
+            </g>
+          )}
+          {drawing && (
+            <g className="plan-draft" pointerEvents="none">
+              {draftPreview.length >= 2 && (
+                <polyline
+                  className={draftIssue ? "draft-line invalid" : "draft-line"}
+                  points={draftPreview.map((point) => `${point.x},${point.y}`).join(" ")}
+                />
+              )}
+              {draftPoints.length >= 3 && draftPoints[0] && draftCursor && (
+                <line
+                  className="draft-closing"
+                  x1={draftCursor.x}
+                  y1={draftCursor.y}
+                  x2={draftPoints[0].x}
+                  y2={draftPoints[0].y}
+                />
+              )}
+              {draftSegments.map((segment, index) => (
+                <text
+                  key={`draft-length-${index}`}
+                  className="draft-length"
+                  x={(segment.from.x + segment.to.x) / 2}
+                  y={(segment.from.y + segment.to.y) / 2 - 7}
+                  textAnchor="middle"
+                >
+                  {segment.label}
+                </text>
+              ))}
+              {draftPoints.map((point, index) => (
+                <circle
+                  key={`draft-node-${index}`}
+                  className={index === 0 ? "draft-node start" : "draft-node"}
+                  cx={point.x}
+                  cy={point.y}
+                  r={index === 0 ? 7 : 4}
+                />
+              ))}
+              {draftCursor && <circle className="draft-cursor" cx={draftCursor.x} cy={draftCursor.y} r={5} />}
+              {draftIssue && draftCursor && (
+                <g transform={`translate(${draftCursor.x + 16} ${draftCursor.y + 24})`}>
+                  <rect x={0} y={-18} width={Math.max(180, draftIssue.length * 9)} height={26} rx={8} />
+                  <text x={10} y={0}>{draftIssue}</text>
+                </g>
+              )}
+            </g>
+          )}
+          {mergePreview && (
+            <g className="plan-merge-preview" pointerEvents="none">
+              {mergeNodes.map((node) => (
+                <line
+                  key={`merge-link-${node.id}`}
+                  className="merge-target-link"
+                  x1={node.x}
+                  y1={node.y}
+                  x2={mergePreview.x}
+                  y2={mergePreview.y}
+                />
+              ))}
+              <circle className="merge-target-ring" cx={mergePreview.x} cy={mergePreview.y} r={16} />
+              <line className="merge-target-cross" x1={mergePreview.x - 24} y1={mergePreview.y} x2={mergePreview.x + 24} y2={mergePreview.y} />
+              <line className="merge-target-cross" x1={mergePreview.x} y1={mergePreview.y - 24} x2={mergePreview.x} y2={mergePreview.y + 24} />
+              <text className="merge-target-label" x={mergePreview.x + 22} y={mergePreview.y - 18}>
+                合并到 ({mergePreview.x}, {mergePreview.y})
+              </text>
             </g>
           )}
         </svg>

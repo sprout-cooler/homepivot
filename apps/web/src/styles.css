@@ -1677,6 +1677,92 @@ code {
   stroke-width: 3;
 }
 
+.room-vertex.merge-selected {
+  fill: var(--danger);
+  stroke: #fff;
+  stroke-width: 3;
+}
+
+/* 点连线绘制房间：草稿线、闭合提示与实时校验提示。 */
+.plan-canvas.drawing {
+  cursor: crosshair;
+}
+
+.draft-line {
+  fill: none;
+  stroke: var(--accent-bright);
+  stroke-width: 2;
+  stroke-dasharray: 7 5;
+}
+
+.draft-line.invalid {
+  stroke: var(--danger);
+}
+
+.draft-closing {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 5;
+  opacity: 0.7;
+}
+
+.draft-node {
+  fill: var(--accent-bright);
+  stroke: var(--pin-ring);
+  stroke-width: 2;
+}
+
+.draft-node.start {
+  fill: #fff;
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+
+.draft-cursor {
+  fill: none;
+  stroke: var(--accent-bright);
+  stroke-width: 2;
+}
+
+.draft-length {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+.plan-draft rect {
+  fill: rgba(var(--danger-rgb), 0.16);
+  stroke: var(--danger);
+  stroke-width: 1;
+}
+
+.plan-draft text {
+  fill: var(--danger-ink);
+  font-size: 11px;
+}
+
+.plan-merge-preview .merge-target-ring {
+  fill: none;
+  stroke: var(--accent-bright);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+}
+
+.plan-merge-preview .merge-target-cross {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.plan-merge-preview .merge-target-link {
+  stroke: var(--danger);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 4;
+}
+
+.merge-target-label {
+  fill: var(--accent-bright);
+  font-size: 11px;
+}
+
 .room-name-input {
   width: 120px;
   padding: 8px 10px;

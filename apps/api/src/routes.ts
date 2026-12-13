@@ -539,7 +539,7 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     if (overlaps.length > 0) {
       const [one, two] = overlaps[0].names;
       throw Object.assign(
-        new Error(`房间「${one}」与「${two}」重叠，请先调整边界或使用「吸附到相邻墙」后再保存`),
+        new Error(`房间「${one}」与「${two}」重叠，请先调整边界，或在 2D 中按住 Shift 选中两处顶点后用「合并顶点」修正`),
         { statusCode: 400, code: "LAYOUT_ROOM_OVERLAP" }
       );
     }

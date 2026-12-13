@@ -61,6 +61,30 @@ export async function buildApp(context: AppContext): Promise<FastifyInstance> {
   // 前端目录每次构建时解析：允许用 HOMEPIVOT_WEB_DIR 显式指定，也便于测试注入。
   const webRoot = resolveWebRoot();
 
+  /**
+   * 自定义 JSON 解析：空 body 时不再抛 Fastify 的
+   * 「Body cannot be empty when content-type is set to 'application/json'」，
+   * 改为可读的中文错误，前端能直接提示用户而不是看到框架报错。
+   */
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_request, payload, done) => {
+    const text = typeof payload === "string" ? payload : "";
+    if (text.trim() === "") {
+      done(Object.assign(
+        new Error("请求体为空：该接口需要 JSON 对象；空 body 时请勿设置 Content-Type: application/json"),
+        { statusCode: 400, code: "EMPTY_JSON_BODY" }
+      ));
+      return;
+    }
+    try {
+      done(null, JSON.parse(text));
+    } catch {
+      done(Object.assign(
+        new Error("请求体不是合法的 JSON"),
+        { statusCode: 400, code: "INVALID_JSON_BODY" }
+      ));
+    }
+  });
+
   app.setErrorHandler((error, _request, reply) => {
     const statusCode = typeof (error as { statusCode?: unknown }).statusCode === "number"
       ? (error as { statusCode: number }).statusCode
