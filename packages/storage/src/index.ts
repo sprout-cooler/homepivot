@@ -6,7 +6,7 @@ const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
 
 /** 当前数据库 schema 版本。每次新增迁移时 +1，并同步导出到备份文件。 */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 interface Migration {
   version: number;
@@ -179,6 +179,42 @@ const MIGRATIONS: Migration[] = [
       // 家具保存在 layouts.data JSON 中，无需改表。
       // 递增版本号作为备份门禁：只认识 v4 的旧版本会拒绝导入带家具的备份，
       // 避免旧前端按「没有家具」渲染后保存丢数据。
+    }
+  },
+  {
+    version: 6,
+    name: "scenes-and-notifications",
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scenes (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          actions TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS scene_runs (
+          id TEXT PRIMARY KEY,
+          scene_id TEXT NOT NULL,
+          scene_name TEXT NOT NULL,
+          status TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          results TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scene_runs_created ON scene_runs(created_at);
+        CREATE TABLE IF NOT EXISTS notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          entity_id TEXT,
+          created_at TEXT NOT NULL,
+          read_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at);
+      `);
     }
   }
 ];

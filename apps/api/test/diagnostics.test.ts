@@ -122,7 +122,7 @@ describe("连接自检与诊断导出", () => {
     const body = response.json();
     expect(body.format).toBe("homepivot-diagnostics");
     expect(body.app.version).toBeTruthy();
-    expect(body.database.schemaVersion).toBe(5);
+    expect(body.database.schemaVersion).toBe(6);
     expect(body.database.migrations.length).toBeGreaterThanOrEqual(5);
     expect(body.ha).toMatchObject({ mode: "mock", entityCount: 4, areaCount: 3 });
     expect(body.ha.url).toBe("http://homeassistant.local:8123");

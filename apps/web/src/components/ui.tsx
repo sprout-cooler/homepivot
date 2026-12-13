@@ -26,6 +26,8 @@ export type IconName =
   | "user"
   | "shield"
   | "bolt"
+  | "scene"
+  | "bell"
   | "sun"
   | "moon"
   | "auto";
@@ -150,6 +152,19 @@ const paths: Record<IconName, ReactNode> = {
   ),
   shield: <path d="M12 3 4 6v6c0 5 3.5 7.5 8 9 4.5-1.5 8-4 8-9V6l-8-3z" />,
   bolt: <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" />,
+  scene: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <path d="m10 9 5 3-5 3z" />
+      <path d="M7 20v1M17 20v1" />
+    </>
+  ),
+  bell: (
+    <>
+      <path d="M6 9a6 6 0 0 1 12 0c0 4 1.5 5.5 2 6H4c.5-.5 2-2 2-6z" />
+      <path d="M10 18a2 2 0 0 0 4 0" />
+    </>
+  ),
   sun: (
     <>
       <circle cx="12" cy="12" r="4" />

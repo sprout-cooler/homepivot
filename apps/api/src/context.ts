@@ -19,12 +19,18 @@ import type {
   Entity,
   HaSettings,
   LocationSettings,
+  NotificationEvent,
+  NotificationKind,
+  NotificationList,
   RuleCondition,
   RuleDefinition,
   RuleRunStatus,
-  RuleTriggerType
+  RuleTriggerType,
+  Scene,
+  SceneRun
 } from "@homepivot/shared";
 import { ruleFromRow } from "./rules.js";
+import { aggregateSceneStatus, describeSceneStatus, normalizeSceneInput, sceneFromRow, sceneRunFromRow } from "./scenes.js";
 import { StructuredLogger } from "./logger.js";
 import { APP_VERSION } from "./version.js";
 
@@ -88,6 +94,17 @@ export interface AppContext {
   executeCommand(input: { entityId: string; action: string; params: Record<string, unknown>; actor: string }): Promise<CommandTicket>;
   evaluateRules(entity: Entity): Promise<void>;
   evaluateTimeRules(now?: Date): Promise<void>;
+  scenes(): Scene[];
+  createScene(input: unknown, actor: string): Scene;
+  updateScene(id: string, input: unknown, actor: string): Scene;
+  deleteScene(id: string, actor: string): void;
+  reorderScenes(ids: string[], actor: string): Scene[];
+  runScene(id: string, actor: string): Promise<SceneRun>;
+  sceneRuns(limit?: number): SceneRun[];
+  notifications(limit?: number): NotificationList;
+  markNotificationsRead(actor: string): number;
+  clearNotifications(actor: string): void;
+  notify(kind: NotificationKind, title: string, detail: string, entityId?: string | null): NotificationEvent;
   broadcast(payload: unknown): void;
   addSocket(socket: unknown): void;
   removeSocket(socket: unknown): void;
@@ -201,7 +218,17 @@ async function recordRuleRun(
     trigger: input.trigger,
     matchedConditions: input.matched
   });
+  if (status === "error") {
+    context.notify(
+      "rule-error",
+      `规则「${rule.name}」执行失败`,
+      detail,
+      rule.action.entityId
+    );
+  }
 }
+
+const OFFLINE_STATES = new Set(["unavailable", "unknown"]);
 
 const DEFAULT_SYNC_STATUS: HaSyncStatus = {
   lastSyncAt: null,
@@ -386,6 +413,7 @@ export function createContext(options: AppOptions): AppContext {
       logger.error("ha", message, { scope });
     },
     upsertEntity(entity, source) {
+      const previous = store.db.prepare("SELECT state FROM entities WHERE id = ?").get(entity.id) as { state: string } | undefined;
       store.db.prepare(`
         INSERT INTO entities(id, domain, name, area, state, attributes, updated_at)
         VALUES(?, ?, ?, ?, ?, ?, ?)
@@ -400,6 +428,22 @@ export function createContext(options: AppOptions): AppContext {
       store.db.prepare(`
         INSERT INTO facts(entity_id, state, attributes, source, observed_at) VALUES(?, ?, ?, ?, ?)
       `).run(entity.id, entity.state, JSON.stringify(entity.attributes), source, entity.updatedAt);
+
+      if (!previous) {
+        // 首次同步不产生离线/恢复/开锁事件，避免刷屏。
+        return;
+      }
+      const label = entity.area ? `${entity.name}（${entity.area}）` : entity.name;
+      const wasOffline = OFFLINE_STATES.has(previous.state);
+      const isOffline = OFFLINE_STATES.has(entity.state);
+      if (!wasOffline && isOffline) {
+        context.notify("device-offline", `${label} 离线`, `${entity.id} 状态变为 ${entity.state}`, entity.id);
+      } else if (wasOffline && !isOffline) {
+        context.notify("device-online", `${label} 已恢复`, `${entity.id} 状态恢复为 ${entity.state}`, entity.id);
+      }
+      if (entity.domain === "lock" && entity.state === "unlocked" && previous.state !== "unlocked") {
+        context.notify("lock-opened", `${label} 已开启`, `${entity.id} 状态变为 unlocked`, entity.id);
+      }
     },
     async executeCommand(input) {
       const id = randomUUID();
@@ -424,6 +468,12 @@ export function createContext(options: AppOptions): AppContext {
           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(id, input.entityId, input.action, JSON.stringify(input.params), input.actor, ticket.status, ticket.detail, createdAt, createdAt);
         store.audit(input.actor, "command", input.entityId, `拒绝：${ticket.detail}`);
+        context.notify(
+          "command-rejected",
+          `命令被拒绝：${input.entityId}`,
+          `${ticket.detail}（动作 ${input.action}，操作人 ${input.actor}）`,
+          input.entityId
+        );
         return ticket;
       }
 
@@ -533,6 +583,175 @@ export function createContext(options: AppOptions): AppContext {
         }
         await recordRuleRun(context, rule, { trigger: "time", matched: [], slot: due.slot, note });
       }
+    },
+    scenes() {
+      const rows = store.db.prepare("SELECT * FROM scenes ORDER BY sort_order ASC, created_at ASC").all() as Array<Record<string, unknown>>;
+      return rows.map(sceneFromRow);
+    },
+    createScene(input, actor) {
+      const result = normalizeSceneInput(input, (entityId) => Boolean(store.db.prepare("SELECT 1 FROM entities WHERE id = ?").get(entityId)));
+      if (!result.ok) {
+        throw Object.assign(new Error(result.error), { statusCode: 400, code: "INVALID_INPUT" });
+      }
+      const row = store.db.prepare("SELECT COALESCE(MAX(sort_order), -1) AS max FROM scenes").get() as { max: number };
+      const timestamp = now();
+      const scene: Scene = {
+        id: randomUUID(),
+        name: result.name,
+        sortOrder: Number(row.max) + 1,
+        actions: result.actions,
+        createdAt: timestamp,
+        updatedAt: timestamp
+      };
+      store.db.prepare("INSERT INTO scenes(id, name, sort_order, actions, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)")
+        .run(scene.id, scene.name, scene.sortOrder, JSON.stringify(scene.actions), scene.createdAt, scene.updatedAt);
+      store.audit(actor, "scene", scene.id, `创建场景「${scene.name}」`);
+      context.broadcast({ type: "scenes" });
+      return scene;
+    },
+    updateScene(id, input, actor) {
+      const existing = store.db.prepare("SELECT * FROM scenes WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+      if (!existing) {
+        throw Object.assign(new Error("场景不存在"), { statusCode: 404, code: "NOT_FOUND" });
+      }
+      const result = normalizeSceneInput(input, (entityId) => Boolean(store.db.prepare("SELECT 1 FROM entities WHERE id = ?").get(entityId)));
+      if (!result.ok) {
+        throw Object.assign(new Error(result.error), { statusCode: 400, code: "INVALID_INPUT" });
+      }
+      const updatedAt = now();
+      store.db.prepare("UPDATE scenes SET name = ?, actions = ?, updated_at = ? WHERE id = ?")
+        .run(result.name, JSON.stringify(result.actions), updatedAt, id);
+      store.audit(actor, "scene", id, `更新场景「${result.name}」`);
+      context.broadcast({ type: "scenes" });
+      return sceneFromRow({
+        ...existing,
+        name: result.name,
+        actions: JSON.stringify(result.actions),
+        updated_at: updatedAt
+      });
+    },
+    deleteScene(id, actor) {
+      const existing = store.db.prepare("SELECT name FROM scenes WHERE id = ?").get(id) as { name: string } | undefined;
+      if (!existing) {
+        throw Object.assign(new Error("场景不存在"), { statusCode: 404, code: "NOT_FOUND" });
+      }
+      store.db.prepare("DELETE FROM scenes WHERE id = ?").run(id);
+      store.audit(actor, "scene", id, `删除场景「${existing.name}」`);
+      context.broadcast({ type: "scenes" });
+    },
+    reorderScenes(ids, actor) {
+      if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string")) {
+        throw Object.assign(new Error("排序参数不正确"), { statusCode: 400, code: "INVALID_INPUT" });
+      }
+      const unique = [...new Set(ids)];
+      if (unique.length !== ids.length) {
+        throw Object.assign(new Error("排序参数包含重复场景"), { statusCode: 400, code: "INVALID_INPUT" });
+      }
+      const known = new Set(context.scenes().map((scene) => scene.id));
+      for (const id of unique) {
+        if (!known.has(id)) {
+          throw Object.assign(new Error("排序参数包含不存在的场景"), { statusCode: 400, code: "INVALID_INPUT" });
+        }
+      }
+      const updatedAt = now();
+      store.transaction(() => {
+        unique.forEach((id, index) => {
+          store.db.prepare("UPDATE scenes SET sort_order = ?, updated_at = ? WHERE id = ?").run(index, updatedAt, id);
+        });
+      });
+      store.audit(actor, "scene", "order", `调整场景顺序：${unique.join(", ")}`);
+      context.broadcast({ type: "scenes" });
+      return context.scenes();
+    },
+    async runScene(id, actor) {
+      const existing = store.db.prepare("SELECT * FROM scenes WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+      if (!existing) {
+        throw Object.assign(new Error("场景不存在"), { statusCode: 404, code: "NOT_FOUND" });
+      }
+      const scene = sceneFromRow(existing);
+      const results: SceneRun["results"] = [];
+      for (const action of scene.actions) {
+        const ticket = await context.executeCommand({
+          entityId: action.entityId,
+          action: action.service,
+          params: action.params,
+          actor: `scene:${scene.id}`
+        });
+        results.push({
+          entityId: action.entityId,
+          service: action.service,
+          status: ticket.status,
+          detail: ticket.detail,
+          ticketId: ticket.id
+        });
+      }
+      const status = aggregateSceneStatus(results);
+      const confirmed = results.filter((result) => result.status === "confirmed").length;
+      const run: SceneRun = {
+        id: randomUUID(),
+        sceneId: scene.id,
+        sceneName: scene.name,
+        status,
+        detail: `${describeSceneStatus(status)}（${confirmed}/${results.length} 个动作回读确认）`,
+        results,
+        createdAt: now()
+      };
+      store.db.prepare("INSERT INTO scene_runs(id, scene_id, scene_name, status, detail, results, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)")
+        .run(run.id, run.sceneId, run.sceneName, run.status, run.detail, JSON.stringify(run.results), run.createdAt);
+      store.audit(actor, "scene", scene.id, `执行场景「${scene.name}」：${run.detail}`);
+      context.broadcast({ type: "scene-run", run });
+      return run;
+    },
+    sceneRuns(limit = 20) {
+      const size = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 20;
+      const rows = store.db.prepare("SELECT * FROM scene_runs ORDER BY created_at DESC LIMIT ?").all(size) as Array<Record<string, unknown>>;
+      return rows.map(sceneRunFromRow);
+    },
+    notifications(limit = 50) {
+      const size = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 50;
+      const rows = store.db.prepare("SELECT * FROM notifications ORDER BY id DESC LIMIT ?").all(size) as Array<Record<string, unknown>>;
+      const unreadRow = store.db.prepare("SELECT COUNT(*) AS count FROM notifications WHERE read_at IS NULL").get() as { count: number };
+      const items: NotificationEvent[] = rows.map((row) => ({
+        id: Number(row.id),
+        kind: String(row.kind) as NotificationKind,
+        title: String(row.title),
+        detail: String(row.detail),
+        entityId: row.entity_id === null ? null : String(row.entity_id),
+        createdAt: String(row.created_at),
+        readAt: row.read_at === null ? null : String(row.read_at)
+      }));
+      return { items, unread: Number(unreadRow.count) };
+    },
+    markNotificationsRead(actor) {
+      const info = store.db.prepare("UPDATE notifications SET read_at = ? WHERE read_at IS NULL").run(now());
+      if (Number(info.changes) > 0) {
+        store.audit(actor, "notification", "all", `标记 ${Number(info.changes)} 条通知为已读`);
+      }
+      context.broadcast({ type: "notifications-read" });
+      return Number(info.changes);
+    },
+    clearNotifications(actor) {
+      store.db.prepare("DELETE FROM notifications").run();
+      store.audit(actor, "notification", "all", "清空站内通知");
+      context.broadcast({ type: "notifications-cleared" });
+    },
+    notify(kind, title, detail, entityId = null) {
+      const createdAt = now();
+      const info = store.db.prepare("INSERT INTO notifications(kind, title, detail, entity_id, created_at) VALUES(?, ?, ?, ?, ?)")
+        .run(kind, title, detail, entityId, createdAt);
+      // 只保留最近 100 条，避免长期运行无限增长。
+      store.db.prepare("DELETE FROM notifications WHERE id NOT IN (SELECT id FROM notifications ORDER BY id DESC LIMIT 100)").run();
+      const event: NotificationEvent = {
+        id: Number(info.lastInsertRowid),
+        kind,
+        title,
+        detail,
+        entityId,
+        createdAt,
+        readAt: null
+      };
+      context.broadcast({ type: "notification", notification: event });
+      return event;
     },
     broadcast(payload) {
       const message = JSON.stringify(payload);

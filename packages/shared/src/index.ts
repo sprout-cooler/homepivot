@@ -2192,6 +2192,64 @@ export interface AuditEvent {
   createdAt: string;
 }
 
+/** 场景动作：与规则动作共用实体、动作与参数结构，执行时走同一个命令执行器。 */
+export interface SceneAction {
+  entityId: string;
+  service: string;
+  params: Record<string, unknown>;
+}
+
+export interface Scene {
+  id: string;
+  name: string;
+  sortOrder: number;
+  actions: SceneAction[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SceneRunStatus = "completed" | "partial" | "failed";
+
+export interface SceneActionResult {
+  entityId: string;
+  service: string;
+  status: CommandStatus;
+  detail: string;
+  ticketId: string;
+}
+
+export interface SceneRun {
+  id: string;
+  sceneId: string;
+  sceneName: string;
+  status: SceneRunStatus;
+  detail: string;
+  results: SceneActionResult[];
+  createdAt: string;
+}
+
+export type NotificationKind =
+  | "device-offline"
+  | "device-online"
+  | "rule-error"
+  | "lock-opened"
+  | "command-rejected";
+
+export interface NotificationEvent {
+  id: number;
+  kind: NotificationKind;
+  title: string;
+  detail: string;
+  entityId: string | null;
+  createdAt: string;
+  readAt: string | null;
+}
+
+export interface NotificationList {
+  items: NotificationEvent[];
+  unread: number;
+}
+
 export interface HaSettings {
   url: string;
   token: string;

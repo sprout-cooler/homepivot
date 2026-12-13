@@ -778,6 +778,64 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     } satisfies RuleRun));
   });
 
+  app.get("/api/v1/scenes", async (request) => {
+    requireUser(context, request);
+    return context.scenes();
+  });
+
+  app.post("/api/v1/scenes", async (request) => {
+    const user = requireAdmin(context, request);
+    return context.createScene(body(request), user.username);
+  });
+
+  app.put("/api/v1/scenes/order", async (request) => {
+    const user = requireAdmin(context, request);
+    const payload = body(request);
+    if (!Array.isArray(payload.ids)) {
+      throw badRequest("INVALID_INPUT", "请求体需要 ids 数组");
+    }
+    return context.reorderScenes(payload.ids.map((id) => String(id)), user.username);
+  });
+
+  app.put("/api/v1/scenes/:id", async (request) => {
+    const user = requireAdmin(context, request);
+    return context.updateScene((request.params as { id: string }).id, body(request), user.username);
+  });
+
+  app.delete("/api/v1/scenes/:id", async (request) => {
+    const user = requireAdmin(context, request);
+    context.deleteScene((request.params as { id: string }).id, user.username);
+    return { ok: true };
+  });
+
+  app.post("/api/v1/scenes/:id/run", async (request) => {
+    const user = requireAdmin(context, request);
+    return context.runScene((request.params as { id: string }).id, user.username);
+  });
+
+  app.get("/api/v1/scene-runs", async (request) => {
+    requireAdmin(context, request);
+    const limit = Number((request.query as { limit?: string }).limit ?? 20);
+    return context.sceneRuns(limit);
+  });
+
+  app.get("/api/v1/notifications", async (request) => {
+    requireUser(context, request);
+    const limit = Number((request.query as { limit?: string }).limit ?? 50);
+    return context.notifications(limit);
+  });
+
+  app.post("/api/v1/notifications/read", async (request) => {
+    const user = requireUser(context, request);
+    return { marked: context.markNotificationsRead(user.username) };
+  });
+
+  app.delete("/api/v1/notifications", async (request) => {
+    const user = requireAdmin(context, request);
+    context.clearNotifications(user.username);
+    return { ok: true };
+  });
+
   app.get("/api/v1/audit", async (request) => {
     requireAdmin(context, request);
     const rows = context.store.db.prepare("SELECT * FROM audit ORDER BY id DESC LIMIT 200").all() as Array<Record<string, unknown>>;

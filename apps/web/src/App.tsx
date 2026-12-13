@@ -14,14 +14,17 @@ import { RulesPage } from "./pages/RulesPage";
 import { AuditPage } from "./pages/AuditPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { ScenesPage } from "./pages/ScenesPage";
+import { NotificationsBell } from "./components/NotificationsBell";
 
-type PageKey = "dashboard" | "entities" | "layout" | "rules" | "audit" | "accounts" | "settings";
+type PageKey = "dashboard" | "entities" | "layout" | "rules" | "scenes" | "audit" | "accounts" | "settings";
 
 const pages: Array<{ key: PageKey; label: string; icon: IconName }> = [
   { key: "dashboard", label: "概览", icon: "dashboard" },
   { key: "entities", label: "设备", icon: "entities" },
   { key: "layout", label: "户型", icon: "layout" },
   { key: "rules", label: "规则", icon: "rules" },
+  { key: "scenes", label: "场景", icon: "scene" },
   { key: "audit", label: "审计", icon: "audit" },
   { key: "accounts", label: "账号", icon: "user" },
   { key: "settings", label: "连接设置", icon: "settings" }
@@ -143,6 +146,7 @@ export function App() {
             ))}
           </nav>
           <div className="sidebar-footer">
+            <NotificationsBell isAdmin={user.role === "admin"} />
             <div className="theme-row">
               <span>外观</span>
               <ThemeSwitch mode={themeMode} onChange={setThemeMode} />
@@ -174,6 +178,7 @@ export function App() {
             {page === "entities" && <EntitiesPage isAdmin={user.role === "admin"} />}
             {page === "layout" && <LayoutPage isAdmin={user.role === "admin"} />}
             {page === "rules" && <RulesPage isAdmin={user.role === "admin"} />}
+            {page === "scenes" && <ScenesPage isAdmin={user.role === "admin"} />}
             {page === "audit" && <AuditPage />}
             {page === "accounts" && <AccountsPage user={user} />}
             {page === "settings" && <SettingsPage isAdmin={user.role === "admin"} />}

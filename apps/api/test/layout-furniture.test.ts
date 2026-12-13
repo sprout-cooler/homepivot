@@ -166,7 +166,7 @@ describe("家具保存与备份", () => {
     });
     expect(exported.statusCode).toBe(200);
     const bundle = exported.json();
-    expect(bundle.schemaVersion).toBe(5);
+    expect(bundle.schemaVersion).toBe(6);
     expect(bundle.features).toContain("furniture");
     expect(bundle.data.layouts[0].furniture).toHaveLength(1);
 
