@@ -36,7 +36,7 @@
 
 - [x] 亮色设备页：4 个来源分组（小米米家 / MQTT / Zigbee（ZHA）/ 涂鸦智能），来源筛选按钮计数正确（`.tmp/ui-check/shots/sources-devices-light.png`）
 - [x] 来源筛选：选 MQTT 后只剩 1 组 1 台设备（`.tmp/ui-check/shots/sources-devices-filter-mqtt.png`）
-- [x] 暗色设备页：分组与来源标签正常（`.tmp/ui-check/shots/sources-devices-dark.png`）
+- [x] 暗色设备页：MQTT 筛选下的分组与来源标签正常（`.tmp/ui-check/shots/sources-devices-dark.png`）
 - [x] 亮色白名单：4 个来源分组、来源筛选可见、已勾选 `light.living` / `cover.window`（`.tmp/ui-check/shots/sources-whitelist-light.png`）
 - [x] 状态读回：分组标签、域名、设备数、卡片来源文案与白名单勾选均正确（`.tmp/ui-check/sources-report.json`）
 

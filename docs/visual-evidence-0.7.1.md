@@ -60,7 +60,7 @@
 | --- | --- |
 | `.tmp/ui-check/shots/sources-devices-light.png` | 亮色 · 设备页 4 个来源分组与来源筛选条 |
 | `.tmp/ui-check/shots/sources-devices-filter-mqtt.png` | 亮色 · 选择 MQTT 后仅剩卧室风扇 |
-| `.tmp/ui-check/shots/sources-devices-dark.png` | 暗色 · 来源分组与标签 |
+| `.tmp/ui-check/shots/sources-devices-dark.png` | 暗色 · MQTT 筛选下的来源分组、来源徽标与筛选条 |
 | `.tmp/ui-check/shots/sources-whitelist-light.png` | 亮色 · 目标白名单按来源分组，已选状态正确 |
 
 读回摘要：设备页 4 组（小米米家 / MQTT / Zigbee（ZHA）/ 涂鸦智能，各 1 台），筛选 MQTT 后 1 组 1 台；白名单 4 组，已选 2 个目标（`light.living`、`cover.window`）。真实 HA 的注册表读取与真实集成来源需接入真实环境后复核。
