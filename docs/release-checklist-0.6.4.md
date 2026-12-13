@@ -31,8 +31,8 @@
 - [x] 提交 `release: v0.6.4` 并打 tag `v0.6.4`
 - [x] `node scripts/release.mjs --yes --no-commit`：三平台均 `ok`
 - [x] 匿名读回 ID / 体积 / SHA256（三平台下载物与本地逐字节一致）
-- [ ] 回填下表
-- [ ] `node scripts/prune-releases.mjs --apply`，`releases/` 仅保留 0.6.4
+- [x] 回填下表
+- [x] `node scripts/prune-releases.mjs --apply`，`releases/` 仅保留 0.6.4
 
 ## 六、证据
 
@@ -44,6 +44,6 @@
 
 | 平台 | 发行版 ID | 附件体积 | 附件 SHA256 | 状态 |
 |---|---|---|---|---|
-| GitHub | 待回填 | 423,375 B | `0D50D37A4BA3A81C5E926BA87D733479D05CF369FDDF0300C48F92A99A03B134` | 已发布 |
-| Gitee | 待回填 | 423,375 B | 同上 | 已发布 |
-| GitCode | tag `v0.6.4` | 423,375 B | 同上 | 已发布 |
+| GitHub | `480451288` | 423,375 B | `0D50D37A4BA3A81C5E926BA87D733479D05CF369FDDF0300C48F92A99A03B134` | 已发布，匿名下载逐字节一致 |
+| Gitee | `1447829` | 423,375 B | 同上 | 已发布，匿名下载逐字节一致 |
+| GitCode | tag `v0.6.4`（附件 `435322`） | 423,375 B | 同上 | 已发布，匿名下载逐字节一致 |
