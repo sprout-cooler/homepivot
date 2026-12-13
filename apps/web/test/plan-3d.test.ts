@@ -19,7 +19,7 @@ const layout = {
   openings: [] as LayoutOpening[]
 };
 
-// 剖切后靠近相机的外墙与内墙会被削低，门窗洞口用背向相机的整高外墙验证。
+// 所有墙体都按真实墙高渲染，门窗洞口挂在外墙上验证开洞几何。
 const farWall = buildLayoutWalls(rooms).walls.find(
   (wall) => wall.kind === "exterior" && wall.normal.x + wall.normal.y < -0.9
 );

@@ -100,6 +100,41 @@ describe("领域规则", () => {
     expect(calibration?.metersPerPixel).toBeCloseTo(0.05, 6);
   });
 
+  it("设备落点模型走白名单，未知值回收为自动映射并随备份回填", () => {
+    const layout = validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [],
+      devices: [
+        { entityId: "light.a", x: 10, y: 20, model: "floor-lamp" },
+        { entityId: "climate.a", x: 30, y: 40, model: "not-a-model" },
+        { entityId: "media.a", x: 50, y: 60 }
+      ]
+    });
+    expect(layout.devices[0].model).toBe("floor-lamp");
+    expect(layout.devices[1].model).toBeNull();
+    expect(layout.devices[2].model).toBeNull();
+    // 备份导入同样走 validateLayout，手动指定的模型不会丢。
+    const restored = validateLayout(JSON.parse(JSON.stringify(layout)));
+    expect(restored.devices[0].model).toBe("floor-lamp");
+  });
+
+  it("家具库接受设备类模型", () => {
+    const layout = validateLayout({
+      name: "test",
+      width: 1000,
+      height: 700,
+      rooms: [],
+      devices: [],
+      furniture: [
+        { id: "f1", kind: "ceiling-light", x: 10, y: 10, widthM: 0.5, depthM: 0.5, rotation: 0, color: null },
+        { id: "f2", kind: "soundbar", x: 20, y: 20, widthM: 1, depthM: 0.12, rotation: 0, color: null }
+      ]
+    });
+    expect(layout.furniture?.map((item) => item.kind)).toEqual(["ceiling-light", "soundbar"]);
+  });
+
   it("自由形状房间按顶点重算外接框，忽略客户端伪造的 x/y/width/height", () => {
     const layout = validateLayout({
       name: "test",

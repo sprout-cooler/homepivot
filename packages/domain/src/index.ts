@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import type { Entity, FloorLayout, LayoutCalibration, LayoutFurniture, LayoutFurnitureKind, LayoutOpening, LayoutPoint, LayoutRoom, LayoutWallEdge, LayoutWallNode, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
+import type { Entity, FloorLayout, LayoutCalibration, LayoutDevice, LayoutDeviceModel, LayoutFurniture, LayoutFurnitureKind, LayoutOpening, LayoutPoint, LayoutRoom, LayoutWallEdge, LayoutWallNode, LocationSettings, RuleCondition, RuleDefinition, RuleTimeTrigger } from "@homepivot/shared";
 import {
   createLayoutCalibration,
   isSimplePolygon,
@@ -385,7 +385,25 @@ const FURNITURE_KINDS: readonly LayoutFurnitureKind[] = [
   "cabinet",
   "fridge",
   "tv",
-  "plant"
+  "plant",
+  "ceiling-light",
+  "pendant-light",
+  "floor-lamp",
+  "table-lamp",
+  "wall-ac",
+  "floor-ac",
+  "smart-speaker",
+  "soundbar"
+];
+const DEVICE_MODELS: readonly LayoutDeviceModel[] = [
+  "ceiling-light",
+  "pendant-light",
+  "floor-lamp",
+  "table-lamp",
+  "wall-ac",
+  "floor-ac",
+  "smart-speaker",
+  "soundbar"
 ];
 const BOUNDS_EPSILON = 1e-6;
 
@@ -630,12 +648,14 @@ export function validateLayout(input: unknown): FloorLayout {
       }
     }
   }
-  const devices = Array.isArray(value.devices) ? value.devices : [];
-  for (const device of devices) {
-    if (!device.entityId || !Number.isFinite(device.x) || !Number.isFinite(device.y)) {
+  const devices: LayoutDevice[] = (Array.isArray(value.devices) ? value.devices : []).map((device) => {
+    if (!device || !device.entityId || !Number.isFinite(device.x) || !Number.isFinite(device.y)) {
       throw new Error("设备落点数据无效");
     }
-  }
+    // 设备模型只接受家具库里的设备类白名单，未知值回收为「自动映射」。
+    const model = DEVICE_MODELS.find((candidate) => candidate === device.model) ?? null;
+    return { entityId: device.entityId, x: device.x, y: device.y, model };
+  });
   const calibration = validateCalibration(value.calibration);
   const legacyScale = Number.isFinite(value.scale) && (value.scale as number) > 0 ? (value.scale as number) : null;
   const openings = validateOpenings(value.openings);

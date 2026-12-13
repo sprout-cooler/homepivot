@@ -40,10 +40,23 @@ export interface CommandTicket {
   updatedAt: string;
 }
 
+/** 家具库中的设备类模型；设备落点可手动指定其中一个来渲染。 */
+export type LayoutDeviceModel =
+  | "ceiling-light"
+  | "pendant-light"
+  | "floor-lamp"
+  | "table-lamp"
+  | "wall-ac"
+  | "floor-ac"
+  | "smart-speaker"
+  | "soundbar";
+
 export interface LayoutDevice {
   entityId: string;
   x: number;
   y: number;
+  /** 手动指定的设备模型；null / 缺省表示按实体类型自动映射。 */
+  model?: LayoutDeviceModel | null;
 }
 
 export interface LayoutPoint {
@@ -118,7 +131,7 @@ export interface LayoutOpening {
   updatedAt: string;
 }
 
-/** 程序化家具种类；2D 符号与 3D 体块共用这一份枚举。 */
+/** 程序化家具种类；2D 符号与 3D 体块共用这一份枚举。设备类模型同时用于设备落点。 */
 export type LayoutFurnitureKind =
   | "bed"
   | "sofa"
@@ -131,7 +144,8 @@ export type LayoutFurnitureKind =
   | "cabinet"
   | "fridge"
   | "tv"
-  | "plant";
+  | "plant"
+  | LayoutDeviceModel;
 
 export interface LayoutFurniture {
   id: string;

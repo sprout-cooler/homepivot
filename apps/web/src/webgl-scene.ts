@@ -10,17 +10,22 @@ import { floorKindForRoom } from "./plan-render";
 import { buildFurniture, type FurnitureMaterial, type FurniturePiece } from "./scene-furniture";
 import { makeBackgroundTexture, makeContactShadowTexture, makeFloorTexture } from "./scene-textures";
 import {
+  deviceModelSpec,
+  deviceMountHeightM,
+  isDeviceModelId,
+  resolveDeviceModel,
+  type DeviceMaterial as DeviceModelMaterial,
+  type DeviceModelSpec
+} from "./device-models";
+import {
   wallEndExtensions,
   wallPanelsFor,
   wallPointAt,
-  wallTopAt,
-  wallTopHeights,
   type SceneModel,
   type SceneOpening,
   type ScenePoint,
   type SceneWall,
-  type WallEndExtension,
-  type WallTop
+  type WallEndExtension
 } from "./scene-model";
 import { MAX_SHADOW_LIGHTS, deviceLightTarget, kelvinToRgb } from "./lighting";
 
@@ -48,8 +53,7 @@ const MIN_PITCH = 0.32;
 const GLASS_THICKNESS = 0.03;
 const FRAME_BAR = 0.07;
 
-const FURNITURE_COLORS: Record<"dark" | "light", Record<FurnitureMaterial, string>> = {
-  dark: {
+const FURNITURE_COLORS: Record<"dark" | "light", Record<FurnitureMaterial, string>> = {  dark: {
     wood: "#7c5c40",
     linen: "#ddd6c8",
     fabric: "#46565d",
@@ -68,6 +72,26 @@ const FURNITURE_COLORS: Record<"dark" | "light", Record<FurnitureMaterial, strin
     rug: "#bfb4a2",
     dark: "#5c4736",
     green: "#5c845f"
+  }
+};
+
+/** 设备模型的材质基色：亮暗主题各一套，发光部件由实体状态覆盖。 */
+const DEVICE_MATERIAL_COLORS: Record<"dark" | "light", Record<DeviceModelMaterial, { color: string; roughness: number; metalness: number }>> = {
+  dark: {
+    shell: { color: "#d7dbe0", roughness: 0.42, metalness: 0.05 },
+    shade: { color: "#f3e3c2", roughness: 0.55, metalness: 0.02 },
+    metal: { color: "#8f9aa6", roughness: 0.35, metalness: 0.7 },
+    glass: { color: "#9fd0ff", roughness: 0.18, metalness: 0.1 },
+    vent: { color: "#2b3342", roughness: 0.6, metalness: 0.08 },
+    accent: { color: "#1f2733", roughness: 0.4, metalness: 0.3 }
+  },
+  light: {
+    shell: { color: "#f2f3f4", roughness: 0.42, metalness: 0.05 },
+    shade: { color: "#ffe9c4", roughness: 0.55, metalness: 0.02 },
+    metal: { color: "#a9b2bb", roughness: 0.35, metalness: 0.7 },
+    glass: { color: "#5f8fbf", roughness: 0.18, metalness: 0.1 },
+    vent: { color: "#5c6470", roughness: 0.6, metalness: 0.08 },
+    accent: { color: "#3a414c", roughness: 0.4, metalness: 0.3 }
   }
 };
 
@@ -110,13 +134,17 @@ export interface WebGLSceneHandle {
 
 interface DeviceObject {
   entityId: string;
-  orb: THREE.Mesh;
+  /** 选中时整体缩放的根对象：通用节点是光球，模型是整组网格。 */
+  root: THREE.Object3D;
   halo: THREE.Sprite;
   hit: THREE.Mesh;
   label: THREE.Sprite;
   labelName: string;
   position: THREE.Vector3;
-  material: THREE.MeshStandardMaterial;
+  /** 随实体开关发光的材质（灯具灯罩、空调指示灯等）。 */
+  glowMaterials: THREE.MeshStandardMaterial[];
+  /** 选中时根对象的放大倍数。 */
+  selectScale: number;
 }
 
 interface LightEntry {
@@ -246,7 +274,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   const deviceGroup = new THREE.Group();
   const lightGroup = new THREE.Group();
   scene.add(shellGroup, shellWallGroup, furnitureGroup, deviceGroup, lightGroup);
-  // 墙身材质按颜色缓存：剖切高度变化时只重建几何，材质与着色器保持复用。
+  // 墙身材质按颜色缓存：重建墙体几何时材质与着色器保持复用。
   const materialCache = new Map<string, THREE.Material>();
   function cachedMaterial<T extends THREE.Material>(key: string, create: () => T): T {
     const existing = materialCache.get(key) as T | undefined;
@@ -279,9 +307,6 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   let azimuth = Math.PI / 4;
   let pitch = 0.95;
   let distance = 24;
-  /** 当前已应用的墙顶高度；剖切变化超过半像素才重建墙体几何。 */
-  let appliedTops = new Map<string, WallTop>();
-  let lastWallBuildAt = 0;
   const focus = new THREE.Vector3();
 
   let disposed = false;
@@ -369,22 +394,18 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     camera.updateMatrixWorld();
   }
 
-  function wallSideColor(wall: SceneWall, visibleHeight: number): string {
+  function wallSideColor(wall: SceneWall): string {
     const palette = model.palette;
-    if (wall.kind === "shared") {
-      return palette.wallInterior;
-    }
-    return visibleHeight < wall.height - 0.5 ? palette.wallCurb : palette.wallExterior;
+    return wall.kind === "shared" ? palette.wallInterior : palette.wallExterior;
   }
 
   /**
-   * 单块墙板的挤出体：顶面沿墙线斜切（两端高度不同），底面平整。
-   * 法线按面写死分组，顶面单独一组用墙帽材质，剖切斜口也有厚度。
+   * 单块墙板的挤出体：顶面水平，底面平整。
+   * 法线按面写死分组，顶面单独一组用墙帽材质。
    */
   function wallPanelGeometry(
     lengthM: number,
-    heightStartM: number,
-    heightEndM: number,
+    heightM: number,
     thicknessM: number
   ): THREE.BufferGeometry {
     const half = Math.max(0.005, thicknessM / 2);
@@ -398,10 +419,10 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     const b1 = [x1, 0, -half];
     const b2 = [x1, 0, half];
     const b3 = [x0, 0, half];
-    const t0 = [x0, heightStartM, -half];
-    const t1 = [x1, heightEndM, -half];
-    const t2 = [x1, heightEndM, half];
-    const t3 = [x0, heightStartM, half];
+    const t0 = [x0, heightM, -half];
+    const t1 = [x1, heightM, -half];
+    const t2 = [x1, heightM, half];
+    const t3 = [x0, heightM, half];
     // 两个侧面、底面与两个端面共用墙身材质。
     quad(b0, t0, t1, b1);
     quad(b2, t2, t3, b3);
@@ -420,16 +441,17 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   }
 
   /**
-   * 墙段挤出：墙厚取该墙自己的厚度（共享墙更薄），剖切后的墙体像被刀切开一样
-   * 有厚度；转角与 T 接按邻墙半厚外扩，收口处不留缺口也不长出墙耳。
+   * 墙段挤出：墙厚取该墙自己的厚度，墙高取真实墙高；转角与 T 接按邻墙半厚
+   * 外扩，收口处不留缺口也不长出墙耳。
    */
-  function addWall(wall: SceneWall, top: WallTop, extension: WallEndExtension): void {
+  function addWall(wall: SceneWall, extension: WallEndExtension): void {
     const thickness = wall.thickness * model.unitScale;
-    const panels = wallPanelsFor(wall, top);
+    const panels = wallPanelsFor(wall);
     const rotation = -Math.atan2(wall.b.y - wall.a.y, wall.b.x - wall.a.x);
-    const side = cachedMaterial(`wall-side:${wallSideColor(wall, Math.max(top.start, top.end))}`, () => (
+    const sideColor = wallSideColor(wall);
+    const side = cachedMaterial(`wall-side:${sideColor}`, () => (
       new THREE.MeshStandardMaterial({
-        color: wallSideColor(wall, Math.max(top.start, top.end)),
+        color: sideColor,
         roughness: 0.95,
         metalness: 0.02
       })
@@ -444,11 +466,10 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       const u0 = panel.u0 <= 0.5 ? panel.u0 - extension.start : panel.u0;
       const u1 = panel.u1 >= wall.length - 0.5 ? panel.u1 + extension.end : panel.u1;
       const length = Math.max(0.01, (u1 - u0) * model.unitScale);
-      const heightStart = Math.max(0.005, (panel.z1 - panel.z0) * model.unitScale);
-      const heightEnd = Math.max(0.005, ((panel.z1End ?? panel.z1) - panel.z0) * model.unitScale);
+      const height = Math.max(0.005, (panel.z1 - panel.z0) * model.unitScale);
       const center = wallPointAt(wall, (u0 + u1) / 2, 0);
       const world = toWorld(center.x, center.y);
-      const mesh = new THREE.Mesh(wallPanelGeometry(length, heightStart, heightEnd, thickness), materials);
+      const mesh = new THREE.Mesh(wallPanelGeometry(length, height, thickness), materials);
       mesh.position.set(world.x, panel.z0 * model.unitScale, world.z);
       mesh.rotation.y = rotation;
       mesh.castShadow = true;
@@ -548,16 +569,14 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     shellWallGroup.add(group);
   }
 
-  function addOpenings(wall: SceneWall, top: WallTop): void {
-    // 门洞只留墙上的缺口：剖切后门扇会挡住视线，参考实现也只在远侧保留门扇。
+  function addOpenings(wall: SceneWall): void {
     for (const opening of wall.openings) {
-      const localTop = wallTopAt(top, wall, (opening.u0 + opening.u1) / 2);
-      const head = Math.min(opening.head, localTop);
-      if (head - opening.sill < 0.5 || opening.sill >= localTop - 0.5) {
+      const head = Math.min(opening.head, wall.height);
+      if (head - opening.sill < 0.5 || opening.sill >= wall.height - 0.5) {
         continue;
       }
       if (opening.kind === "window") {
-        addWindow(wall, opening, localTop);
+        addWindow(wall, opening, wall.height);
       }
     }
   }
@@ -647,6 +666,16 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       addFurniture(piece, materials);
     }
     for (const item of model.furniture) {
+      // 家具库里的设备类模型按真实低多边形外形渲染，而不是挤成一个方块。
+      if (isDeviceModelId(item.kind)) {
+        const built = buildDeviceModelGroup(
+          deviceModelSpec(item.kind),
+          toWorld(item.x, item.y),
+          (item.rotationDeg * Math.PI) / 180
+        );
+        furnitureGroup.add(built.group);
+        continue;
+      }
       addFurniture({
         key: item.id,
         roomId: item.roomId ?? "",
@@ -664,21 +693,17 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
   }
 
   function buildWallShell(): void {
-    // 只重建墙体（几何随剖切高度变化），地面与家具保持不动。
     shellWallGroup.traverse((child) => {
       if (child instanceof THREE.Mesh) {
         child.geometry.dispose();
       }
     });
     shellWallGroup.clear();
-    const tops = wallTopHeights(model.walls, model.cutaway, model.bounds);
     const extensions = wallEndExtensions(model.walls);
     for (const wall of model.walls) {
-      const top = tops.get(wall.id) ?? { start: wall.height, end: wall.height };
-      addWall(wall, top, extensions.get(wall.id) ?? { start: 0, end: 0 });
-      addOpenings(wall, top);
+      addWall(wall, extensions.get(wall.id) ?? { start: 0, end: 0 });
+      addOpenings(wall);
     }
-    appliedTops = tops;
     renderer.shadowMap.needsUpdate = true;
   }
 
@@ -689,9 +714,81 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     for (const [index, room] of model.rooms.entries()) {
       addFloor(room.outline, index, floorKindForRoom(room.name));
     }
-    appliedTops = new Map();
     buildWallShell();
     buildFurnitureGroup();
+  }
+
+  /** 设备模型材质：同一模型内按「材质 + 是否发光」复用。 */
+  function deviceMaterial(
+    kind: DeviceModelMaterial,
+    glow: boolean,
+    cache: Map<string, THREE.MeshStandardMaterial>
+  ): THREE.MeshStandardMaterial {
+    const key = `${kind}:${glow ? 1 : 0}`;
+    const existing = cache.get(key);
+    if (existing) {
+      return existing;
+    }
+    const base = DEVICE_MATERIAL_COLORS[model.theme][kind];
+    const material = new THREE.MeshStandardMaterial({
+      color: base.color,
+      emissive: base.color,
+      emissiveIntensity: glow ? 0.14 : 0,
+      roughness: base.roughness,
+      metalness: base.metalness,
+      userData: { baseColor: base.color, baseEmissive: glow ? 0.14 : 0 }
+    });
+    cache.set(key, material);
+    return material;
+  }
+
+  /** 按设备模型目录拼出低多边形网格组；发光部件单独登记，供实体开关联动。 */
+  function buildDeviceModelGroup(
+    spec: DeviceModelSpec,
+    world: { x: number; z: number },
+    rotationY = 0
+  ): {
+    group: THREE.Group;
+    glowMaterials: THREE.MeshStandardMaterial[];
+    anchorY: number;
+  } {
+    const anchorY = deviceMountHeightM(spec, model.wallHeight * model.unitScale);
+    const group = new THREE.Group();
+    group.position.set(world.x, anchorY, world.z);
+    group.rotation.y = rotationY;
+    const cache = new Map<string, THREE.MeshStandardMaterial>();
+    const glowMaterials: THREE.MeshStandardMaterial[] = [];
+    for (const primitive of spec.primitives) {
+      const material = deviceMaterial(primitive.material, primitive.glow === true, cache);
+      if (primitive.glow && !glowMaterials.includes(material)) {
+        glowMaterials.push(material);
+      }
+      let geometry: THREE.BufferGeometry;
+      if (primitive.shape === "box") {
+        const round = Math.min(
+          primitive.round ?? 0,
+          Math.min(primitive.width, primitive.height, primitive.depth) / 2
+        );
+        geometry = round > 0.002
+          ? new RoundedBoxGeometry(primitive.width, primitive.height, primitive.depth, 2, round)
+          : new THREE.BoxGeometry(primitive.width, primitive.height, primitive.depth);
+      } else if (primitive.shape === "cylinder") {
+        geometry = new THREE.CylinderGeometry(
+          primitive.radiusTop,
+          primitive.radiusBottom,
+          primitive.height,
+          primitive.segments ?? 20
+        );
+      } else {
+        geometry = new THREE.SphereGeometry(primitive.radius, 16, 12);
+      }
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.position.set(primitive.x, primitive.y, primitive.z);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+    return { group, glowMaterials, anchorY };
   }
 
   function buildDevices(): void {
@@ -705,23 +802,54 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
 
     const orbRadius = Math.max(0.11, model.wallThickness * model.unitScale * 1.3);
     const lightDistance = Math.max(4, model.wallHeight * model.unitScale * 2.6);
+
     for (const device of model.devices) {
       const world = toWorld(device.x, device.y);
       const entity = entityMap.get(device.entityId);
       const name = entity?.name ?? device.entityId;
-      const stemHeight = Math.max(0.2, device.height * model.unitScale);
 
-      const material = new THREE.MeshStandardMaterial({
-        color: model.palette.device,
-        emissive: model.palette.device,
-        emissiveIntensity: 0.18,
-        roughness: 0.3,
-        metalness: 0.2
-      });
-      const orb = new THREE.Mesh(new THREE.SphereGeometry(orbRadius, 24, 16), material);
-      orb.position.set(world.x, stemHeight, world.z);
-      orb.castShadow = false;
-      deviceGroup.add(orb);
+      const modelId = resolveDeviceModel(entity?.domain, device.model);
+      const spec = modelId ? deviceModelSpec(modelId) : null;
+      let root: THREE.Object3D;
+      let glowMaterials: THREE.MeshStandardMaterial[];
+      let center: THREE.Vector3;
+      let haloScale: number;
+      let hitRadius: number;
+      let labelOffset: number;
+      let selectScale: number;
+
+      if (spec) {
+        const built = buildDeviceModelGroup(spec, world);
+        root = built.group;
+        glowMaterials = built.glowMaterials;
+        center = new THREE.Vector3(world.x, built.anchorY + spec.halo.y, world.z);
+        haloScale = spec.halo.scale;
+        hitRadius = spec.hitRadiusM;
+        labelOffset = spec.hitRadiusM + 0.2;
+        selectScale = 1.06;
+        deviceGroup.add(root);
+      } else {
+        const stemHeight = Math.max(0.2, device.height * model.unitScale);
+        const material = new THREE.MeshStandardMaterial({
+          color: model.palette.device,
+          emissive: model.palette.device,
+          emissiveIntensity: 0.18,
+          roughness: 0.3,
+          metalness: 0.2,
+          userData: { baseColor: model.palette.device, baseEmissive: 0.16 }
+        });
+        const orb = new THREE.Mesh(new THREE.SphereGeometry(orbRadius, 24, 16), material);
+        orb.position.set(world.x, stemHeight, world.z);
+        orb.castShadow = false;
+        deviceGroup.add(orb);
+        root = orb;
+        glowMaterials = [material];
+        center = new THREE.Vector3(world.x, stemHeight, world.z);
+        haloScale = orbRadius * 6;
+        hitRadius = Math.max(0.35, orbRadius * 2.6);
+        labelOffset = orbRadius * 2.4;
+        selectScale = 1.4;
+      }
 
       const halo = new THREE.Sprite(new THREE.SpriteMaterial({
         map: haloTexture,
@@ -730,16 +858,16 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         depthWrite: false,
         blending: THREE.AdditiveBlending
       }));
-      halo.position.copy(orb.position);
-      halo.scale.setScalar(orbRadius * 6);
+      halo.position.copy(center);
+      halo.scale.setScalar(haloScale);
       halo.renderOrder = 9;
       deviceGroup.add(halo);
 
       const hit = new THREE.Mesh(
-        new THREE.SphereGeometry(Math.max(0.35, orbRadius * 2.6), 10, 8),
+        new THREE.SphereGeometry(hitRadius, 10, 8),
         new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
       );
-      hit.position.copy(orb.position);
+      hit.position.copy(center);
       hit.userData.entityId = device.entityId;
       deviceGroup.add(hit);
       hitMeshes.push(hit);
@@ -750,26 +878,26 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         depthWrite: false,
         depthTest: false
       }));
-      label.position.set(world.x, stemHeight + orbRadius * 2.4, world.z);
+      label.position.set(world.x, center.y + labelOffset, world.z);
       label.scale.set(1.0, 0.25, 1);
       label.renderOrder = 10;
       label.visible = false;
       deviceGroup.add(label);
 
-      const solid = new THREE.Vector3(world.x, stemHeight, world.z);
       deviceObjects.set(device.entityId, {
         entityId: device.entityId,
-        orb,
+        root,
         halo,
         hit,
         label,
         labelName: name,
-        position: solid,
-        material
+        position: center,
+        glowMaterials,
+        selectScale
       });
 
       const light = new THREE.PointLight(0xffd9a8, 0, lightDistance, 2);
-      light.position.copy(solid);
+      light.position.copy(center);
       light.castShadow = false;
       light.shadow.mapSize.set(512, 512);
       light.shadow.bias = -0.0015;
@@ -779,7 +907,7 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
         light,
         targetIntensity: 0,
         targetColor: new THREE.Color(0xffd9a8),
-        world: solid.clone()
+        world: center.clone()
       });
     }
     applySelection();
@@ -812,15 +940,25 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
           ? 1.6 + 13 * Math.pow(target.intensity, 1.5)
           : 0.6 + 2.2 * target.intensity;
         active.push(entry);
-        object.material.color.setRGB(rgb.r, rgb.g, rgb.b);
-        object.material.emissive.setRGB(rgb.r, rgb.g, rgb.b);
-        object.material.emissiveIntensity = 0.8 + 1.7 * Math.pow(target.intensity, 0.7);
+        for (const material of object.glowMaterials) {
+          material.color.setRGB(rgb.r, rgb.g, rgb.b);
+          material.emissive.setRGB(rgb.r, rgb.g, rgb.b);
+          material.emissiveIntensity = 0.8 + 1.7 * Math.pow(target.intensity, 0.7);
+        }
         (object.halo.material as THREE.SpriteMaterial).color.setRGB(rgb.r, rgb.g, rgb.b);
       } else {
         entry.targetIntensity = 0;
-        object.material.color.set(model.palette.device);
-        object.material.emissive.set(model.palette.device);
-        object.material.emissiveIntensity = 0.16;
+        for (const material of object.glowMaterials) {
+          const baseColor = typeof material.userData.baseColor === "string"
+            ? material.userData.baseColor
+            : model.palette.device;
+          const baseEmissive = typeof material.userData.baseEmissive === "number"
+            ? material.userData.baseEmissive
+            : 0.16;
+          material.color.set(baseColor);
+          material.emissive.set(baseColor);
+          material.emissiveIntensity = baseEmissive;
+        }
       }
     }
     // 阴影只给最亮的若干盏，其余光源仅发光，控制移动端阴影贴图开销。
@@ -844,12 +982,14 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     for (const [entityId, object] of deviceObjects) {
       const selected = entityId === selectedId;
       const focused = selected || entityId === hoverId;
-      object.orb.scale.setScalar(selected ? 1.4 : 1);
+      object.root.scale.setScalar(selected ? object.selectScale : 1);
       object.hit.scale.setScalar(selected ? 1.2 : 1);
       object.label.visible = focused;
       // 选中只放大与显示名称，灯本身的色温发光交给 applyEntities 决定。
       if (selected && entityMap.has(entityId)) {
-        object.material.emissiveIntensity = Math.max(object.material.emissiveIntensity, 1.2);
+        for (const material of object.glowMaterials) {
+          material.emissiveIntensity = Math.max(material.emissiveIntensity, 1.2);
+        }
       }
     }
   }
@@ -1105,36 +1245,6 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
     frameHandle = window.requestAnimationFrame(animate);
     const dt = lastFrame === 0 ? 0.016 : Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
-    // 剖切方向跟随当前方位角：墙顶高度是节点位置的连续函数，方位角每变一点
-    // 高度就跟着斜切一点；只有高度变化超过半像素才重建墙体几何，避免每帧重建。
-    // 剖切关闭时墙高恒等于真实墙高，不需要按方位角重算。
-    const cameraDir = { x: Math.sin(azimuth), y: Math.cos(azimuth) };
-    if (model.cutaway.enabled && now - lastWallBuildAt > 24) {
-      const next = wallTopHeights(
-        model.walls,
-        { ...model.cutaway, cameraDir },
-        model.bounds
-      );
-      let changed = appliedTops.size !== next.size;
-      if (!changed) {
-        for (const [id, top] of next) {
-          const applied = appliedTops.get(id);
-          if (
-            !applied
-            || Math.abs(applied.start - top.start) > 0.5
-            || Math.abs(applied.end - top.end) > 0.5
-          ) {
-            changed = true;
-            break;
-          }
-        }
-      }
-      if (changed) {
-        lastWallBuildAt = now;
-        model = { ...model, cutaway: { ...model.cutaway, cameraDir } };
-        buildWallShell();
-      }
-    }
     applyCamera();
     easeLights(dt);
     updateAnchor(now);
@@ -1173,7 +1283,6 @@ export function createWebGLScene(options: WebGLSceneOptions): WebGLSceneHandle {
       entityMap = new Map(entities.map((entity) => [entity.id, entity]));
       const spanChanged = Math.abs(houseSpan() - previousSpan) > previousSpan * 0.12;
       frameModel(spanChanged);
-      appliedTops = new Map();
       buildShell();
       buildDevices();
       applyTheme();

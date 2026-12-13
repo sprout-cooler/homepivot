@@ -21,7 +21,7 @@ export interface FurnitureCatalogEntry {
   /** 3D 体块高度（米）。 */
   heightM: number;
   color: string;
-  group: "休息" | "起居" | "餐厨" | "收纳" | "影音" | "点缀";
+  group: "休息" | "起居" | "餐厨" | "收纳" | "影音" | "点缀" | "设备";
 }
 
 export const FURNITURE_CATALOG: readonly FurnitureCatalogEntry[] = [
@@ -36,7 +36,15 @@ export const FURNITURE_CATALOG: readonly FurnitureCatalogEntry[] = [
   { kind: "wardrobe", label: "衣柜", widthM: 1.8, depthM: 0.6, heightM: 2, color: "#6a5544", group: "收纳" },
   { kind: "cabinet", label: "边柜", widthM: 1, depthM: 0.45, heightM: 0.9, color: "#7d5f42", group: "收纳" },
   { kind: "fridge", label: "冰箱", widthM: 0.7, depthM: 0.7, heightM: 1.8, color: "#cdd6dc", group: "餐厨" },
-  { kind: "plant", label: "绿植", widthM: 0.5, depthM: 0.5, heightM: 1.1, color: "#4f7a55", group: "点缀" }
+  { kind: "plant", label: "绿植", widthM: 0.5, depthM: 0.5, heightM: 1.1, color: "#4f7a55", group: "点缀" },
+  { kind: "ceiling-light", label: "吸顶灯", widthM: 0.5, depthM: 0.5, heightM: 0.12, color: "#e6dfd0", group: "设备" },
+  { kind: "pendant-light", label: "吊灯", widthM: 0.45, depthM: 0.45, heightM: 0.65, color: "#d8c7a8", group: "设备" },
+  { kind: "floor-lamp", label: "落地灯", widthM: 0.4, depthM: 0.4, heightM: 1.6, color: "#d5c9b5", group: "设备" },
+  { kind: "table-lamp", label: "台灯", widthM: 0.25, depthM: 0.25, heightM: 0.5, color: "#d9cdb8", group: "设备" },
+  { kind: "wall-ac", label: "壁挂空调", widthM: 0.9, depthM: 0.22, heightM: 0.3, color: "#e8eaec", group: "设备" },
+  { kind: "floor-ac", label: "柜式空调", widthM: 0.5, depthM: 0.4, heightM: 1.8, color: "#dfe4e8", group: "设备" },
+  { kind: "smart-speaker", label: "智能音箱", widthM: 0.16, depthM: 0.16, heightM: 0.24, color: "#7c8a94", group: "设备" },
+  { kind: "soundbar", label: "回音壁", widthM: 1, depthM: 0.12, heightM: 0.1, color: "#4a5058", group: "设备" }
 ];
 
 const CATALOG_BY_KIND = new Map(FURNITURE_CATALOG.map((entry) => [entry.kind, entry]));
@@ -213,6 +221,75 @@ export function furnitureGlyph(kind: LayoutFurnitureKind, width: number, depth: 
         { type: "line", x1: 0, y1: 0, x2: -w * 0.22, y2: -d * 0.2, className: soft },
         { type: "line", x1: 0, y1: 0, x2: w * 0.2, y2: -d * 0.24, className: soft },
         { type: "line", x1: 0, y1: 0, x2: 0, y2: d * 0.26, className: soft }
+      ];
+    }
+    case "ceiling-light": {
+      const r = Math.min(w, d) * 0.34;
+      return [
+        { type: "circle", cx: 0, cy: 0, r, className: strong },
+        { type: "circle", cx: 0, cy: 0, r: r * 0.46, className: soft }
+      ];
+    }
+    case "pendant-light": {
+      const r = Math.min(w, d) * 0.28;
+      return [
+        { type: "circle", cx: 0, cy: 0, r, className: strong },
+        { type: "line", x1: 0, y1: -r, x2: 0, y2: -d * 0.46, className: soft },
+        { type: "line", x1: -r * 0.5, y1: r * 0.86, x2: r * 0.5, y2: r * 0.86, className: soft }
+      ];
+    }
+    case "floor-lamp": {
+      const r = Math.min(w, d) * 0.3;
+      return [
+        { type: "circle", cx: 0, cy: 0, r, className: strong },
+        { type: "circle", cx: 0, cy: 0, r: r * 0.4, className: soft }
+      ];
+    }
+    case "table-lamp": {
+      const r = Math.min(w, d) * 0.3;
+      return [
+        { type: "circle", cx: 0, cy: 0, r, className: strong },
+        { type: "line", x1: -r * 0.6, y1: -r * 0.6, x2: r * 0.6, y2: r * 0.6, className: soft }
+      ];
+    }
+    case "wall-ac":
+    case "floor-ac": {
+      const ventY = kind === "wall-ac" ? d * 0.18 : d * 0.12;
+      return [
+        {
+          type: "rect",
+          x: -halfW + w * 0.08,
+          y: -halfD + d * 0.1,
+          width: w * 0.84,
+          height: d * 0.8,
+          rx: 2,
+          className: soft
+        },
+        { type: "line", x1: -halfW + w * 0.16, y1: ventY, x2: halfW - w * 0.16, y2: ventY, className: strong },
+        { type: "line", x1: -halfW + w * 0.16, y1: ventY + d * 0.12, x2: halfW - w * 0.16, y2: ventY + d * 0.12, className: soft }
+      ];
+    }
+    case "smart-speaker": {
+      const r = Math.min(w, d) * 0.34;
+      return [
+        { type: "circle", cx: 0, cy: 0, r, className: strong },
+        { type: "circle", cx: 0, cy: 0, r: r * 0.55, className: soft },
+        { type: "line", x1: 0, y1: -r, x2: 0, y2: -r * 0.4, className: soft }
+      ];
+    }
+    case "soundbar": {
+      return [
+        {
+          type: "rect",
+          x: -halfW + w * 0.04,
+          y: -halfD + d * 0.12,
+          width: w * 0.92,
+          height: d * 0.76,
+          rx: 3,
+          className: soft
+        },
+        { type: "circle", cx: -w * 0.28, cy: 0, r: Math.min(d * 0.26, w * 0.06), className: strong },
+        { type: "circle", cx: w * 0.28, cy: 0, r: Math.min(d * 0.26, w * 0.06), className: strong }
       ];
     }
     default:

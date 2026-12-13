@@ -31,6 +31,7 @@ import {
   unionRoomsToPolygon,
   type Entity,
   type LayoutCalibration,
+  type LayoutDevice,
   type LayoutFurniture,
   type LayoutFurnitureKind,
   type LayoutOpening,
@@ -76,6 +77,12 @@ import {
   furniturePixels
 } from "../furniture-catalog";
 import {
+  DEVICE_MODEL_SPECS,
+  deviceModelForDomain,
+  deviceModelSpec,
+  isDeviceModelId
+} from "../device-models";
+import {
   collectSnapCandidates,
   dragReadout,
   snapPoint,
@@ -109,7 +116,7 @@ import {
   type DraftCheck
 } from "../room-draw";
 
-interface DevicePoint { entityId: string; x: number; y: number }
+interface DevicePoint { entityId: string; x: number; y: number; model?: LayoutDevice["model"] }
 interface Layout {
   id: string;
   name: string;
@@ -975,7 +982,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
     setMessage(`已移除「${name}」的设备落点，保存布局后生效`);
   }
 
-  function updateDevice(entityId: string, patch: Partial<{ x: number; y: number }>): void {
+  function updateDevice(entityId: string, patch: Partial<{ x: number; y: number; model: LayoutDevice["model"] }>): void {
     setLayout((prev) => prev
       ? {
         ...prev,
@@ -1886,6 +1893,10 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
   const selectedOpening = (layout.openings ?? []).find((opening) => opening.id === selectedOpeningId) ?? null;
   const selectedFurniture = (layout.furniture ?? []).find((item) => item.id === selectedFurnitureId) ?? null;
   const selectedDevice = layout.devices.find((device) => device.entityId === selected) ?? null;
+  const selectedDeviceEntity = selectedDevice
+    ? entities.find((entity) => entity.id === selectedDevice.entityId) ?? null
+    : null;
+  const selectedDeviceAutoModel = deviceModelForDomain(selectedDeviceEntity?.domain);
   const dimensions = showDimensions ? wallDimensionChain(planWalls, mpp) : [];
   const history = historyRef.current;
   const roomUnitFactor = mpp ?? 1;
@@ -2305,7 +2316,7 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
           {viewMode === "2d" && layout.calibration && <span><i className="legend-dot calibration" aria-hidden="true" />比例标定</span>}
           <span className="muted">
             {viewMode === "3d"
-              ? "WebGL 预览支持拖动旋转、滚轮或双指缩放，墙体默认按真实墙高墙厚完整渲染、门窗真实开洞，需要看室内时可在 3D 工具栏打开「剖切视图」（可选视图，只削矮近侧外墙）；设备光源随状态变化，单击设备开关，双击或长按（450ms）打开面板；没有 WebGL 或低端设备会自动回退到 SVG 轴测视图，交互完全一致"
+              ? "WebGL 预览支持拖动旋转、滚轮或双指缩放，墙体按真实墙高墙厚完整渲染、门窗真实开洞，旋转时墙体几何不变；设备按类型渲染为灯具、空调、音箱等模型并随状态发光，单击设备开关，双击或长按（450ms）打开面板；没有 WebGL 或低端设备会自动回退到 SVG 轴测视图，交互完全一致"
               : layout.image && isAdmin
                 ? "拖动底图对齐（点「锁定底图」后可在空白处拖框选点）；拖动房间改位置，矩形选中后拖四角改尺寸；自由形状选中后拖顶点、点「加点」再点墙边线插入顶点；按住 Ctrl / Shift 可多选并合并"
                 : isAdmin
@@ -2907,26 +2918,37 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
               <span className="panel-group-label">家具库</span>
               <span className="muted small">拖入平面图 / 点击添加</span>
             </header>
-            <div className="furniture-grid">
-              {FURNITURE_CATALOG.map((entry) => (
-                <button
-                  key={entry.kind}
-                  type="button"
-                  className="furniture-card"
-                  draggable
-                  onDragStart={(event) => {
-                    event.dataTransfer.setData("application/x-homepivot-furniture", entry.kind);
-                    event.dataTransfer.effectAllowed = "copy";
-                  }}
-                  onClick={() => addFurnitureAtCenter(entry.kind)}
-                  title={`${entry.label} · 默认 ${entry.widthM}×${entry.depthM} 米，拖入平面图或点击添加到中心`}
-                >
-                  <span className="furniture-swatch" style={{ background: entry.color }} aria-hidden="true" />
-                  <span className="furniture-card-label">{entry.label}</span>
-                  <span className="furniture-card-size">{entry.widthM}×{entry.depthM} m</span>
-                </button>
-              ))}
-            </div>
+            {(["休息", "起居", "餐厨", "收纳", "影音", "点缀", "设备"] as const).map((group) => {
+              const entries = FURNITURE_CATALOG.filter((entry) => entry.group === group);
+              if (entries.length === 0) {
+                return null;
+              }
+              return (
+                <div key={group} className="furniture-group">
+                  <span className="panel-group-label">{group}</span>
+                  <div className="furniture-grid">
+                    {entries.map((entry) => (
+                      <button
+                        key={entry.kind}
+                        type="button"
+                        className="furniture-card"
+                        draggable
+                        onDragStart={(event) => {
+                          event.dataTransfer.setData("application/x-homepivot-furniture", entry.kind);
+                          event.dataTransfer.effectAllowed = "copy";
+                        }}
+                        onClick={() => addFurnitureAtCenter(entry.kind)}
+                        title={`${entry.label} · 默认 ${entry.widthM}×${entry.depthM} 米，拖入平面图或点击添加到中心`}
+                      >
+                        <span className="furniture-swatch" style={{ background: entry.color }} aria-hidden="true" />
+                        <span className="furniture-card-label">{entry.label}</span>
+                        <span className="furniture-card-size">{entry.widthM}×{entry.depthM} m</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
           </section>
         )}
         <section className="plan-inspector" aria-label="属性检查器">
@@ -3252,8 +3274,33 @@ export function LayoutPage({ isAdmin }: { isAdmin: boolean }) {
                     })}
                   />
                 </label>
+                <label className="inspector-field wide">
+                  <span>3D 模型</span>
+                  <select
+                    value={selectedDevice.model ?? ""}
+                    disabled={!isAdmin}
+                    onFocus={recordHistory}
+                    onChange={(event) => updateDevice(selectedDevice.entityId, {
+                      model: isDeviceModelId(event.target.value) ? event.target.value : null
+                    })}
+                  >
+                    <option value="">
+                      {selectedDeviceAutoModel
+                        ? `自动 · ${deviceModelSpec(selectedDeviceAutoModel).label}`
+                        : "自动 · 通用节点"}
+                    </option>
+                    {DEVICE_MODEL_SPECS.map((spec) => (
+                      <option key={spec.id} value={spec.id}>{spec.label}</option>
+                    ))}
+                  </select>
+                </label>
               </div>
-              <p className="inspector-meta">{selectedDevice.entityId}</p>
+              <p className="inspector-meta">
+                {selectedDevice.entityId}
+                {selectedDeviceAutoModel
+                  ? ` · 按实体类型默认 ${deviceModelSpec(selectedDeviceAutoModel).label}`
+                  : " · 按实体类型默认通用节点"}
+              </p>
               {isAdmin && (
                 <div className="inspector-actions">
                   <button type="button" className="btn ghost small danger" onClick={() => removeDevice(selectedDevice.entityId)}>

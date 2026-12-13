@@ -11,17 +11,25 @@ import {
 } from "../src/furniture-catalog";
 
 describe("程序化家具目录", () => {
-  it("至少 12 种家具，种类唯一且尺寸有效", () => {
-    expect(FURNITURE_CATALOG.length).toBeGreaterThanOrEqual(12);
+  it("至少 20 种家具，种类唯一且尺寸有效", () => {
+    expect(FURNITURE_CATALOG.length).toBeGreaterThanOrEqual(20);
     const kinds = new Set(FURNITURE_CATALOG.map((entry) => entry.kind));
     expect(kinds.size).toBe(FURNITURE_CATALOG.length);
     for (const entry of FURNITURE_CATALOG) {
-      expect(entry.widthM).toBeGreaterThan(0.2);
-      expect(entry.depthM).toBeGreaterThan(0.2);
-      expect(entry.heightM).toBeGreaterThan(0.2);
+      expect(entry.widthM).toBeGreaterThan(0.1);
+      expect(entry.depthM).toBeGreaterThan(0.1);
+      expect(entry.heightM).toBeGreaterThan(0.05);
       expect(entry.label.length).toBeGreaterThan(0);
       expect(entry.color).toMatch(/^#[0-9a-fA-F]{6}$/);
     }
+  });
+
+  it("家具库包含「设备」分类，8 个设备类模型都有默认尺寸", () => {
+    const devices = FURNITURE_CATALOG.filter((entry) => entry.group === "设备");
+    expect(devices).toHaveLength(8);
+    expect(devices.map((entry) => entry.label)).toEqual(
+      expect.arrayContaining(["吸顶灯", "吊灯", "落地灯", "台灯", "壁挂空调", "柜式空调", "智能音箱", "回音壁"])
+    );
   });
 
   it("米制尺寸按标定换算为画布像素，未标定时回退名义比例", () => {

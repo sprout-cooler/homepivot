@@ -3,16 +3,12 @@ import {
   wallEndExtensions,
   wallPanelsFor,
   wallPointAt,
-  wallTopAt,
-  wallTopHeights,
   type SceneDeviceInput,
-  type SceneOpening,
   type SceneLayoutInput,
+  type SceneOpening,
   type ScenePanel,
-  type ScenePoint,
   type SceneWall,
-  type WallEndExtension,
-  type WallTop
+  type WallEndExtension
 } from "./scene-model";
 import type { LayoutRoomOverlap } from "../../../packages/shared/src/index";
 
@@ -130,9 +126,7 @@ function wallFaces(
     const u0 = panel.u0 <= 0.5 ? panel.u0 - extension.start : panel.u0;
     const u1 = panel.u1 >= wall.length - 0.5 ? panel.u1 + extension.end : panel.u1;
     const z0 = panel.z0;
-    // 顶面沿墙线斜切：两端各取墙板自己的 z1 / z1End。
     const z1 = panel.z1;
-    const z1End = panel.z1End ?? z1;
     const corners = [
       wallPointAt(wall, u0, -half),
       wallPointAt(wall, u1, -half),
@@ -140,13 +134,7 @@ function wallFaces(
       wallPointAt(wall, u0, half)
     ];
     const bottom = corners.map((corner) => ({ ...corner, z: z0 } as ScenePointZ));
-    // 收口段沿用墙板端部高度（与斜切顶面在端点处等高），不会多出墙耳。
-    const topCorners = [
-      { ...corners[0], z: z1 },
-      { ...corners[1], z: z1End },
-      { ...corners[2], z: z1End },
-      { ...corners[3], z: z1 }
-    ] as ScenePointZ[];
+    const topCorners = corners.map((corner) => ({ ...corner, z: z1 } as ScenePointZ));
     const depth = planDepth(corners);
     const shared = wall.kind === "shared" ? " room-3d-wall-shared" : "";
     const sideA = wallClassName(-wall.normal.x, -wall.normal.y);
@@ -165,7 +153,7 @@ function wallFaces(
       className: `room-3d-wall ${sideB}${shared}`,
       depth: depth + 0.001
     });
-    // 剖切后的墙顶始终补一个盖面，斜切处也有厚度。
+    // 墙顶补一个盖面，墙体看起来是实心的。
     faces.push({
       id: `${base}-top`,
       points: quadrilateral(topCorners[0], topCorners[1], topCorners[2], topCorners[3]),
@@ -184,9 +172,9 @@ function wallFaces(
   return faces;
 }
 
-function openingFaces(opening: SceneOpening, wall: SceneWall, top: WallTop): Plan3DFace[] {
-  const sill = Math.min(opening.sill, Math.max(top.start, top.end));
-  const head = Math.min(opening.head, wallTopAt(top, wall, (opening.u0 + opening.u1) / 2));
+function openingFaces(opening: SceneOpening, wall: SceneWall): Plan3DFace[] {
+  const sill = Math.min(opening.sill, wall.height);
+  const head = Math.min(opening.head, wall.height);
   if (head - sill < 0.5) {
     return [];
   }
@@ -342,15 +330,8 @@ export function layoutDeviceLabels(
   return result;
 }
 
-export interface Plan3DOptions {
-  /** 剖切判断使用的相机方向；缺省为固定轴测方向。 */
-  cameraDir?: ScenePoint;
-  /** 是否启用动态剖切；默认关闭，墙按真实墙高完整渲染。 */
-  cutaway?: boolean;
-}
-
-export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = {}): Plan3DScene {
-  const model = buildSceneModel(layout, { cameraDir: options.cameraDir, cutaway: options.cutaway });
+export function buildPlan3D(layout: Plan3DLayoutInput): Plan3DScene {
+  const model = buildSceneModel(layout);
   const width = model.width;
   const height = model.height;
   const shortSide = Math.min(width, height);
@@ -368,7 +349,7 @@ export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = 
     for (const point of floor) {
       trackPoint(bounds, point);
     }
-    // 观察包围盒仍按完整墙高计算，剖切只影响墙体本身，避免相机取景跳动。
+    // 观察包围盒按完整墙高计算，避免相机取景随墙高变化跳动。
     for (const corner of room.outline) {
       trackPoint(bounds, projectPoint(corner.x, corner.y, model.wallHeight));
     }
@@ -386,16 +367,14 @@ export function buildPlan3D(layout: Plan3DLayoutInput, options: Plan3DOptions = 
     };
   });
 
-  const tops = wallTopHeights(model.walls, model.cutaway, model.bounds);
   const extensions = wallEndExtensions(model.walls);
   for (const wall of model.walls) {
-    const top = tops.get(wall.id) ?? { start: wall.height, end: wall.height };
-    const panels = wallPanelsFor(wall, top);
+    const panels = wallPanelsFor(wall);
     for (const face of wallFaces(wall, panels, extensions.get(wall.id) ?? { start: 0, end: 0 })) {
       faces.push(face);
     }
     for (const opening of wall.openings) {
-      for (const face of openingFaces(opening, wall, top)) {
+      for (const face of openingFaces(opening, wall)) {
         faces.push(face);
       }
     }
