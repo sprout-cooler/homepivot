@@ -2515,6 +2515,13 @@ code {
   gap: 14px;
 }
 
+/* 保存并测试连接固定在自检面板底部，与自检结果/按钮之间用细分隔线区分。 */
+.self-check-save {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
 .account-select {
   width: auto;
   min-width: 104px;

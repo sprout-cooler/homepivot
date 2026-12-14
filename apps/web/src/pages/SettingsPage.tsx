@@ -769,6 +769,15 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
           ) : (
             <p className="muted small">正在读取自检信息…</p>
           )}
+          <div className="form-actions self-check-save">
+            <button className="btn" onClick={() => void save()} disabled={!settings}>
+              <Icon name="save" size={15} />
+              保存并测试连接
+            </button>
+            {message && (
+              <span className={message.includes("已保存") ? "notice-inline ok" : "notice-inline error"}>{message}</span>
+            )}
+          </div>
         </section>
       )}
 
@@ -996,15 +1005,17 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
         </section>
       )}
 
-      <div className="form-actions">
-        <button className="btn" onClick={() => void save()} disabled={!settings}>
-          <Icon name="save" size={15} />
-          保存并测试连接
-        </button>
-        {message && (
-          <span className={message.includes("已保存") ? "notice-inline ok" : "notice-inline error"}>{message}</span>
-        )}
-      </div>
+      {!isAdmin && (
+        <div className="form-actions">
+          <button className="btn" onClick={() => void save()} disabled={!settings}>
+            <Icon name="save" size={15} />
+            保存并测试连接
+          </button>
+          {message && (
+            <span className={message.includes("已保存") ? "notice-inline ok" : "notice-inline error"}>{message}</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
