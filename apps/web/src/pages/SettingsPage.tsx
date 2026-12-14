@@ -15,9 +15,11 @@ interface HaStatus {
   configured: boolean;
   url: string | null;
   haVersion: string | null;
+  haVersionReason: string | null;
   entityCount: number;
   areaCount: number;
   lastSyncAt: string | null;
+  probedAt: string | null;
   registryAvailable: boolean;
   registryReason: string | null;
   socket: {
@@ -680,7 +682,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
               <dl className="self-check-grid">
                 <div>
                   <dt>HA 版本</dt>
-                  <dd>{haStatus.haVersion ?? "未读取"}</dd>
+                  <dd>{haStatus.haVersion ?? (haStatus.probedAt ? "读取失败" : "尚未检测")}</dd>
                 </div>
                 <div>
                   <dt>实体 / 区域</dt>
@@ -700,7 +702,7 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
                 </div>
                 <div>
                   <dt>区域注册表</dt>
-                  <dd>{haStatus.registryAvailable ? "已读取" : "不可用"}</dd>
+                  <dd>{haStatus.registryAvailable ? "已读取" : haStatus.probedAt ? "读取失败" : "尚未检测"}</dd>
                 </div>
                 <div>
                   <dt>运行版本</dt>
@@ -714,8 +716,14 @@ export function SettingsPage({ isAdmin = true }: { isAdmin?: boolean }) {
                 </p>
                 {!haStatus.registryAvailable && (
                   <p className="muted small">
-                    区域注册表不可用：{haStatus.registryReason ?? "未知原因"}。实体同步仍会成功，区域显示为空。
+                    区域注册表：{haStatus.registryReason ?? "尚未执行同步或自检"}。
+                    {haStatus.probedAt
+                      ? "实体同步仍会成功，区域显示为空；请使用管理员长期令牌并确认注册表接口可用。"
+                      : "启动同步或点击「重新自检」后会自动检测。"}
                   </p>
+                )}
+                {!haStatus.haVersion && haStatus.haVersionReason && (
+                  <p className="muted small">HA 版本：{haStatus.haVersionReason}</p>
                 )}
                 {haStatus.lastError ? (
                   <p className="notice-inline error">

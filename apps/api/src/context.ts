@@ -68,11 +68,14 @@ export interface HaErrorRecord {
 /** 最近一次同步与区域解析结果；持久化在 settings.haStatus，重启后仍可查看。 */
 export interface HaSyncStatus {
   lastSyncAt: string | null;
+  /** 最近一次同步 / 自检的时间；null 表示升级后还没执行过任何探测。 */
+  probedAt: string | null;
   entityCount: number;
   areaCount: number;
   registryAvailable: boolean;
   registryReason: string | null;
   haVersion: string | null;
+  haVersionReason: string | null;
   lastError: HaErrorRecord | null;
 }
 
@@ -256,13 +259,18 @@ async function recordRuleRun(
 
 const OFFLINE_STATES = new Set(["unavailable", "unknown"]);
 
+const NOT_PROBED_REGISTRY = "尚未执行同步或自检，区域注册表未检测";
+const NOT_PROBED_VERSION = "尚未读取 HA 版本";
+
 const DEFAULT_SYNC_STATUS: HaSyncStatus = {
   lastSyncAt: null,
+  probedAt: null,
   entityCount: 0,
   areaCount: 0,
   registryAvailable: false,
-  registryReason: null,
+  registryReason: NOT_PROBED_REGISTRY,
   haVersion: null,
+  haVersionReason: NOT_PROBED_VERSION,
   lastError: null
 };
 
@@ -373,25 +381,30 @@ export function createContext(options: AppOptions): AppContext {
         // 先刷新注册表再拉状态，这样本批实体可以直接带上区域名称。
         const registry = await ha.refreshRegistries();
         const entities = await ha.fetchStates();
-        const haVersion = await ha.fetchVersion();
+        const version = await ha.fetchVersion();
         for (const entity of entities) {
           context.upsertEntity(entity, "ha-sync");
         }
         const previous = context.syncStatus();
+        const probedAt = now();
         mergeSyncStatus({
-          lastSyncAt: now(),
+          lastSyncAt: probedAt,
+          probedAt,
           entityCount: entities.length,
           areaCount: registry.available
             ? registry.areas.size
             : new Set(entities.map((entity) => entity.area).filter((area): area is string => Boolean(area))).size,
           registryAvailable: registry.available,
           registryReason: registry.reason,
-          haVersion: haVersion ?? previous.haVersion
+          haVersion: version.version ?? previous.haVersion,
+          haVersionReason: version.version ? null : version.reason
         });
         store.audit("system", "sync", "entities", `同步 ${entities.length} 个实体`);
         logger.info("sync", `同步 ${entities.length} 个实体`, {
           areaCount: registry.available ? registry.areas.size : 0,
-          registryAvailable: registry.available
+          registryAvailable: registry.available,
+          registryReason: registry.reason,
+          haVersion: version.version
         });
         context.broadcast({ type: "sync", count: entities.length });
         return entities;
@@ -401,8 +414,14 @@ export function createContext(options: AppOptions): AppContext {
       }
     },
     syncStatus() {
-      const status = store.getSetting<HaSyncStatus>("haStatus", DEFAULT_SYNC_STATUS);
-      return { ...DEFAULT_SYNC_STATUS, ...status };
+      const stored = store.getSetting<Partial<HaSyncStatus>>("haStatus", {});
+      return {
+        ...DEFAULT_SYNC_STATUS,
+        ...stored,
+        // 旧版本落盘的空原因不能让面板把「尚未检测」渲染成未知错误。
+        registryReason: stored.registryReason ?? (stored.registryAvailable ? null : NOT_PROBED_REGISTRY),
+        haVersionReason: stored.haVersionReason ?? (stored.haVersion ? null : NOT_PROBED_VERSION)
+      };
     },
     connectionReport() {
       const settings = context.settings();
@@ -429,17 +448,40 @@ export function createContext(options: AppOptions): AppContext {
           context.recordHaError("self-check", error);
         }
       }
-      const registry = await ha.refreshRegistries();
-      const haVersion = await ha.fetchVersion();
-      mergeSyncStatus({
-        areaCount: registry.available ? registry.areas.size : context.syncStatus().areaCount,
-        registryAvailable: registry.available,
-        registryReason: registry.reason,
-        haVersion: haVersion ?? context.syncStatus().haVersion
+      if (ok) {
+        // 自检通过后立刻做一次全量同步：区域、实体数与 HA 版本一次性补齐，
+        // 避免出现「自检通过但区域仍为空」的割裂状态。
+        try {
+          await context.syncEntities();
+        } catch (error) {
+          ok = false;
+          context.recordHaError("self-check-sync", error);
+        }
+      }
+      if (!ok || settings.mode !== "live") {
+        // 连不上时也探测一次注册表与版本，把真实失败原因带回面板。
+        const registry = await ha.refreshRegistries();
+        const version = await ha.fetchVersion();
+        const current = context.syncStatus();
+        mergeSyncStatus({
+          probedAt: now(),
+          areaCount: registry.available ? registry.areas.size : current.areaCount,
+          registryAvailable: registry.available,
+          registryReason: registry.reason,
+          haVersion: version.version ?? current.haVersion,
+          haVersionReason: version.version ? null : version.reason
+        });
+      }
+      const report = context.connectionReport();
+      logger.info("self-check", "连接自检完成", {
+        ok,
+        registryAvailable: report.registryAvailable,
+        registryReason: report.registryReason,
+        haVersion: report.haVersion,
+        haVersionReason: report.haVersionReason
       });
-      logger.info("self-check", "连接自检完成", { ok, registryAvailable: registry.available });
       store.audit(actor, "settings", "ha", `连接自检：${ok ? "通过" : "失败"}`);
-      return { ok, ...context.connectionReport() };
+      return { ok, ...report };
     },
     recordHaError(scope, error) {
       const message = error instanceof Error ? error.message : String(error);

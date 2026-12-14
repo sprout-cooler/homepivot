@@ -35,3 +35,13 @@ if (socketPath) {
   console.log(`HomePivot API 已监听 http://0.0.0.0:${port}`);
   context.logger.info("boot", "API 已监听 TCP 端口", { port });
 }
+
+// live 模式启动后补一次全量同步：升级 / 重启后不用手动点自检也能拿到区域与 HA 版本。
+// 延迟执行，避免与实时通道的首次握手抢连接。
+if (context.settings().mode === "live") {
+  setTimeout(() => {
+    void context.syncEntities().catch((error) => {
+      context.recordHaError("startup-sync", error);
+    });
+  }, 3_000).unref();
+}

@@ -40,6 +40,34 @@ export function emptyRegistrySnapshot(reason: string | null = null): HaRegistryS
   return { available: false, reason, areas: new Map(), entityAreas: new Map() };
 }
 
+/** `/api/config` 的版本读取结果；失败时 version 为 null，reason 给出可读原因。 */
+export interface HaVersionResult {
+  version: string | null;
+  reason: string | null;
+}
+
+const REGISTRY_REQUESTS = [
+  { id: 1, type: "config/area_registry/list", label: "区域注册表" },
+  { id: 2, type: "config/device_registry/list", label: "设备注册表" },
+  { id: 3, type: "config/entity_registry/list", label: "实体注册表" }
+] as const;
+
+/** 把 Home Assistant 的错误码翻译成可执行的排查提示，避免面板出现“未知错误”。 */
+export function describeRegistryError(error: { code?: string; message?: string } | undefined): string {
+  const code = error?.code ?? "";
+  const detail = error?.message ? `（${error.message}）` : "";
+  switch (code) {
+    case "unauthorized":
+      return `令牌权限不足，需要管理员长期访问令牌${detail}`;
+    case "unknown_command":
+      return `当前 Home Assistant 版本不支持该注册表接口${detail}`;
+    case "not_found":
+      return `注册表数据不存在${detail}`;
+    default:
+      return `命令被拒绝：${code || error?.message || "未返回错误码"}${detail}`;
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -496,11 +524,7 @@ export class HaClient {
       return emptyRegistrySnapshot("尚未配置 Home Assistant 地址或令牌");
     }
     const wsUrl = this.config.url.replace(/^http/, "ws").replace(/\/$/, "") + "/api/websocket";
-    const commands = [
-      { id: 1, type: "config/area_registry/list" },
-      { id: 2, type: "config/device_registry/list" },
-      { id: 3, type: "config/entity_registry/list" }
-    ];
+    const requests = REGISTRY_REQUESTS;
     return await new Promise<HaRegistrySnapshot>((resolve) => {
       let settled = false;
       let socket: WebSocket;
@@ -524,7 +548,10 @@ export class HaClient {
         }
         resolve(snapshot);
       };
-      const timer = this.schedule(() => finish(emptyRegistrySnapshot("注册表读取超时")), this.options.registryTimeoutMs);
+      const timer = this.schedule(
+        () => finish(emptyRegistrySnapshot(`注册表读取超时（已完成 ${results.size}/${requests.length}）`)),
+        this.options.registryTimeoutMs
+      );
       socket.onopen = () => {
         socket.send(JSON.stringify({ type: "auth", access_token: this.config.token }));
       };
@@ -536,25 +563,30 @@ export class HaClient {
           return;
         }
         if (message.type === "auth_ok") {
-          for (const command of commands) {
-            socket.send(JSON.stringify(command));
+          for (const request of requests) {
+            socket.send(JSON.stringify({ id: request.id, type: request.type }));
           }
           return;
         }
         if (message.type === "auth_invalid") {
-          finish(emptyRegistrySnapshot("令牌无效或已吊销，无法读取区域注册表"));
+          finish(emptyRegistrySnapshot("注册表鉴权失败：令牌无效或已吊销"));
           return;
         }
-        if (typeof message.id !== "number" || !commands.some((command) => command.id === message.id)) {
+        const request = requests.find((item) => item.id === message.id);
+        if (!request) {
           return;
         }
         if (!message.success) {
-          const reason = message.error?.code ?? message.error?.message ?? "未知错误";
-          finish(emptyRegistrySnapshot(`注册表命令失败：${reason}`));
+          finish(emptyRegistrySnapshot(`${request.label}读取失败：${describeRegistryError(message.error)}`));
           return;
         }
-        results.set(message.id, message.result);
-        if (results.size === commands.length) {
+        if (!Array.isArray(message.result)) {
+          const shape = message.result === null ? "null" : typeof message.result;
+          finish(emptyRegistrySnapshot(`${request.label}返回格式异常：期望数组，实际为 ${shape}`));
+          return;
+        }
+        results.set(request.id, message.result);
+        if (results.size === requests.length) {
           finish(buildRegistrySnapshot({
             areas: results.get(1),
             devices: results.get(2),
@@ -562,8 +594,8 @@ export class HaClient {
           }));
         }
       };
-      socket.onerror = () => finish(emptyRegistrySnapshot("注册表通道连接失败"));
-      socket.onclose = () => finish(emptyRegistrySnapshot("注册表通道已关闭"));
+      socket.onerror = () => finish(emptyRegistrySnapshot("注册表通道连接失败：无法建立 WebSocket"));
+      socket.onclose = () => finish(emptyRegistrySnapshot("注册表通道已关闭：Home Assistant 中断了连接"));
     });
   }
 
@@ -573,23 +605,39 @@ export class HaClient {
     return this.registry;
   }
 
-  /** 读取 HA 版本（`/api/config`），取不到时返回 null，不影响同步。 */
-  async fetchVersion(): Promise<string | null> {
+  /** 读取 HA 版本（`/api/config`）；失败时返回可读原因，不影响实体同步。 */
+  async fetchVersion(): Promise<HaVersionResult> {
     if (this.config.mode === "mock") {
-      return "mock";
+      return { version: "mock", reason: null };
     }
+    if (!this.config.url || !this.config.token) {
+      return { version: null, reason: "尚未配置 Home Assistant 地址或令牌" };
+    }
+    let response: Response;
     try {
-      const response = await fetch(`${this.config.url.replace(/\/$/, "")}/api/config`, {
+      response = await fetch(`${this.config.url.replace(/\/$/, "")}/api/config`, {
         headers: { Authorization: `Bearer ${this.config.token}` }
       });
-      if (!response.ok) {
-        return null;
-      }
-      const payload = (await response.json()) as { version?: unknown };
-      return typeof payload.version === "string" && payload.version ? payload.version : null;
-    } catch {
-      return null;
+    } catch (error) {
+      return {
+        version: null,
+        reason: `读取 HA 版本失败：无法连接 Home Assistant（${error instanceof Error ? error.message : String(error)}）`
+      };
     }
+    if (!response.ok) {
+      const hint = response.status === 401 || response.status === 403 ? "令牌无效或权限不足" : "接口不可用";
+      return { version: null, reason: `读取 HA 版本失败：${hint}（HTTP ${response.status}）` };
+    }
+    let payload: { version?: unknown };
+    try {
+      payload = (await response.json()) as { version?: unknown };
+    } catch {
+      return { version: null, reason: "读取 HA 版本失败：/api/config 返回内容不是有效 JSON" };
+    }
+    if (typeof payload.version !== "string" || !payload.version) {
+      return { version: null, reason: "读取 HA 版本失败：/api/config 未返回 version 字段" };
+    }
+    return { version: payload.version, reason: null };
   }
 
   resolveArea(entityId: string): string | null {
@@ -600,11 +648,22 @@ export class HaClient {
     if (this.config.mode === "mock") {
       return;
     }
-    const response = await fetch(`${this.config.url.replace(/\/$/, "")}/api/`, {
-      headers: { Authorization: `Bearer ${this.config.token}` }
-    });
+    if (!this.config.url || !this.config.token) {
+      throw new Error("尚未配置 Home Assistant 地址或令牌");
+    }
+    let response: Response;
+    try {
+      response = await fetch(`${this.config.url.replace(/\/$/, "")}/api/`, {
+        headers: { Authorization: `Bearer ${this.config.token}` }
+      });
+    } catch (error) {
+      throw new Error(`无法连接 Home Assistant：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(`Home Assistant 鉴权失败（HTTP ${response.status}）：令牌无效、已吊销或权限不足`);
+    }
     if (!response.ok) {
-      throw new Error(`Home Assistant 返回 ${response.status}`);
+      throw new Error(`Home Assistant 返回 HTTP ${response.status}`);
     }
   }
 

@@ -354,6 +354,10 @@ export async function registerRoutes(app: FastifyInstance, context: AppContext):
     }
     context.saveSettings({ url, token: nextToken, mode });
     context.store.audit(user.username, "settings", "ha", `更新 HA 配置为 ${mode} 模式`);
+    if (mode === "live") {
+      // 保存后异步补一次全量同步：区域、HA 版本与实体数立即有值，不必再点自检。
+      void context.syncEntities().catch((error) => context.recordHaError("settings-sync", error));
+    }
     return { url, mode, configured: Boolean(url && nextToken) };
   });
 
