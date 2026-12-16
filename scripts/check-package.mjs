@@ -228,6 +228,21 @@ for (const relativePath of linuxTextFiles) {
   }
 }
 
+// 网络隔离门禁：compose 不得使用 host 网络，服务端口必须通过 ports 映射暴露。
+for (const relativePath of ["infra/fnos/app/docker/docker-compose.yaml", "infra/docker/docker-compose.yaml"]) {
+  const path = join(root, relativePath);
+  if (!existsSync(path)) {
+    continue;
+  }
+  const content = readFileSync(path, "utf8");
+  if (/^\s*network_mode\s*:\s*["']?host["']?\s*$/m.test(content)) {
+    errors.push(`compose 不得使用 host 网络：${relativePath}`);
+  }
+  if (!/^\s*ports\s*:/m.test(content)) {
+    errors.push(`compose 缺少 ports 端口映射：${relativePath}`);
+  }
+}
+
 function walk(dir, found) {
   for (const name of readdirSync(dir)) {
     if (name === "node_modules" || name === ".git" || name === ".tmp" || name === ".tools" || name === ".workbuddy") {

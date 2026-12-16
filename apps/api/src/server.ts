@@ -2,6 +2,7 @@ import { rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildApp } from "./app.js";
 import { createContext, startRuleScheduler } from "./context.js";
+import { startSocketBridge } from "./socket-bridge.js";
 
 const dataDir = process.env.HOMEPIVOT_DATA_DIR ?? resolve(process.cwd(), "data");
 const gatewayPrefix = process.env.HOMEPIVOT_GATEWAY_PREFIX ?? "";
@@ -24,13 +25,20 @@ setTimeout(runBackupCheck, 5_000).unref();
 const app = await buildApp(context);
 context.logger.info("boot", "HomePivot 服务启动", { dataDir, gatewayPrefix: gatewayPrefix || null });
 
+const port = Number(process.env.PORT ?? 8787);
+
 if (socketPath) {
   rmSync(socketPath, { force: true });
   await app.listen({ path: socketPath });
   console.log(`HomePivot API 已监听 Unix Socket：${socketPath}`);
   context.logger.info("boot", "API 已监听 Unix Socket", { socketPath });
+
+  // fnOS 网关只走 Unix Socket。bridge 网络下再用端口映射暴露同一个服务：
+  // 8787 只做 TCP→Socket 转发，供 compose 健康检查与本机排障，不改变网关链路。
+  const bridge = await startSocketBridge(socketPath, port);
+  console.log(`HomePivot API 端口映射已就绪：0.0.0.0:${bridge.port} -> ${socketPath}`);
+  context.logger.info("boot", "API 端口已转发到 Unix Socket", { port: bridge.port, socketPath });
 } else {
-  const port = Number(process.env.PORT ?? 8787);
   await app.listen({ host: "0.0.0.0", port });
   console.log(`HomePivot API 已监听 http://0.0.0.0:${port}`);
   context.logger.info("boot", "API 已监听 TCP 端口", { port });

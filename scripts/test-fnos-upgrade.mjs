@@ -41,6 +41,7 @@ prepare() {
   printf 'keep-me' > "$WORK/pkg/var/homepivot/data.marker"
   set_state image "kwink/homepivot:0.3.0"
   set_state running "true"
+  set_state health "healthy"
   set_state old_image_exists "1"
   set_state target_image_exists "0"
   set_state pull_mode "ok"
@@ -58,6 +59,7 @@ setst() { printf '%s' "$2" > "$STATE/$1"; }
 case "$1" in
   inspect)
     case "\${3:-}" in
+      *State.Health*) st health "healthy" ;;
       *Config.Image*) st image "kwink/homepivot:0.3.0" ;;
       *State.Running*) st running "true" ;;
       *) echo "{}" ;;

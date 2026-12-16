@@ -2,16 +2,31 @@ services:
   homepivot:
     # 与 FPK 内置形态共用同一个已发布镜像（双架构：linux/amd64 + linux/arm64）。
     # 需要自行构建时：docker build -t kwink/homepivot:local -f infra/docker/Dockerfile .
-    image: kwink/homepivot:${HOMEPIVOT_VERSION:-0.8.4}
+    image: kwink/homepivot:${HOMEPIVOT_VERSION:-0.8.5}
     container_name: homepivot-standalone
     restart: unless-stopped
+    # 独立 bridge 网络；只映射 8787，不共享宿主机网络命名空间。
     ports:
       - "${HOMEPIVOT_PORT:-8787}:8787"
     environment:
+      PORT: "8787"
       HOMEPIVOT_DATA_DIR: /data
       HA_MODE: ${HA_MODE:-mock}
+    # Home Assistant 与容器同机部署时可用 host.docker.internal 访问宿主机。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - homepivot-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+networks:
+  default:
+    driver: bridge
 
 volumes:
   homepivot-data:

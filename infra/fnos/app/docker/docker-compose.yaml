@@ -2,16 +2,36 @@ services:
   homepivot-api:
     # 已发布到 Docker Hub 的版本化镜像；安装时直接拉取，不在 NAS 上现场构建。
     # 版本号由 scripts/build-fpk.mjs 在每次打包时同步为 manifest.version。
-    image: kwink/homepivot:${APP_VERSION:-0.8.4}
+    image: kwink/homepivot:${APP_VERSION:-0.8.5}
     container_name: homepivot-api
     restart: unless-stopped
-    network_mode: host
+    # 默认 bridge 网络：不共享 NAS 的网络命名空间。
+    # fnOS 网关仍经挂载到 /host 的 Unix Socket 访问 /app/homepivot（含 WebSocket 升级）；
+    # 容器内 8787 由 socket-bridge 转发到同一个服务，端口只映射到宿主机回环地址，
+    # 用于健康检查与本机排障，不对局域网暴露，也不绕过网关的登录态与身份头。
+    ports:
+      - "127.0.0.1:${HOMEPIVOT_HTTP_PORT:-18787}:8787"
     environment:
       SOCKET_PATH: /host/app.sock
+      PORT: "8787"
       HOMEPIVOT_DATA_DIR: /data
       HOMEPIVOT_GATEWAY_PREFIX: /app/homepivot
       HOMEPIVOT_GATEWAY_MODE: "true"
       HA_MODE: ${ha_mode:-mock}
+    # Home Assistant 与 NAS 同机部署时可用 host.docker.internal 访问宿主机，
+    # 不再依赖 host 网络。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ${TRIM_APPDEST}:/host
       - ${TRIM_PKGVAR}/homepivot:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+networks:
+  default:
+    driver: bridge

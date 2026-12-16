@@ -89,6 +89,35 @@ wait_container_running() {
   return 1
 }
 
+# bridge 网络下端口映射与网关 Socket 是两条独立链路，健康检查不依赖 host 网络：
+# compose 的 healthcheck 走容器内 127.0.0.1:8787 -> /host/app.sock。
+# 旧 compose / 旧镜像没有 healthcheck 时（none 或空）只要求容器运行，保持向后兼容。
+container_health() {
+  "$DOCKER" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER_NAME" 2>/dev/null | tr -d '\r'
+}
+
+wait_container_ready() {
+  if ! wait_container_running; then
+    return 1
+  fi
+  for _ in $(seq 1 90); do
+    status="$(container_health)"
+    case "$status" in
+      healthy|none|"")
+        return 0
+        ;;
+      unhealthy)
+        log "容器健康检查失败：${CONTAINER_NAME} 状态 unhealthy"
+        return 1
+        ;;
+      *)
+        sleep 1
+        ;;
+    esac
+  done
+  return 1
+}
+
 MANIFEST_CANDIDATES=(
   "${PKG_ROOT}/manifest"
   "/var/apps/${APP_NAME}/manifest"
@@ -260,7 +289,7 @@ rollback() {
     return 1
   fi
 
-  if wait_container_running; then
+  if wait_container_ready; then
     if [ -d "$DATA_DIR" ]; then
       log "回滚成功：已恢复 ${OLD_IMAGE}，容器 ${CONTAINER_NAME} 运行中，数据目录 ${DATA_DIR} 未改动"
       return 0
@@ -269,7 +298,7 @@ rollback() {
     return 1
   fi
 
-  log "回滚失败：旧版本容器未在 30 秒内进入运行状态"
+  log "回滚失败：旧版本容器未在 90 秒内进入运行且健康状态"
   return 1
 }
 
@@ -301,8 +330,8 @@ if ! "${COMPOSE[@]}" -f "$COMPOSE_FILE" --project-name homepivot up -d --remove-
   fail_upgrade "使用 ${TARGET_IMAGE} 重建容器失败"
 fi
 
-if ! wait_container_running; then
-  fail_upgrade "新容器 ${CONTAINER_NAME} 未在 30 秒内进入运行状态"
+if ! wait_container_ready; then
+  fail_upgrade "新容器 ${CONTAINER_NAME} 未在 90 秒内进入运行且健康状态"
 fi
 
 if [ ! -d "$DATA_DIR" ]; then

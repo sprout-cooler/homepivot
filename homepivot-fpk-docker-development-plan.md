@@ -304,8 +304,10 @@ homepivot/
 
 Dockerfile 在构建期安装全部依赖，运行期不联网安装。镜像支持双入口：
 
-- 当 `SOCKET_PATH` 非空时，服务监听 Unix Socket，供 fnOS 网关转发。
+- 当 `SOCKET_PATH` 非空时，服务监听 Unix Socket，供 fnOS 网关转发；同时在容器内 `PORT`（默认 8787）启动 TCP→Socket 桥接，供 compose 端口映射、健康检查与本机排障。
 - 当 `SOCKET_PATH` 为空时，服务监听 TCP 端口，供普通 Docker 部署访问。
+
+两种形态都使用独立 bridge 网络，不使用 host 网络。FPK 端口映射只绑定宿主机回环地址，不暴露到局域网。
 
 镜像建议构建 `linux/amd64` 与 `linux/arm64` 双架构。架构差异由镜像解决，不在业务代码里分支。
 
@@ -313,7 +315,7 @@ Dockerfile 在构建期安装全部依赖，运行期不联网安装。镜像支
 
 FPK 包采用 Docker 模板。`config/resource` 声明 `docker-project`，并指向 `app/docker`。`config/privilege` 默认使用包用户运行，不长期启用 root。`manifest` 使用 `platform=all`，因为架构差异交给多架构镜像处理。
 
-服务监听 `${TRIM_APPDEST}/app.sock`，compose 把 `${TRIM_APPDEST}` 挂到容器 `/host`。`app/ui/config` 注册网关入口 `/app/homepivot`，入口 ID 使用 `homepivot.main`。
+服务监听 `${TRIM_APPDEST}/app.sock`，compose 把 `${TRIM_APPDEST}` 挂到容器 `/host`。容器使用 bridge 网络，不共享宿主网络命名空间；compose 用 `ports` 把容器 8787 映射到宿主机回环地址，由内置 TCP→Socket 桥接转发到同一个服务，因此健康检查不依赖 host 网络。`app/ui/config` 注册网关入口 `/app/homepivot`，入口 ID 使用 `homepivot.main`。
 
 运行数据放在 `${TRIM_PKGVAR}/homepivot`。如果用户需要导入户型图片或导出数据，再通过 `data-share` 声明共享目录，不直接挂安装目录作为数据目录。
 
@@ -321,7 +323,7 @@ FPK 包采用 Docker 模板。`config/resource` 声明 `docker-project`，并指
 
 ### 8.4 普通 Docker 部署
 
-普通 Docker 部署使用 `infra/docker/docker-compose.yaml`。该形态不设置 `SOCKET_PATH` 与 `GATEWAY_PREFIX`，前端按根路径运行。数据卷使用具名卷或用户指定目录，端口由用户映射。
+普通 Docker 部署使用 `infra/docker/docker-compose.yaml`。该形态不设置 `SOCKET_PATH` 与 `GATEWAY_PREFIX`，前端按根路径运行。数据卷使用具名卷或用户指定目录，服务端口由 `ports` 映射；容器使用独立 bridge 网络，不共享宿主网络命名空间。
 
 ### 8.5 发布链路
 
