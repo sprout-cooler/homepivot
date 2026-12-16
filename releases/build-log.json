@@ -274,5 +274,11 @@
     "file": "/releases/homepivot_0.8.5_all_20261216.fpk",
     "builtAt": "2026-12-16T16:28:07.114Z",
     "commit": "ec8356fbcc263ec49428f7e930cd516ab23226aa"
+  },
+  {
+    "version": "0.8.5",
+    "file": "/releases/homepivot_0.8.5_all_20261216.fpk",
+    "builtAt": "2026-12-16T17:08:01.395Z",
+    "commit": "79a086b0c50fe25499780a2367f8f1306eaea5e0"
   }
 ]

@@ -8,8 +8,8 @@
 |---|---|
 | manifest 版本 | `0.8.5` |
 | FPK | `releases/homepivot_0.8.5_all_20261216.fpk` |
-| FPK 大小 | 456,375 字节 |
-| FPK SHA256 | `cab0b8a5148f3512f07693ca414d3965ac56fa206e73fbfe691bd6b73a56923e` |
+| FPK 大小 | 456,619 字节 |
+| FPK SHA256 | `617ba790750015243269c67a61ddd8bd180f07dc207ae1041d28f7ffc18cbd5b` |
 | 签名 | `META-INF/signature.json`：`RSA-SHA256` / version 1；证书指纹 `0429043f4885d12c…` |
 | checksums | `META-INF/checksums.json`：19 个文件逐项 SHA256 一致 |
 | 打包门禁 | `node scripts/check-package.mjs releases/homepivot_0.8.5_all_20261216.fpk` → `打包门禁通过：版本 0.8.5` |
@@ -20,7 +20,7 @@
 - `infra/docker/docker-compose.yaml`：显式声明 bridge 网络，保留普通 Docker 部署的 `ports` 映射。
 - `apps/api/src/socket-bridge.ts`：新增 TCP→Unix Socket 桥接。fnOS 网关仍直连 `${TRIM_APPDEST}/app.sock`，桥接只负责让 compose 端口映射、健康检查与本机排障走同一个服务实例。
 - `infra/fnos/cmd/upgrade_callback`：新增 `container_health` / `wait_container_ready`，升级与回滚都要等容器进入 `healthy`（旧 compose/旧镜像无 healthcheck 时按已运行放行）；健康检查不再依赖 host 网络。
-- 两份 compose 均新增 healthcheck：`node -e fetch('http://127.0.0.1:8787/api/v1/health')`，`interval=10s`、`start_period=15s`、`retries=3`。
+- 两份 compose 均新增 healthcheck：FPK 直接经 `/host/app.sock` 请求 `/api/v1/health`（旧镜像只监听 Socket 时回滚也能判定健康），普通 Docker 走 `http://127.0.0.1:8787/api/v1/health`；`interval=10s`、`start_period=15s`、`retries=3`。
 - `scripts/check-package.mjs`：新增门禁，禁止 compose 使用 `network_mode: host`，且必须声明 `ports`。
 - HA 与 NAS 同机部署时使用 `host.docker.internal` 访问宿主机（compose 已加 `extra_hosts`），不再依赖 host 网络。
 - 未改动 `config/privilege`、`config/resource`（`docker-project` 仍为 `{ "name": "homepivot", "path": "docker" }`）与 `ui/config` 网关声明。
@@ -56,6 +56,8 @@ Socket      = /host/app.sock 存在
 - 户型底图上传 `POST /api/v1/layout/image` 200；读回 200 且 PNG 魔数正确
 - WebSocket `/app/homepivot/ws/events` 101，收到 `{"type":"ready"}`
 - 裸前缀 `/app/homepivot` 302 到 `/app/homepivot/`
+
+**旧镜像回滚健康检查验证**：用新的 FPK compose（socket healthcheck）+ `kwink/homepivot:0.8.4-amd64` 启动容器，旧镜像只监听 Unix Socket，健康状态为 `healthy`，证明升级回调回滚到 0.8.4 时不会被新健康检查误判。
 
 **容器内经 Unix Socket（fnOS 网关链路）验证**：
 
@@ -124,7 +126,7 @@ node scripts/release.mjs --dry-run
 node scripts/release.mjs --yes
 ```
 
-6. 发布后按既有流程做匿名读回与 SHA256 校验：GitHub/Gitee/GitCode 发行版页面匿名下载 `homepivot_0.8.5_all_20261216.fpk`，比对 `cab0b8a5…923e`；同时确认发行版说明中的镜像标签与 `imagetools inspect` 一致。
+6. 发布后按既有流程做匿名读回与 SHA256 校验：GitHub/Gitee/GitCode 发行版页面匿名下载 `homepivot_0.8.5_all_20261216.fpk`，比对 `617ba790…cbd5b`；同时确认发行版说明中的镜像标签与 `imagetools inspect` 一致。
 
 ## 6. 回滚预案
 

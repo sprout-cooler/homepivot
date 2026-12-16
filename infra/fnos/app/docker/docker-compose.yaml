@@ -8,7 +8,7 @@ services:
     # 默认 bridge 网络：不共享 NAS 的网络命名空间。
     # fnOS 网关仍经挂载到 /host 的 Unix Socket 访问 /app/homepivot（含 WebSocket 升级）；
     # 容器内 8787 由 socket-bridge 转发到同一个服务，端口只映射到宿主机回环地址，
-    # 用于健康检查与本机排障，不对局域网暴露，也不绕过网关的登录态与身份头。
+    # 用于本机排障，不对局域网暴露，也不绕过网关的登录态与身份头。
     ports:
       - "127.0.0.1:${HOMEPIVOT_HTTP_PORT:-18787}:8787"
     environment:
@@ -26,7 +26,9 @@ services:
       - ${TRIM_APPDEST}:/host
       - ${TRIM_PKGVAR}/homepivot:/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      # 健康检查直接走 fnOS 网关同一条 Unix Socket，不依赖 host 网络；
+      # 0.8.4 等旧镜像只监听 Socket（没有 TCP 桥接），回滚时同样能判定为健康。
+      test: ["CMD", "node", "-e", "const http=require('http');const req=http.request({socketPath:'/host/app.sock',path:'/api/v1/health'},(res)=>process.exit(res.statusCode===200?0:1));req.on('error',()=>process.exit(1));req.end();"]
       interval: 10s
       timeout: 5s
       start_period: 15s

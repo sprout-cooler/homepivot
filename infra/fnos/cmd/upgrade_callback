@@ -89,8 +89,9 @@ wait_container_running() {
   return 1
 }
 
-# bridge 网络下端口映射与网关 Socket 是两条独立链路，健康检查不依赖 host 网络：
-# compose 的 healthcheck 走容器内 127.0.0.1:8787 -> /host/app.sock。
+# bridge 网络下网关 Socket 与端口映射是两条独立链路，健康检查不依赖 host 网络：
+# compose 的 healthcheck 直接经挂载的 /host/app.sock 访问 /api/v1/health，
+# 0.8.4 等只监听 Socket 的旧镜像回滚时也能判定健康。
 # 旧 compose / 旧镜像没有 healthcheck 时（none 或空）只要求容器运行，保持向后兼容。
 container_health() {
   "$DOCKER" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER_NAME" 2>/dev/null | tr -d '\r'
