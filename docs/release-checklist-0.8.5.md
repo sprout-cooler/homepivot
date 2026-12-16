@@ -64,69 +64,58 @@ Socket      = /host/app.sock 存在
 - 首页、健康检查、`auth/me`（`X-Trim-*` 网关身份为 admin）、静态资源、底图上传与读回、WebSocket 101 + ready 全部通过
 - 网关身份头仍由应用侧做角色校验，未绕过登录态
 
-### 3.3 镜像构建
+### 3.3 镜像构建与推送
 
-本机已完成双架构构建（OCI 布局，尚未推送）：
+双架构镜像已推送到 Docker Hub，`0.8.5` 与 `latest` 指向同一个 manifest list：
 
-| 架构 | manifest digest | config digest | OCI 产物 | OCI SHA256 |
-|---|---|---|---|---|
-| linux/amd64 | `sha256:d6b5a17fd84b24e78eb11b76dd4add0cb04d5c69c591d571fb1069682a6e0f7a` | `sha256:e3d915e034ab0fc8414483182b91c134e04cc5c954a288d2fab5803dcc65d30c` | `.tmp/oci-amd64.tar`（165,960,704 B） | `855774e892b46ba9019c093761823e750ff8992ab1bd885debbbac8ec8cca9a9` |
-| linux/arm64 | `sha256:fe48a5b3ac5a63468a1c6118e1559db7b2699e480b6e0a479e9b6fafaa9393f1` | `sha256:525def58727f518c6725f9a0c6432dec563d070466bd789ae98226b3c40bcb9f` | `.tmp/oci-arm64.tar`（162,905,600 B） | `661b918b5d309852f354880daf96fd03f1ad81bf82785d1a1b216456f00c7f5c` |
+- manifest list digest：`sha256:464bf9adc60cc6441f8830782b38a92160783e3ab05aef78ad544559e13da596`
+- 匿名 Registry API 读回（不带凭据）：两个标签均 200，digest 相同，子清单为 `linux/amd64` 与 `linux/arm64`
 
-构建命令（不依赖 Docker Hub 拉取，使用本机缓存的基础镜像）：
+| 架构 | manifest digest | config digest |
+|---|---|---|
+| linux/amd64 | `sha256:d6b5a17fd84b24e78eb11b76dd4add0cb04d5c69c591d571fb1069682a6e0f7a` | `sha256:e3d915e034ab0fc8414483182b91c134e04cc5c954a288d2fab5803dcc65d30c` |
+| linux/arm64 | `sha256:fe48a5b3ac5a63468a1c6118e1559db7b2699e480b6e0a479e9b6fafaa9393f1` | `sha256:525def58727f518c6725f9a0c6432dec563d070466bd789ae98226b3c40bcb9f` |
 
-```powershell
-docker --context default buildx build --builder default --platform linux/amd64 `
-  -f infra/docker/Dockerfile --build-arg IMAGE_TAG=0.8.5 --provenance=false --sbom=false `
-  --output type=oci,dest=.tmp/oci-amd64.tar .
+本机构建时也产出了可离线复用的 OCI 归档：
 
-docker --context default buildx build --builder default --platform linux/arm64 `
-  -f infra/docker/Dockerfile --build-arg IMAGE_TAG=0.8.5 --provenance=false --sbom=false `
-  --output type=oci,dest=.tmp/oci-arm64.tar .
-```
+| 架构 | OCI 产物 | OCI SHA256 |
+|---|---|---|
+| linux/amd64 | `.tmp/oci-amd64.tar`（165,960,704 B） | `855774e892b46ba9019c093761823e750ff8992ab1bd885debbbac8ec8cca9a9` |
+| linux/arm64 | `.tmp/oci-arm64.tar`（162,905,600 B） | `661b918b5d309852f354880daf96fd03f1ad81bf82785d1a1b216456f00c7f5c` |
 
-## 4. 未完成项：镜像推送与三平台发行版
-
-本轮**未推送** `kwink/homepivot:0.8.5` / `latest`，因此**未发布** GitHub/Gitee/GitCode 发行版。
-
-原因（实测）：
-
-1. 本机 Docker CLI 凭据库没有 Docker Hub 凭据：`docker-credential-desktop get` 对 `https://index.docker.io/v1/` 返回 `credentials not found in native keychain`；仅存在 Docker Desktop 的 Hub 会话 token（不能直接作为 registry Bearer token 使用）。
-2. Docker 守护进程无法直连 `registry-1.docker.io`：直连 IPv6 超时；配置 Docker Desktop 代理后返回 `EOF`。命令行侧经本地代理访问 registry 正常（`curl -x http://127.0.0.1:7897` 返回 401，说明链路可达）。
-3. 未发布 FPK 的原因：镜像未上架时发布 0.8.5 会让应用中心安装/升级失败，因此按「不发布半成品」处理。
-
-## 5. 继续发布的最短路径
-
-1. 启动本地代理（Clash Verge，混合端口 7897），并确保 Docker Desktop 能经代理访问 Docker Hub。
-2. 登录 Docker Hub（任选其一）：
-   - `docker login -u kwink`（交互输入 PAT）；
-   - 或向发布执行者提供具有 `kwink/homepivot` push 权限的 PAT。
-3. 推送双架构镜像（推荐一条命令直接推 manifest list）：
+实际推送命令：
 
 ```powershell
-docker --context default buildx build --builder default `
-  --platform linux/amd64,linux/arm64 `
+docker build --platform linux/amd64,linux/arm64 `
   -f infra/docker/Dockerfile `
   -t kwink/homepivot:0.8.5 -t kwink/homepivot:latest `
   --build-arg IMAGE_TAG=0.8.5 --provenance=false --sbom=false --push .
 ```
 
-4. 读回验证（命令行侧需要代理）：
+## 4. 三平台发行版与匿名校验
+
+| 平台 | 发行版地址 | 匿名读回 | FPK SHA256 |
+|---|---|---|---|
+| GitHub | https://github.com/sprout-cooler/homepivot/releases/tag/v0.8.5 | 200，1 个附件 | 与正本一致 |
+| Gitee | https://gitee.com/cool_fashion_palace_2514978304/homepivot/releases/tag/v0.8.5 | 200，FPK 附件存在 | 与正本一致 |
+| GitCode | https://gitcode.com/qq_38832318/homepivot/releases/tag/v0.8.5 | 200，FPK 附件存在 | 与正本一致 |
+
+- GitHub release id `485192730`；Gitee release id `1464681`；GitCode 以 tag `v0.8.5` 标识。
+- 匿名下载三平台附件，均为 456,619 字节，SHA256 全部为 `617ba790750015243269c67a61ddd8bd180f07dc207ae1041d28f7ffc18cbd5b`。
+- 幂等重跑 `node scripts/release.mjs --yes`：三平台均复用已有发行版，同名附件跳过，未重复创建或覆盖；`releases/` 清理为 1 个包（0.8.5），旧 0.8.4 包已删除并推送到三个远端。
+
+## 5. 发布后复核命令
 
 ```powershell
-$env:HTTPS_PROXY='http://127.0.0.1:7897'
-docker buildx imagetools inspect kwink/homepivot:0.8.5
-# 期望看到 linux/amd64 与 linux/arm64 两个 manifest
-```
+# 镜像：匿名 Registry API（两个标签 digest 应一致，且包含 amd64/arm64）
+node .tmp/verify-registry.mjs
 
-5. 发布三平台发行版：
+# 发行版：匿名下载附件并比对 SHA256
+node .tmp/verify-release-assets.mjs
 
-```powershell
-node scripts/release.mjs --dry-run
+# 幂等：再次执行发布脚本，应全部命中已有发行版
 node scripts/release.mjs --yes
 ```
-
-6. 发布后按既有流程做匿名读回与 SHA256 校验：GitHub/Gitee/GitCode 发行版页面匿名下载 `homepivot_0.8.5_all_20261216.fpk`，比对 `617ba790…cbd5b`；同时确认发行版说明中的镜像标签与 `imagetools inspect` 一致。
 
 ## 6. 回滚预案
 
