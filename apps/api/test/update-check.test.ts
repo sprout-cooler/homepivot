@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkUpdate } from "../src/update-check";
+import { checkUpdate, compareVersion } from "../src/update-check";
 import { APP_VERSION } from "../src/version";
 
 /**
@@ -118,5 +118,40 @@ describe("checkUpdate 的降级契约（失败一律返回 ok:false，不抛异�
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.hasUpdate).toBe(false);
+  });
+
+  it("上游 200 但不是合法 JSON（HTML 错误页）→ ok:false / reason=network", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      }))
+    );
+
+    const result = await checkUpdate();
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reason).toBe("network");
+  });
+});
+
+describe("compareVersion 边界（按数字段比较，不是字符串比较）", () => {
+  it("1.0.10 > 1.0.9", () => {
+    expect(compareVersion("1.0.10", "1.0.9")).toBe(1);
+    expect(compareVersion("1.0.9", "1.0.10")).toBe(-1);
+  });
+
+  it("段数不同按缺省 0 补齐：0.2 == 0.2.0", () => {
+    expect(compareVersion("0.2", "0.2.0")).toBe(0);
+  });
+
+  it("v 前缀与空白不影响结果", () => {
+    expect(compareVersion(" v1.2.3 ", "1.2.3")).toBe(0);
+    expect(compareVersion("V2.0.0", "1.9.9")).toBe(1);
   });
 });

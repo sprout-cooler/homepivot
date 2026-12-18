@@ -58,9 +58,11 @@ interface GiteeRelease {
 }
 
 function normalize(value: unknown): string {
+  // 顺序必须是「先 trim 再去 v 前缀」：反过来时 ' v1.2.3' 里的 v 还在，
+  // 会被当成版本号第一段（解析成 0.2.3），并且 latest 会原样带着 v 回给前端（显示成 vv1.2.3）。
   return String(value ?? "")
-    .replace(/^v/i, "")
-    .trim();
+    .trim()
+    .replace(/^v/i, "");
 }
 
 /** 语义化版本比较：只比数字段，「-rc1」这类预发布后缀不参与（够用于「有没有新版」判断） */
