@@ -25,6 +25,15 @@
 **标准推送形态**：直接用脚本（内部即「分架构 `--load` → CLI 分别 push `:<版本>-<arch>` →
 `buildx imagetools create` 合成 `<版本>` 与 `latest`」）。
 
+- **builder 固定 `fn-push`（2026-12-21 定稿）**：本机只此一个 docker-container builder，同时构建
+  `linux/amd64` + `linux/arm64`；`scripts/publish-image.sh` 的 `BUILDX_BUILDER` 默认值就是 `fn-push`。
+  **不要再按项目或架构新建 builder**。它的 `buildkitd.toml` 含 `[dns] nameservers`
+  （223.5.5.5 / 119.29.29.29 / 180.76.76.76）与 docker.io mirrors（docker.fnnas.com / docker.1ms.run），
+  **创建时固化 —— 改配置只能 `docker buildx rm fn-push` 后按新配置重建**。
+- **构建必须 `--network host`**：不加会因 buildkit 容器网络质量差导致 apt 类构建失败（实测 `exit 100`）。
+- **合成 index + 回读验证通过后删本地中间镜像** `:<版本>-amd64` / `:<版本>-arm64`
+  （曾把 Docker 数据盘顶到 89.83GB，清理后降到 17.30GB）；`--keep-intermediate` 可跳过；
+  **只删本机，远端分架构 tag 保留**；删前先判断镜像存在，不得因不存在而报错退出。
 - **脚本已具备的护栏**：`--dry-run`（只打印命令）/ `--no-push`（只构建）/ `--single-arch [amd64|arm64]`
   （应急单架构，会让 `latest` 降级）/ `--allow-overwrite`（默认禁止覆盖已发布版本）。
   任一架构构建或推送失败 → 立即非零退出，**不进合成步骤**，错误按架构粒度打印。
