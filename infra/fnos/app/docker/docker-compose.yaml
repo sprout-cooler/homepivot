@@ -2,13 +2,16 @@ services:
   homepivot-api:
     # 已发布到 Docker Hub 的版本化镜像；安装时直接拉取，不在 NAS 上现场构建。
     # 版本号由 scripts/build-fpk.mjs 在每次打包时同步为 manifest.version。
-    image: kwink/homepivot:${APP_VERSION:-0.8.6}
+    image: kwink/homepivot:${APP_VERSION:-0.8.7}
     container_name: homepivot-api
     restart: unless-stopped
-    # 默认 bridge 网络：不共享 NAS 的网络命名空间。
+    # 复用 fnOS 系统网络 trim-default（由系统创建，不新建网络、不声明网段）。
+    # 系统没有该网络时，安装/升级钩子写入 HOMEPIVOT_DOCKER_NETWORK=bridge，
+    # 回退 Docker 内置默认 bridge。
     # fnOS 网关仍经挂载到 /host 的 Unix Socket 访问 /app/homepivot（含 WebSocket 升级）；
     # 容器内 8787 由 socket-bridge 转发到同一个服务，端口只映射到宿主机回环地址，
     # 用于本机排障，不对局域网暴露，也不绕过网关的登录态与身份头。
+    network_mode: ${HOMEPIVOT_DOCKER_NETWORK:-trim-default}
     ports:
       - "127.0.0.1:${HOMEPIVOT_HTTP_PORT:-18787}:8787"
     environment:
@@ -33,7 +36,3 @@ services:
       timeout: 5s
       start_period: 15s
       retries: 3
-
-networks:
-  default:
-    driver: bridge

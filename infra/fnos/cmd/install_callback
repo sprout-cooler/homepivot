@@ -1,2 +1,17 @@
 #!/bin/bash
+set -u
+
+# 复用 fnOS 系统网络 trim-default；系统没有该网络时回退 Docker 内置 bridge。
+# 写入 compose 目录的 .env，供应用中心随后执行的 docker compose 读取。
+# 两种网络都由 Docker/fnOS 预创建，本应用不新建网络、不声明自定义网段。
+DOCKER_BIN="${DOCKER:-docker}"
+APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}"
+DOCKER_DIR="${APP_DIR}/docker"
+
+if "$DOCKER_BIN" network inspect trim-default >/dev/null 2>&1; then
+  rm -f "${DOCKER_DIR}/.env" 2>/dev/null || true
+else
+  printf '%s\n' 'HOMEPIVOT_DOCKER_NETWORK=bridge' > "${DOCKER_DIR}/.env" 2>/dev/null || true
+fi
+
 exit 0

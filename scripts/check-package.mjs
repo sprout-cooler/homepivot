@@ -228,8 +228,12 @@ for (const relativePath of linuxTextFiles) {
   }
 }
 
-// 网络隔离门禁：compose 不得使用 host 网络，服务端口必须通过 ports 映射暴露。
-for (const relativePath of ["infra/fnos/app/docker/docker-compose.yaml", "infra/docker/docker-compose.yaml"]) {
+// 网络隔离门禁：复用系统/内置网络，不得自建 networks、声明网段或使用 host。
+const composeNetworks = new Map([
+  ["infra/fnos/app/docker/docker-compose.yaml", "trim-default"],
+  ["infra/docker/docker-compose.yaml", "bridge"]
+]);
+for (const [relativePath, expectedNetwork] of composeNetworks) {
   const path = join(root, relativePath);
   if (!existsSync(path)) {
     continue;
@@ -237,6 +241,15 @@ for (const relativePath of ["infra/fnos/app/docker/docker-compose.yaml", "infra/
   const content = readFileSync(path, "utf8");
   if (/^\s*network_mode\s*:\s*["']?host["']?\s*$/m.test(content)) {
     errors.push(`compose 不得使用 host 网络：${relativePath}`);
+  }
+  if (/^\s*(driver|driver_opts|ipam|subnet)\s*:/m.test(content)) {
+    errors.push(`compose 不得声明自定义网络驱动或网段：${relativePath}`);
+  }
+  if (/^\s*networks\s*:/m.test(content)) {
+    errors.push(`compose 不得声明 networks 块（应复用系统/内置网络）：${relativePath}`);
+  }
+  if (!content.includes(`network_mode: \${HOMEPIVOT_DOCKER_NETWORK:-${expectedNetwork}}`)) {
+    errors.push(`compose 应通过 network_mode 默认复用 ${expectedNetwork}：${relativePath}`);
   }
   if (!/^\s*ports\s*:/m.test(content)) {
     errors.push(`compose 缺少 ports 端口映射：${relativePath}`);

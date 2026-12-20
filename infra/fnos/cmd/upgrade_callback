@@ -199,6 +199,22 @@ else
   fail "未找到 docker compose 或 docker-compose；升级已中止，旧容器未改动"
 fi
 
+# 复用 fnOS 系统网络 trim-default；若系统没有该网络，回退 Docker 内置 bridge。
+# 不新建网络、不声明自定义网段；导出变量并写入 compose 目录的 .env，
+# 让本次升级、回滚以及后续应用中心直接拉起都使用同一网络。
+prepare_docker_network() {
+  local network="${HOMEPIVOT_DOCKER_NETWORK:-trim-default}"
+  if [ "$network" = "trim-default" ] && ! "$DOCKER" network inspect trim-default >/dev/null 2>&1; then
+    network="bridge"
+    log "系统网络 trim-default 不存在，回退 Docker 内置 bridge"
+  fi
+  export HOMEPIVOT_DOCKER_NETWORK="$network"
+  printf 'HOMEPIVOT_DOCKER_NETWORK=%s\n' "$network" > "${APP_DIR}/docker/.env" 2>/dev/null || true
+  log "Docker 网络：${network}（复用现有网络，不新建网段）"
+}
+
+prepare_docker_network
+
 TARGET_IMAGE="${IMAGE_NAME}:${VERSION}"
 export TRIM_APPDEST="$APP_DIR"
 export TRIM_PKGVAR="$VAR_DIR"

@@ -47,6 +47,7 @@ prepare() {
   set_state pull_mode "ok"
   set_state compose_target_mode "ok"
   set_state manifest_available "1"
+  set_state network "trim-default"
   cat > "$WORK/bin/docker" <<'FAKE'
 #!/bin/sh
 LOG=/work/docker.log
@@ -95,6 +96,11 @@ case "$1" in
       [ "$(st old_image_exists 1)" = "1" ] || exit 1
       setst image "kwink/homepivot:\${APP_VERSION:-0.3.0}"
       setst running "true"
+    fi
+    ;;
+  network)
+    if [ "\${2:-}" = "inspect" ] && [ "\${3:-}" = "trim-default" ]; then
+      [ "$(st network trim-default)" = "trim-default" ] || exit 1
     fi
     ;;
 esac
@@ -259,6 +265,34 @@ if [ "$CALLBACK_EXIT" -eq 0 ] \\
   ok "重复执行时幂等成功，不触碰现场"
 else
   bad "幂等场景不符合预期（exit=$CALLBACK_EXIT; docker.log: $(calltail); 日志：$(logtail)）"
+fi
+
+# 场景 11：系统没有 trim-default，升级回退 Docker 内置 bridge
+prepare
+write_compose
+set_state network "missing"
+run_callback TRIM_APPVER=0.3.1 TRIM_OLD_APPVER=0.3.0
+CALLBACK_EXIT=$?
+if [ "$CALLBACK_EXIT" -eq 0 ] \\
+  && grep -q 'trim-default 不存在，回退 Docker 内置 bridge' "$WORK/upgrade.log" \\
+  && grep -q 'HOMEPIVOT_DOCKER_NETWORK=bridge' "$WORK/pkg/target/docker/.env" \\
+  && [ -f "$WORK/pkg/var/homepivot/data.marker" ]; then
+  ok "trim-default 缺失时回退内置 bridge"
+else
+  bad "网络回退场景不符合预期（exit=$CALLBACK_EXIT; docker.log: $(calltail); 日志：$(logtail)）"
+fi
+
+# 场景 12：系统存在 trim-default，升级复用系统网络
+prepare
+write_compose
+run_callback TRIM_APPVER=0.3.1 TRIM_OLD_APPVER=0.3.0
+CALLBACK_EXIT=$?
+if [ "$CALLBACK_EXIT" -eq 0 ] \\
+  && grep -q 'Docker 网络：trim-default' "$WORK/upgrade.log" \\
+  && grep -q 'HOMEPIVOT_DOCKER_NETWORK=trim-default' "$WORK/pkg/target/docker/.env"; then
+  ok "trim-default 存在时复用系统网络"
+else
+  bad "系统网络场景不符合预期（exit=$CALLBACK_EXIT; docker.log: $(calltail); 日志：$(logtail)）"
 fi
 
 echo "结果：PASS=$PASS FAIL=$FAIL"
