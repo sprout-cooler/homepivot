@@ -1,0 +1,13 @@
+# 构建上下文瘦身：Dockerfile 只 COPY package.json / apps / packages / tsconfig.json，
+# 依赖由镜像内 `npm install` 自己装，宿主 node_modules 传进去既无用又会拖慢每一次
+# 双架构构建（本机实测 node_modules 约 150 MB，两次构建就是 300 MB 上下文传输）。
+node_modules
+**/node_modules
+.git
+.tmp
+.tools
+.trae
+.workbuddy
+releases
+docs
+*.log

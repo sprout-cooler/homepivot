@@ -34,6 +34,7 @@ HomePivot 家枢是运行在 fnOS 上（也支持 Docker 部署）的家庭设�
 
 | 版本 | 日期 | 状态 | 变更要点 |
 |---|---|---|---|
+| 未发布（工具链） | 2026-12-20 | 未发布 | 新增 `scripts/publish-image.sh`，镜像发布从「照 `docs/release-checklist-*.md` 手工敲命令」变成一条命令：默认**双架构**（`linux/amd64` + `linux/arm64`），流程为分架构 `--load` 构建 → 分别推 `:<版本>-<arch>` → `buildx imagetools create` 同时产出 `<版本>` 与 `latest`（同一 index digest）→ `docker manifest inspect` 回读断言两架构齐全。任一架构失败立即非零退出，不合成、不把 `latest` 指向残缺镜像；已发布版本默认拒绝覆盖（`--allow-overwrite` 才放行）；支持 `--dry-run` / `--no-push` / `--single-arch`。`scripts/release.mjs` 发版链路已接入（`--no-image` 跳过，镜像失败则整次发版返回非零）。同时新增 `.dockerignore`（排除 `node_modules` 等，构建上下文从 ~150 MB 降下来）、删除 `.tmp/` 下两个一次性脚本（`retag-latest-087.mjs` 的补丁逻辑被 `imagetools create` 取代，`registry-check.mjs` 的校验逻辑已内置到新脚本）。 |
 | 0.8.7 | 2026-12-20 | 已发布 | 修复飞牛应用中心第二次驳回的「新建自定义 Docker bridge、额外占用网段」问题：FPK 与普通 Docker 两份 compose 都不再声明 `networks:`，也不声明驱动、`driver_opts`、`ipam` 或任何网段；FPK 改为 `network_mode: ${HOMEPIVOT_DOCKER_NETWORK:-trim-default}` 直接复用 fnOS 系统预创建的 `trim-default` 网络，安装与升级钩子先 `docker network inspect trim-default` 探测，系统没有该网络时写入 `HOMEPIVOT_DOCKER_NETWORK=bridge` 回退 Docker 内置默认 bridge（判断依据同时写进 compose 注释与发布清单）；普通 Docker compose 用 `network_mode: ${HOMEPIVOT_DOCKER_NETWORK:-bridge}`，同样不新建网络。fnOS 网关仍走 `${TRIM_APPDEST}/app.sock` 挂载到容器 `/host`，容器内 socket 转发、回环端口映射（默认 `127.0.0.1:18787`）、Socket 健康检查、WebSocket 升级、登录态、静态资源、户型底图上传全部不变，升级与回滚继续兼容 0.8.4 / 0.8.5 / 0.8.6；打包门禁改为「禁止 `networks:` 块与自定义驱动/网段、禁止 host 网络、必须声明 ports 与 network_mode 默认网络」，升级演练补「系统网络缺失回退 bridge」与「复用系统网络」两个场景（12 个场景全部通过）。 |
 | 0.8.6 | 2026-12-18 | 已发布 | 检查更新与共享胶囊的健壮性收口（不改版式、不改接口契约）：① 版本号比较修正：`normalize()` 改为先 trim 再去 `v` 前缀（原来反着来，带空白的 tag 会被当成 0.x，且 `latest` 回给前端会变成 `vv1.2.3`）；② 共享脚本：点 × 或点遮罩关闭弹窗后不再残留 document 级键盘监听，版本徽章请求加 `cache: 'no-store'` 不再显示升级前的旧版本号；③ 单测 7 → 11 条（补非 JSON、版本比较边界）；④ 已核实非 2xx 分支不消费响应体不会泄漏连接（实测 5 次 404 后连接数未增长），故未改动。 |
 | 0.8.5 | 2026-12-17 | 已发布 | 修复飞牛应用中心审核驳回的网络模式问题：FPK 内置 compose 与普通 Docker compose 均改为独立 bridge 网络，移除 `network_mode: host`，不再共享 NAS 网络命名空间；服务继续监听 Unix Socket 供 fnOS 网关转发 `/app/homepivot`（含 WebSocket 升级），同时由内置 TCP→Socket 桥接把容器内 8787 暴露给 compose 健康检查，端口只映射到宿主机回环地址（默认 `18787`，不暴露到局域网）；compose 新增健康检查，升级回调等待容器运行且健康后再判定成功，回滚同样校验健康状态；HA 与 NAS 同机部署时可用 `host.docker.internal` 访问宿主机；登录、静态资源、户型底图上传与 `docker-project` 声明保持不变；补 TCP→Socket 桥接单测与打包门禁（禁止 host 网络、必须声明 ports）。 |
@@ -277,6 +278,22 @@ npm test
 npm run build
 npm run gate
 ```
+
+### 镜像发布（默认双架构）
+
+```bash
+bash scripts/publish-image.sh                 # amd64 + arm64：构建并推 <版本> 与 latest
+bash scripts/publish-image.sh --dry-run       # 只打印将执行的命令
+bash scripts/publish-image.sh --no-push       # 只构建（本地校验，不碰远端）
+bash scripts/publish-image.sh --single-arch   # 单架构快速出口（应急；会让 latest 降级）
+```
+
+> 版本取自 `infra/fnos/manifest`，且必须与 `infra/fnos/app/docker/docker-compose.yaml` 的
+> image tag 一致。前置：本机 `docker login` + 能访问 `registry-1.docker.io` 的代理（`PUSH_PROXY`）。
+> 流程为「分架构 `--load` 构建 → 分别 push `:<版本>-<arch>` → `buildx imagetools create` 合成
+> `<版本>` 与 `latest`」（`buildx --push` 在本机连不上 auth.docker.io）；任一架构失败立即非零退出，
+> `latest` 不会被指向残缺镜像；已发布版本默认拒绝覆盖。`node scripts/release.mjs` 发版时会自动调用
+> （`--no-image` 跳过）。
 
 ## 配置
 
